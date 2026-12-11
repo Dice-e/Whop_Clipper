@@ -1,0 +1,281 @@
+import { AlertCircle, Menu, Plus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  createCampaignApi,
+  deleteCampaignApi,
+  fetchCampaigns,
+  fetchDashboard,
+  updateCampaignApi,
+} from './api/client';
+import { CampaignDetailDrawer } from './components/CampaignDetailDrawer';
+import { CampaignFormModal } from './components/CampaignFormModal';
+import { CampaignTable } from './components/CampaignTable';
+import { CampaignToolbar, type SortOption } from './components/CampaignToolbar';
+import { ClipStudioView } from './components/ClipStudioView';
+import { KpiStrip } from './components/KpiStrip';
+import { LocalSettingsModal } from './components/LocalSettingsModal';
+import { type NavSection, Sidebar } from './components/Sidebar';
+import { StageRoadmapView } from './components/StageRoadmapView';
+import type {
+  Campaign,
+  CampaignInput,
+  CampaignStatus,
+  DashboardSummary,
+  Platform,
+} from './types/clipper';
+
+export default function App() {
+  const [activeSection, setActiveSection] = useState<NavSection>('campaigns');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Filters & sorting
+  const [search, setSearch] = useState('');
+  const [platformFilter, setPlatformFilter] = useState<Platform | 'All'>('All');
+  const [statusFilter, setStatusFilter] = useState<CampaignStatus | 'all'>('all');
+  const [sortBy, setSortBy] = useState<SortOption>('pay-desc');
+
+  // Interactive drawers & modals
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingCampaign, setEditingCampaign] = useState<Campaign | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const loadWorkspaceData = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [campList, dashSummary] = await Promise.all([
+        fetchCampaigns(),
+        fetchDashboard(),
+      ]);
+      setCampaigns(campList);
+      setSummary(dashSummary);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load workspace data.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadWorkspaceData();
+  }, [loadWorkspaceData]);
+
+  const filteredAndSortedCampaigns = useMemo(() => {
+    const q = search.trim().toLowerCase();
+
+    const filtered = campaigns.filter((c) => {
+      if (platformFilter !== 'All' && !c.allowedPlatforms.includes(platformFilter)) {
+        return false;
+      }
+      if (statusFilter !== 'all' && c.status !== statusFilter) {
+        return false;
+      }
+      if (q) {
+        const nameMatch = c.name.toLowerCase().includes(q);
+        const ruleMatch = c.rules.some((r) => r.ruleText.toLowerCase().includes(q));
+        const platformMatch = c.allowedPlatforms.some((p) => p.toLowerCase().includes(q));
+        if (!nameMatch && !ruleMatch && !platformMatch) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      switch (sortBy) {
+        case 'pay-desc':
+          return b.payPer1kViews - a.payPer1kViews || a.deadline.localeCompare(b.deadline);
+        case 'pay-asc':
+          return a.payPer1kViews - b.payPer1kViews || a.deadline.localeCompare(b.deadline);
+        case 'deadline-asc':
+          return a.deadline.localeCompare(b.deadline) || b.payPer1kViews - a.payPer1kViews;
+        case 'deadline-desc':
+          return b.deadline.localeCompare(a.deadline) || b.payPer1kViews - a.payPer1kViews;
+        case 'budget-desc':
+          return b.budget - a.budget || b.payPer1kViews - a.payPer1kViews;
+      }
+    });
+    return sorted;
+  }, [campaigns, search, platformFilter, statusFilter, sortBy]);
+
+  const selectedCampaign = useMemo(
+    () => campaigns.find((c) => c.id === selectedCampaignId) ?? null,
+    [campaigns, selectedCampaignId]
+  );
+
+  function handleOpenCreate() {
+    setEditingCampaign(null);
+    setFormOpen(true);
+  }
+
+  function handleOpenEdit(campaign: Campaign) {
+    setEditingCampaign(campaign);
+    setFormOpen(true);
+  }
+
+  async function handleSaveCampaign(input: CampaignInput, editingId?: string) {
+    if (editingId) {
+      await updateCampaignApi(editingId, input);
+    } else {
+      const created = await createCampaignApi(input);
+      setSelectedCampaignId(created.id);
+    }
+    await loadWorkspaceData();
+  }
+
+  async function handleDeleteCampaign(id: string) {
+    await deleteCampaignApi(id);
+    if (selectedCampaignId === id) {
+      setSelectedCampaignId(null);
+    }
+    await loadWorkspaceData();
+  }
+
+  function handleResetFilters() {
+    setSearch('');
+    setPlatformFilter('All');
+    setStatusFilter('all');
+  }
+
+  const pageHeading =
+    activeSection === 'campaigns'
+      ? 'Campaigns & Dashboard'
+      : activeSection === 'clip-studio'
+        ? 'Clip Studio'
+        : activeSection === 'publish-queue'
+          ? 'Publish Queue'
+          : 'Earnings';
+
+  return (
+    <div className="min-h-screen flex bg-[#0B0F17] text-slate-100">
+      <Sidebar
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        onOpenSettings={() => setSettingsOpen(true)}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
+      />
+
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Header */}
+        <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-4 border-b border-slate-800/90 bg-[#0B0F17]/95 px-5 lg:px-8 backdrop-blur-xs">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation"
+              className="lg:hidden rounded-md p-2 text-slate-400 hover:bg-slate-800 hover:text-slate-100 transition-colors"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <h1 className="font-display text-base sm:text-lg font-semibold tracking-tight text-slate-100 truncate">
+              {pageHeading}
+            </h1>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleOpenCreate}
+            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="h-4 w-4" />
+            <span>New Campaign</span>
+          </button>
+        </header>
+
+        {/* Main Content Viewport */}
+        <main className="flex-1 px-5 py-6 lg:px-8 lg:py-7 max-w-[1400px] w-full mx-auto space-y-6">
+          {error && (
+            <div className="flex items-center justify-between gap-4 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+              <div className="flex items-center gap-2.5">
+                <AlertCircle className="h-4 w-4 text-red-400 shrink-0" />
+                <span>{error}</span>
+              </div>
+              <button
+                type="button"
+                onClick={loadWorkspaceData}
+                className="rounded border border-red-500/40 px-3 py-1 text-xs font-medium text-red-200 hover:bg-red-500/20 transition-colors whitespace-nowrap"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {activeSection === 'campaigns' ? (
+            <>
+              <KpiStrip summary={summary} loading={loading} />
+
+              <div className="space-y-4">
+                <CampaignToolbar
+                  search={search}
+                  onSearchChange={setSearch}
+                  platformFilter={platformFilter}
+                  onPlatformFilterChange={setPlatformFilter}
+                  statusFilter={statusFilter}
+                  onStatusFilterChange={setStatusFilter}
+                  sortBy={sortBy}
+                  onSortByChange={setSortBy}
+                  filteredCount={filteredAndSortedCampaigns.length}
+                  totalCount={campaigns.length}
+                  onResetFilters={handleResetFilters}
+                />
+
+                <CampaignTable
+                  campaigns={filteredAndSortedCampaigns}
+                  totalCount={campaigns.length}
+                  loading={loading}
+                  selectedCampaignId={selectedCampaignId}
+                  onSelectCampaign={(c) => setSelectedCampaignId(c.id)}
+                  onEditCampaign={handleOpenEdit}
+                  onDeleteCampaign={handleDeleteCampaign}
+                  onCreateNew={handleOpenCreate}
+                  onResetFilters={handleResetFilters}
+                />
+              </div>
+            </>
+          ) : activeSection === 'clip-studio' ? (
+            <ClipStudioView
+              campaigns={campaigns}
+              onWorkspaceChanged={loadWorkspaceData}
+              onCreateCampaign={handleOpenCreate}
+            />
+          ) : (
+            <StageRoadmapView
+              section={activeSection}
+              onBackToCampaigns={() => setActiveSection('campaigns')}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Slide-Over Detail & Rules Drawer */}
+      <CampaignDetailDrawer
+        campaign={selectedCampaign}
+        onClose={() => setSelectedCampaignId(null)}
+        onEdit={(c) => handleOpenEdit(c)}
+        onDelete={handleDeleteCampaign}
+      />
+
+      {/* Add / Edit Campaign Modal */}
+      <CampaignFormModal
+        open={formOpen}
+        editingCampaign={editingCampaign}
+        onClose={() => setFormOpen(false)}
+        onSubmit={handleSaveCampaign}
+      />
+
+      {/* Local Settings Modal */}
+      <LocalSettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+      />
+    </div>
+  );
+}

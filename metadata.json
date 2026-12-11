@@ -1,0 +1,6 @@
+{
+  "name": "Whop Clipper",
+  "description": "Personal local desktop tool for managing Whop clipping campaigns, rules, and earnings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
