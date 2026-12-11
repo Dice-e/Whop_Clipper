@@ -6,6 +6,7 @@ import {
   Download,
   FileVideo,
   FolderPlus,
+  ListChecks,
   Pause,
   Play,
   Plus,
@@ -39,6 +40,7 @@ interface ClipStudioViewProps {
   campaigns: Campaign[];
   onWorkspaceChanged: () => Promise<void>;
   onCreateCampaign: () => void;
+  onSendToPublishQueue?: (clip: Clip) => Promise<void>;
 }
 
 function formatTime(seconds: number): string {
@@ -94,6 +96,7 @@ export function ClipStudioView({
   campaigns,
   onWorkspaceChanged,
   onCreateCampaign,
+  onSendToPublishQueue,
 }: ClipStudioViewProps) {
   const [videos, setVideos] = useState<SourceVideo[]>([]);
   const [clips, setClips] = useState<Clip[]>([]);
@@ -1132,15 +1135,28 @@ export function ClipStudioView({
                   {savingClip ? 'Saving...' : 'Save Clip Draft'}
                 </button>
 
-                <button
-                  type="button"
-                  disabled={exportingClip}
-                  onClick={handleExportClip}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors whitespace-nowrap"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{exportingClip ? 'Exporting 9:16...' : 'Export 9:16 Clip'}</span>
-                </button>
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  {activeClip.status === 'ready' && onSendToPublishQueue && (
+                    <button
+                      type="button"
+                      onClick={() => onSendToPublishQueue(activeClip)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/12 px-3.5 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 transition-colors whitespace-nowrap"
+                    >
+                      <ListChecks className="h-3.5 w-3.5" />
+                      <span>Queue for Publishing</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={exportingClip}
+                    onClick={handleExportClip}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>{exportingClip ? 'Exporting 9:16...' : 'Export 9:16 Clip'}</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}

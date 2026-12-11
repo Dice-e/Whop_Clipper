@@ -202,3 +202,128 @@ export interface ClipUpdateInput {
   captionsEnabled?: boolean;
   status?: ClipStatus;
 }
+
+// Stage 3: Publishing Queue types
+
+export type PublishReviewStatus = 'pending_review' | 'approved' | 'posted';
+
+export interface PublishQueueItem {
+  id: string;
+  clipId: string;
+  campaignId: string;
+  campaignName: string;
+  clipTitle: string;
+  clipStatus: ClipStatus;
+  outputFilePath: string;
+  sourceFileName: string;
+  allowedPlatforms: Platform[];
+  title: string;
+  caption: string;
+  hashtags: string;
+  platform: Platform;
+  plannedDate: string;
+  reviewStatus: PublishReviewStatus;
+  postUrl: string;
+  approvedAt: string;
+  postedAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublishQueueCreateInput {
+  clipId: string;
+  title: string;
+  caption: string;
+  hashtags: string;
+  platform: Platform;
+  plannedDate: string;
+}
+
+export interface PublishQueueUpdateInput {
+  title?: string;
+  caption?: string;
+  hashtags?: string;
+  platform?: Platform;
+  plannedDate?: string;
+}
+
+export interface OpenFolderResult {
+  adapter: 'mock' | 'local';
+  opened: boolean;
+  folderPath: string;
+  filePath: string;
+  notes: string;
+}
+
+// Stage 4: Earnings Tracking types
+
+export type SubmissionStatus = 'pending' | 'approved' | 'rejected';
+
+export interface EarningsSubmission {
+  id: string;
+  campaignId: string;
+  campaignName: string;
+  campaignPayPer1k: number;
+  queueItemId: string | null;
+  postTitle: string;
+  postUrl: string;
+  platform: Platform;
+  postedDate: string;
+  views: number;
+  status: SubmissionStatus;
+  payout: number;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EarningsSubmissionCreateInput {
+  campaignId: string;
+  postTitle: string;
+  postUrl: string;
+  platform: Platform;
+  postedDate: string;
+  views: number;
+  status: SubmissionStatus;
+  payout: number;
+  notes: string;
+}
+
+export interface EarningsSubmissionUpdateInput {
+  campaignId?: string;
+  postTitle?: string;
+  postUrl?: string;
+  platform?: Platform;
+  postedDate?: string;
+  views?: number;
+  status?: SubmissionStatus;
+  payout?: number;
+  notes?: string;
+}
+
+export interface EarningsBreakdownRow {
+  key: string;
+  label: string;
+  postCount: number;
+  totalViews: number;
+  pendingPayout: number;
+  approvedPayout: number;
+}
+
+export interface EarningsLedgerResponse {
+  submissions: EarningsSubmission[];
+  totals: {
+    totalPosts: number;
+    totalViews: number;
+    pendingPayout: number;
+    approvedPayout: number;
+    pendingCount: number;
+    approvedCount: number;
+    rejectedCount: number;
+  };
+  byCampaign: EarningsBreakdownRow[];
+  byPlatform: EarningsBreakdownRow[];
+  byMonth: EarningsBreakdownRow[];
+}
+
+

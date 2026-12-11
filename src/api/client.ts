@@ -5,11 +5,21 @@ import type {
   ClipCreateInput,
   ClipUpdateInput,
   DashboardSummary,
+  EarningsLedgerResponse,
+  EarningsSubmission,
+  EarningsSubmissionCreateInput,
+  EarningsSubmissionUpdateInput,
   LocalSettingsPublic,
   LocalSettingsUpdate,
   MediaProbeResult,
+  OpenFolderResult,
+  Platform,
+  PublishQueueCreateInput,
+  PublishQueueItem,
+  PublishQueueUpdateInput,
   SourceVideo,
   SourceVideoImportInput,
+  SubmissionStatus,
   TranscriptionPreviewResult,
 } from '../types/clipper';
 
@@ -151,6 +161,143 @@ export async function deleteClipApi(clipId: string): Promise<void> {
   await requestJson<{ ok: boolean }>(`/api/clips/${encodeURIComponent(clipId)}`, {
     method: 'DELETE',
   });
+}
+
+// Stage 3: Publishing Queue
+
+export async function fetchPublishQueueApi(): Promise<PublishQueueItem[]> {
+  const data = await requestJson<{ items: PublishQueueItem[] }>('/api/publish-queue');
+  return data.items;
+}
+
+export async function createPublishQueueItemApi(input: PublishQueueCreateInput): Promise<PublishQueueItem> {
+  const data = await requestJson<{ item: PublishQueueItem }>('/api/publish-queue', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.item;
+}
+
+export async function updatePublishQueueItemApi(
+  id: string,
+  patch: PublishQueueUpdateInput
+): Promise<PublishQueueItem> {
+  const data = await requestJson<{ item: PublishQueueItem }>(
+    `/api/publish-queue/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }
+  );
+  return data.item;
+}
+
+export async function setPublishQueueApprovalApi(
+  id: string,
+  approved: boolean
+): Promise<PublishQueueItem> {
+  const data = await requestJson<{ item: PublishQueueItem }>(
+    `/api/publish-queue/${encodeURIComponent(id)}/approve`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ approved }),
+    }
+  );
+  return data.item;
+}
+
+export async function markPublishQueuePostedApi(
+  id: string,
+  postUrl: string
+): Promise<PublishQueueItem> {
+  const data = await requestJson<{ item: PublishQueueItem }>(
+    `/api/publish-queue/${encodeURIComponent(id)}/mark-posted`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ postUrl }),
+    }
+  );
+  return data.item;
+}
+
+export async function openPublishQueueFolderApi(id: string): Promise<OpenFolderResult> {
+  return requestJson<OpenFolderResult>(
+    `/api/publish-queue/${encodeURIComponent(id)}/open-folder`,
+    { method: 'POST' }
+  );
+}
+
+export async function deletePublishQueueItemApi(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/publish-queue/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+// Stage 4: Earnings Tracking
+
+export interface EarningsFilterParams {
+  campaignId?: string;
+  platform?: Platform | 'All';
+  status?: SubmissionStatus | 'all';
+  month?: string;
+}
+
+function buildEarningsQueryString(filters?: EarningsFilterParams): string {
+  const params = new URLSearchParams();
+  if (filters?.campaignId && filters.campaignId !== 'all') {
+    params.set('campaignId', filters.campaignId);
+  }
+  if (filters?.platform && filters.platform !== 'All') {
+    params.set('platform', filters.platform);
+  }
+  if (filters?.status && filters.status !== 'all') {
+    params.set('status', filters.status);
+  }
+  if (filters?.month && filters.month !== 'all') {
+    params.set('month', filters.month);
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : '';
+}
+
+export async function fetchEarningsLedgerApi(
+  filters?: EarningsFilterParams
+): Promise<EarningsLedgerResponse> {
+  return requestJson<EarningsLedgerResponse>(`/api/earnings${buildEarningsQueryString(filters)}`);
+}
+
+export async function createSubmissionApi(
+  input: EarningsSubmissionCreateInput
+): Promise<EarningsSubmission> {
+  const data = await requestJson<{ submission: EarningsSubmission }>('/api/earnings', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.submission;
+}
+
+export async function updateSubmissionApi(
+  id: string,
+  patch: EarningsSubmissionUpdateInput
+): Promise<EarningsSubmission> {
+  const data = await requestJson<{ submission: EarningsSubmission }>(
+    `/api/earnings/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }
+  );
+  return data.submission;
+}
+
+export async function deleteSubmissionApi(id: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/earnings/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function getEarningsCsvDownloadUrl(filters?: EarningsFilterParams): string {
+  return `/api/earnings/export.csv${buildEarningsQueryString(filters)}`;
 }
 
 // Local Settings & Media Test

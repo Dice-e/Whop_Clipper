@@ -1,37 +1,56 @@
+import { execFile } from 'child_process';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
+import { promisify } from 'util';
 import { createServer as createViteServer } from 'vite';
 import {
+  buildEarningsCsv,
   createCampaign,
   createClip,
+  createPublishQueueItem,
   createSourceVideo,
+  createSubmission,
   deleteCampaign,
   deleteClip,
+  deletePublishQueueItem,
   deleteSourceVideo,
+  deleteSubmission,
   getCampaignById,
   getClipById,
   getDashboardSummary,
   getDb,
+  getEarningsLedger,
+  getPublishQueueItemById,
   getSourceVideoById,
   listCampaigns,
   listClips,
+  listPublishQueueItems,
   listSourceVideos,
   markClipExported,
+  markPublishQueueItemPosted,
   saveSourceVideoTranscript,
   setClipRuleChecked,
+  setPublishQueueApproval,
   updateCampaign,
   updateClip,
+  updatePublishQueueItem,
+  updateSubmission,
   validateCampaignInput,
 } from './server/db.ts';
 import { getMediaServices } from './server/media/index.ts';
 import { getPublicLocalSettings, updateLocalSettings } from './server/settings.ts';
-import type {
-  CaptionStyle,
-  ClipStatus,
-  LocalSettingsUpdate,
+import {
+  ALL_PLATFORMS,
+  type CaptionStyle,
+  type ClipStatus,
+  type LocalSettingsUpdate,
+  type Platform,
+  type SubmissionStatus,
 } from './src/types/clipper.ts';
+
+const execFileAsync = promisify(execFile);
 
 dotenv.config();
 
@@ -43,7 +62,7 @@ export function createApp() {
   getDb();
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, stage: 2 });
+    res.json({ ok: true, stage: 4 });
   });
 
   app.get('/api/dashboard', (_req, res) => {
@@ -363,6 +382,258 @@ export function createApp() {
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete clip.' });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Stage 3: Publishing Queue (Review Gate + Manual Posting)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/publish-queue', (_req, res) => {
+    try {
+      res.json({ items: listPublishQueueItems() });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load publish queue.' });
+    }
+  });
+
+  app.post('/api/publish-queue', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const item = createPublishQueueItem({
+        clipId: typeof body.clipId === 'string' ? body.clipId : '',
+        title: typeof body.title === 'string' ? body.title : '',
+        caption: typeof body.caption === 'string' ? body.caption : '',
+        hashtags: typeof body.hashtags === 'string' ? body.hashtags : '',
+        platform: body.platform as Platform,
+        plannedDate: typeof body.plannedDate === 'string' ? body.plannedDate : '',
+      });
+      res.status(201).json({ item });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to queue clip.' });
+    }
+  });
+
+  app.put('/api/publish-queue/:id', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const updated = updatePublishQueueItem(req.params.id, {
+        title: typeof body.title === 'string' ? body.title : undefined,
+        caption: typeof body.caption === 'string' ? body.caption : undefined,
+        hashtags: typeof body.hashtags === 'string' ? body.hashtags : undefined,
+        platform: typeof body.platform === 'string' ? (body.platform as Platform) : undefined,
+        plannedDate: typeof body.plannedDate === 'string' ? body.plannedDate : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Queue item not found.' });
+        return;
+      }
+      res.json({ item: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update queue item.' });
+    }
+  });
+
+  app.post('/api/publish-queue/:id/approve', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { approved?: boolean };
+      const updated = setPublishQueueApproval(req.params.id, body.approved !== false);
+      if (!updated) {
+        res.status(404).json({ error: 'Queue item not found.' });
+        return;
+      }
+      res.json({ item: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update approval.' });
+    }
+  });
+
+  app.post('/api/publish-queue/:id/mark-posted', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { postUrl?: string };
+      const updated = markPublishQueueItemPosted(req.params.id, typeof body.postUrl === 'string' ? body.postUrl : '');
+      if (!updated) {
+        res.status(404).json({ error: 'Queue item not found.' });
+        return;
+      }
+      res.json({ item: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to record post link.' });
+    }
+  });
+
+  app.post('/api/publish-queue/:id/open-folder', async (req, res) => {
+    try {
+      const item = getPublishQueueItemById(req.params.id);
+      if (!item) {
+        res.status(404).json({ error: 'Queue item not found.' });
+        return;
+      }
+
+      const settings = getPublicLocalSettings();
+      const filePath = item.outputFilePath || path.join(settings.outputDir, item.sourceFileName || '');
+      const folderPath = item.outputFilePath ? path.dirname(item.outputFilePath) : settings.outputDir;
+
+      if (settings.mediaMode === 'local') {
+        const resolvedFolder = path.resolve(folderPath);
+        const resolvedFile = path.resolve(filePath);
+        if (!fs.existsSync(resolvedFolder)) {
+          fs.mkdirSync(resolvedFolder, { recursive: true });
+        }
+
+        try {
+          if (process.platform === 'win32') {
+            if (item.outputFilePath && fs.existsSync(resolvedFile)) {
+              await execFileAsync('explorer.exe', ['/select,', resolvedFile]);
+            } else {
+              await execFileAsync('explorer.exe', [resolvedFolder]);
+            }
+          } else if (process.platform === 'darwin') {
+            await execFileAsync('open', [resolvedFolder]);
+          } else {
+            await execFileAsync('xdg-open', [resolvedFolder]);
+          }
+        } catch {
+          // explorer.exe on Windows often returns exit code 1 even after opening the folder
+        }
+
+        res.json({
+          adapter: 'local',
+          opened: true,
+          folderPath: resolvedFolder,
+          filePath: resolvedFile,
+          notes: 'Opened clip folder locally.',
+        });
+        return;
+      }
+
+      res.json({
+        adapter: 'mock',
+        opened: false,
+        folderPath,
+        filePath,
+        notes: 'Preview sandbox cannot open Windows File Explorer. Run locally on Windows to launch Explorer directly, or copy the folder path.',
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to resolve folder path.' });
+    }
+  });
+
+  app.delete('/api/publish-queue/:id', (req, res) => {
+    try {
+      const ok = deletePublishQueueItem(req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: 'Queue item not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete queue item.' });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Stage 4: Earnings Tracking & CSV Export
+  // -------------------------------------------------------------------------
+
+  function parseEarningsFilters(query: Record<string, unknown>) {
+    const campaignId = typeof query.campaignId === 'string' ? query.campaignId.trim() : undefined;
+    const rawPlatform = typeof query.platform === 'string' ? query.platform.trim() : undefined;
+    const platform: Platform | 'All' | undefined =
+      rawPlatform === 'All' || (rawPlatform && ALL_PLATFORMS.includes(rawPlatform as Platform))
+        ? (rawPlatform as Platform | 'All')
+        : undefined;
+    const rawStatus = typeof query.status === 'string' ? query.status.trim() : undefined;
+    const status: SubmissionStatus | 'all' | undefined =
+      rawStatus === 'all' ||
+      rawStatus === 'pending' ||
+      rawStatus === 'approved' ||
+      rawStatus === 'rejected'
+        ? rawStatus
+        : undefined;
+    const rawMonth = typeof query.month === 'string' ? query.month.trim() : undefined;
+    const month =
+      rawMonth === 'all' || (rawMonth && /^\d{4}-\d{2}$/.test(rawMonth)) ? rawMonth : undefined;
+
+    return { campaignId, platform, status, month };
+  }
+
+  app.get('/api/earnings', (req, res) => {
+    try {
+      const filters = parseEarningsFilters(req.query as Record<string, unknown>);
+      res.json(getEarningsLedger(filters));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load earnings ledger.' });
+    }
+  });
+
+  app.get('/api/earnings/export.csv', (req, res) => {
+    try {
+      const filters = parseEarningsFilters(req.query as Record<string, unknown>);
+      const ledger = getEarningsLedger(filters);
+      const csv = buildEarningsCsv(ledger.submissions);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="whop-clipper-earnings.csv"');
+      res.send(csv);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to export earnings CSV.' });
+    }
+  });
+
+  app.post('/api/earnings', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const submission = createSubmission({
+        campaignId: typeof body.campaignId === 'string' ? body.campaignId : '',
+        postTitle: typeof body.postTitle === 'string' ? body.postTitle : '',
+        postUrl: typeof body.postUrl === 'string' ? body.postUrl : '',
+        platform: body.platform as Platform,
+        postedDate: typeof body.postedDate === 'string' ? body.postedDate : '',
+        views: Number(body.views ?? 0),
+        status: body.status as SubmissionStatus,
+        payout: Number(body.payout ?? 0),
+        notes: typeof body.notes === 'string' ? body.notes : '',
+      });
+      res.status(201).json({ submission });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create submission.' });
+    }
+  });
+
+  app.put('/api/earnings/:id', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const updated = updateSubmission(req.params.id, {
+        campaignId: typeof body.campaignId === 'string' ? body.campaignId : undefined,
+        postTitle: typeof body.postTitle === 'string' ? body.postTitle : undefined,
+        postUrl: typeof body.postUrl === 'string' ? body.postUrl : undefined,
+        platform: typeof body.platform === 'string' ? (body.platform as Platform) : undefined,
+        postedDate: typeof body.postedDate === 'string' ? body.postedDate : undefined,
+        views: body.views !== undefined ? Number(body.views) : undefined,
+        status: typeof body.status === 'string' ? (body.status as SubmissionStatus) : undefined,
+        payout: body.payout !== undefined ? Number(body.payout) : undefined,
+        notes: typeof body.notes === 'string' ? body.notes : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Submission not found.' });
+        return;
+      }
+      res.json({ submission: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update submission.' });
+    }
+  });
+
+  app.delete('/api/earnings/:id', (req, res) => {
+    try {
+      const ok = deleteSubmission(req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: 'Submission not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete submission.' });
     }
   });
 

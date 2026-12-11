@@ -2,6 +2,7 @@ import { AlertCircle, Menu, Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   createCampaignApi,
+  createPublishQueueItemApi,
   deleteCampaignApi,
   fetchCampaigns,
   fetchDashboard,
@@ -12,14 +13,16 @@ import { CampaignFormModal } from './components/CampaignFormModal';
 import { CampaignTable } from './components/CampaignTable';
 import { CampaignToolbar, type SortOption } from './components/CampaignToolbar';
 import { ClipStudioView } from './components/ClipStudioView';
+import { EarningsView } from './components/EarningsView';
 import { KpiStrip } from './components/KpiStrip';
 import { LocalSettingsModal } from './components/LocalSettingsModal';
+import { PublishQueueView } from './components/PublishQueueView';
 import { type NavSection, Sidebar } from './components/Sidebar';
-import { StageRoadmapView } from './components/StageRoadmapView';
 import type {
   Campaign,
   CampaignInput,
   CampaignStatus,
+  Clip,
   DashboardSummary,
   Platform,
 } from './types/clipper';
@@ -44,6 +47,7 @@ export default function App() {
   const [formOpen, setFormOpen] = useState(false);
   const [editingCampaign, setEditingCampaign] = useState<Campaign | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [initialQueueId, setInitialQueueId] = useState<string | null>(null);
 
   const loadWorkspaceData = useCallback(async () => {
     setLoading(true);
@@ -142,6 +146,22 @@ export default function App() {
     setSearch('');
     setPlatformFilter('All');
     setStatusFilter('all');
+  }
+
+  async function handleSendClipToQueue(clip: Clip) {
+    const camp = campaigns.find((c) => c.id === clip.campaignId);
+    const defaultPlatform = camp?.allowedPlatforms[0] ?? 'TikTok';
+    const today = new Date().toISOString().slice(0, 10);
+    const created = await createPublishQueueItemApi({
+      clipId: clip.id,
+      title: clip.title,
+      caption: clip.transcriptText,
+      hashtags: '',
+      platform: defaultPlatform,
+      plannedDate: today,
+    });
+    setInitialQueueId(created.id);
+    setActiveSection('publish-queue');
   }
 
   const pageHeading =
@@ -245,11 +265,21 @@ export default function App() {
               campaigns={campaigns}
               onWorkspaceChanged={loadWorkspaceData}
               onCreateCampaign={handleOpenCreate}
+              onSendToPublishQueue={handleSendClipToQueue}
+            />
+          ) : activeSection === 'publish-queue' ? (
+            <PublishQueueView
+              campaigns={campaigns}
+              initialSelectedQueueId={initialQueueId}
+              onClearInitialQueueId={() => setInitialQueueId(null)}
+              onWorkspaceChanged={loadWorkspaceData}
+              onGoToClipStudio={() => setActiveSection('clip-studio')}
             />
           ) : (
-            <StageRoadmapView
-              section={activeSection}
-              onBackToCampaigns={() => setActiveSection('campaigns')}
+            <EarningsView
+              campaigns={campaigns}
+              onWorkspaceChanged={loadWorkspaceData}
+              onCreateCampaign={handleOpenCreate}
             />
           )}
         </main>

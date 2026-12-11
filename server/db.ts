@@ -12,8 +12,18 @@ import type {
   ClipStatus,
   ClipUpdateInput,
   DashboardSummary,
+  EarningsBreakdownRow,
+  EarningsLedgerResponse,
+  EarningsSubmission,
+  EarningsSubmissionCreateInput,
+  EarningsSubmissionUpdateInput,
   Platform,
+  PublishQueueCreateInput,
+  PublishQueueItem,
+  PublishQueueUpdateInput,
+  PublishReviewStatus,
   SourceVideo,
+  SubmissionStatus,
   TranscriptSegmentSuggestion,
 } from '../src/types/clipper.ts';
 import { ALL_PLATFORMS } from '../src/types/clipper.ts';
@@ -108,19 +118,45 @@ export function getDb(): DatabaseSync {
       FOREIGN KEY (rule_id) REFERENCES campaign_rules(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS publish_queue_items (
+      id TEXT PRIMARY KEY,
+      clip_id TEXT NOT NULL,
+      campaign_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      caption TEXT NOT NULL DEFAULT '',
+      hashtags TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL,
+      planned_date TEXT NOT NULL,
+      review_status TEXT NOT NULL CHECK (review_status IN ('pending_review', 'approved', 'posted')),
+      post_url TEXT NOT NULL DEFAULT '',
+      approved_at TEXT NOT NULL DEFAULT '',
+      posted_at TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (clip_id) REFERENCES clips(id) ON DELETE CASCADE,
+      FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS submissions (
       id TEXT PRIMARY KEY,
       campaign_id TEXT NOT NULL,
+      queue_item_id TEXT,
+      post_title TEXT NOT NULL DEFAULT '',
+      post_url TEXT NOT NULL DEFAULT '',
       platform TEXT NOT NULL,
+      posted_date TEXT NOT NULL DEFAULT '',
       views INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
       payout REAL NOT NULL DEFAULT 0,
+      notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
-      FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
+      updated_at TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE,
+      FOREIGN KEY (queue_item_id) REFERENCES publish_queue_items(id) ON DELETE CASCADE
     );
   `);
 
-  // Idempotent column migrations for existing Stage 1 databases
+  // Idempotent column migrations for existing Stage 1/2/3 databases
   ensureColumn(db, 'clips', 'source_video_id', 'TEXT');
   ensureColumn(db, 'clips', 'source_file_name', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'source_file_path', "TEXT NOT NULL DEFAULT ''");
@@ -134,6 +170,12 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'clips', 'adapter_mode', "TEXT NOT NULL DEFAULT 'mock'");
   ensureColumn(db, 'clips', 'export_notes', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'submissions', 'queue_item_id', 'TEXT');
+  ensureColumn(db, 'submissions', 'post_title', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'submissions', 'post_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'submissions', 'posted_date', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'submissions', 'notes', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'submissions', 'updated_at', "TEXT NOT NULL DEFAULT ''");
 
   dbInstance = db;
   return db;
@@ -901,3 +943,648 @@ export function deleteClip(id: string): boolean {
   const res = db.prepare('DELETE FROM clips WHERE id = ?').run(id);
   return res.changes > 0;
 }
+
+// ---------------------------------------------------------------------------
+// Stage 3: Publishing Queue (Review Gate + Manual Posting)
+// ---------------------------------------------------------------------------
+
+interface RawPublishQueueRow {
+  id: string;
+  clip_id: string;
+  campaign_id: string;
+  campaign_name: string;
+  allowed_platforms: string;
+  clip_title: string;
+  clip_status: ClipStatus;
+  output_file_path: string;
+  source_file_name: string;
+  title: string;
+  caption: string;
+  hashtags: string;
+  platform: Platform;
+  planned_date: string;
+  review_status: PublishReviewStatus;
+  post_url: string;
+  approved_at: string;
+  posted_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapPublishQueueRow(row: RawPublishQueueRow): PublishQueueItem {
+  return {
+    id: row.id,
+    clipId: row.clip_id,
+    campaignId: row.campaign_id,
+    campaignName: row.campaign_name,
+    clipTitle: row.clip_title,
+    clipStatus: row.clip_status,
+    outputFilePath: row.output_file_path,
+    sourceFileName: row.source_file_name,
+    allowedPlatforms: parsePlatforms(row.allowed_platforms),
+    title: row.title,
+    caption: row.caption,
+    hashtags: row.hashtags,
+    platform: row.platform,
+    plannedDate: row.planned_date,
+    reviewStatus: row.review_status,
+    postUrl: row.post_url,
+    approvedAt: row.approved_at,
+    postedAt: row.posted_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listPublishQueueItems(): PublishQueueItem[] {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT
+        q.*,
+        camp.name AS campaign_name,
+        camp.allowed_platforms AS allowed_platforms,
+        c.title AS clip_title,
+        c.status AS clip_status,
+        c.output_file_path AS output_file_path,
+        c.source_file_name AS source_file_name
+      FROM publish_queue_items q
+      JOIN campaigns camp ON camp.id = q.campaign_id
+      JOIN clips c ON c.id = q.clip_id
+      ORDER BY
+        CASE q.review_status
+          WHEN 'approved' THEN 0
+          WHEN 'pending_review' THEN 1
+          ELSE 2
+        END,
+        q.planned_date ASC,
+        q.created_at DESC
+    `)
+    .all() as unknown as RawPublishQueueRow[];
+
+  return rows.map(mapPublishQueueRow);
+}
+
+export function getPublishQueueItemById(id: string): PublishQueueItem | null {
+  const db = getDb();
+  const row = db
+    .prepare(`
+      SELECT
+        q.*,
+        camp.name AS campaign_name,
+        camp.allowed_platforms AS allowed_platforms,
+        c.title AS clip_title,
+        c.status AS clip_status,
+        c.output_file_path AS output_file_path,
+        c.source_file_name AS source_file_name
+      FROM publish_queue_items q
+      JOIN campaigns camp ON camp.id = q.campaign_id
+      JOIN clips c ON c.id = q.clip_id
+      WHERE q.id = ?
+    `)
+    .get(id) as unknown as RawPublishQueueRow | undefined;
+
+  return row ? mapPublishQueueRow(row) : null;
+}
+
+export function createPublishQueueItem(input: PublishQueueCreateInput): PublishQueueItem {
+  const db = getDb();
+  const clip = getClipById(input.clipId);
+  if (!clip) {
+    throw new Error('Selected clip does not exist.');
+  }
+
+  if (!ALL_PLATFORMS.includes(input.platform)) {
+    throw new Error('Invalid platform selected.');
+  }
+
+  const title = input.title.trim().slice(0, 140);
+  if (!title) {
+    throw new Error('Post title is required.');
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.plannedDate)) {
+    throw new Error('Planned date must be YYYY-MM-DD.');
+  }
+
+  const id = `pub_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    INSERT INTO publish_queue_items (
+      id, clip_id, campaign_id, title, caption, hashtags,
+      platform, planned_date, review_status, post_url,
+      approved_at, posted_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', '', '', '', ?, ?)
+  `).run(
+    id,
+    clip.id,
+    clip.campaignId,
+    title,
+    input.caption.trim(),
+    input.hashtags.trim(),
+    input.platform,
+    input.plannedDate,
+    now,
+    now
+  );
+
+  const created = getPublishQueueItemById(id);
+  if (!created) throw new Error('Failed to create publish queue item.');
+  return created;
+}
+
+export function updatePublishQueueItem(id: string, patch: PublishQueueUpdateInput): PublishQueueItem | null {
+  const existing = getPublishQueueItemById(id);
+  if (!existing) return null;
+
+  const db = getDb();
+  const nextTitle =
+    typeof patch.title === 'string' && patch.title.trim()
+      ? patch.title.trim().slice(0, 140)
+      : existing.title;
+  const nextCaption = patch.caption !== undefined ? patch.caption.trim() : existing.caption;
+  const nextHashtags = patch.hashtags !== undefined ? patch.hashtags.trim() : existing.hashtags;
+  const nextPlatform =
+    patch.platform && ALL_PLATFORMS.includes(patch.platform) ? patch.platform : existing.platform;
+  const nextPlannedDate =
+    patch.plannedDate && /^\d{4}-\d{2}-\d{2}$/.test(patch.plannedDate)
+      ? patch.plannedDate
+      : existing.plannedDate;
+
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    UPDATE publish_queue_items
+    SET title = ?,
+        caption = ?,
+        hashtags = ?,
+        platform = ?,
+        planned_date = ?,
+        updated_at = ?
+    WHERE id = ?
+  `).run(nextTitle, nextCaption, nextHashtags, nextPlatform, nextPlannedDate, now, id);
+
+  return getPublishQueueItemById(id);
+}
+
+export function setPublishQueueApproval(id: string, approved: boolean): PublishQueueItem | null {
+  const existing = getPublishQueueItemById(id);
+  if (!existing) return null;
+  if (existing.reviewStatus === 'posted') {
+    throw new Error('Posted items cannot change approval status.');
+  }
+
+  const db = getDb();
+  const now = new Date().toISOString();
+  db.prepare(`
+    UPDATE publish_queue_items
+    SET review_status = ?,
+        approved_at = ?,
+        updated_at = ?
+    WHERE id = ?
+  `).run(approved ? 'approved' : 'pending_review', approved ? now : '', now, id);
+
+  return getPublishQueueItemById(id);
+}
+
+export function markPublishQueueItemPosted(id: string, postUrl: string): PublishQueueItem | null {
+  const existing = getPublishQueueItemById(id);
+  if (!existing) return null;
+
+  if (existing.reviewStatus !== 'approved') {
+    throw new Error('Review and approve this clip before marking it as posted.');
+  }
+
+  const trimmedUrl = postUrl.trim();
+  if (!trimmedUrl || !isValidHttpUrl(trimmedUrl)) {
+    throw new Error('Post link must be a valid http:// or https:// URL.');
+  }
+
+  const db = getDb();
+  const now = new Date().toISOString();
+
+  db.exec('BEGIN');
+  try {
+    db.prepare(`
+      UPDATE publish_queue_items
+      SET review_status = 'posted',
+          post_url = ?,
+          posted_at = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(trimmedUrl, now, now, id);
+
+    db.prepare(`
+      UPDATE clips
+      SET status = 'posted',
+          updated_at = ?
+      WHERE id = ?
+    `).run(now, existing.clipId);
+
+    const existingSub = db
+      .prepare('SELECT id FROM submissions WHERE queue_item_id = ?')
+      .get(id) as { id: string } | undefined;
+
+    if (!existingSub) {
+      db.prepare(`
+        INSERT INTO submissions (
+          id, campaign_id, queue_item_id, post_title, post_url,
+          platform, posted_date, views, status, payout, notes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'pending', 0, '', ?, ?)
+      `).run(
+        `sub_${crypto.randomUUID().slice(0, 10)}`,
+        existing.campaignId,
+        id,
+        existing.title,
+        trimmedUrl,
+        existing.platform,
+        now.slice(0, 10),
+        now,
+        now
+      );
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return getPublishQueueItemById(id);
+}
+
+export function deletePublishQueueItem(id: string): boolean {
+  const db = getDb();
+  const res = db.prepare('DELETE FROM publish_queue_items WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: Earnings Tracking & Ledger Aggregations
+// ---------------------------------------------------------------------------
+
+interface RawSubmissionRow {
+  id: string;
+  campaign_id: string;
+  campaign_name: string;
+  campaign_pay_per_1k: number;
+  queue_item_id: string | null;
+  queue_title: string | null;
+  queue_post_url: string | null;
+  post_title: string;
+  post_url: string;
+  platform: Platform;
+  posted_date: string;
+  views: number;
+  status: SubmissionStatus;
+  payout: number;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapSubmissionRow(row: RawSubmissionRow): EarningsSubmission {
+  const postedDate = row.posted_date || row.created_at.slice(0, 10);
+  return {
+    id: row.id,
+    campaignId: row.campaign_id,
+    campaignName: row.campaign_name,
+    campaignPayPer1k: Number(row.campaign_pay_per_1k),
+    queueItemId: row.queue_item_id,
+    postTitle: row.post_title || row.queue_title || 'Posted Clip',
+    postUrl: row.post_url || row.queue_post_url || '',
+    platform: row.platform,
+    postedDate,
+    views: Number(row.views),
+    status: row.status,
+    payout: Number(row.payout),
+    notes: row.notes || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at || row.created_at,
+  };
+}
+
+export function listSubmissions(): EarningsSubmission[] {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT
+        s.*,
+        camp.name AS campaign_name,
+        camp.pay_per_1k_views AS campaign_pay_per_1k,
+        q.title AS queue_title,
+        q.post_url AS queue_post_url
+      FROM submissions s
+      JOIN campaigns camp ON camp.id = s.campaign_id
+      LEFT JOIN publish_queue_items q ON q.id = s.queue_item_id
+      ORDER BY COALESCE(NULLIF(s.posted_date, ''), substr(s.created_at, 1, 10)) DESC, s.created_at DESC
+    `)
+    .all() as unknown as RawSubmissionRow[];
+
+  return rows.map(mapSubmissionRow);
+}
+
+export function getSubmissionById(id: string): EarningsSubmission | null {
+  const db = getDb();
+  const row = db
+    .prepare(`
+      SELECT
+        s.*,
+        camp.name AS campaign_name,
+        camp.pay_per_1k_views AS campaign_pay_per_1k,
+        q.title AS queue_title,
+        q.post_url AS queue_post_url
+      FROM submissions s
+      JOIN campaigns camp ON camp.id = s.campaign_id
+      LEFT JOIN publish_queue_items q ON q.id = s.queue_item_id
+      WHERE s.id = ?
+    `)
+    .get(id) as unknown as RawSubmissionRow | undefined;
+
+  return row ? mapSubmissionRow(row) : null;
+}
+
+export function getEarningsLedger(filters?: {
+  campaignId?: string;
+  platform?: Platform | 'All';
+  status?: SubmissionStatus | 'all';
+  month?: string;
+}): EarningsLedgerResponse {
+  const allSubmissions = listSubmissions();
+
+  const submissions = allSubmissions.filter((sub) => {
+    if (filters?.campaignId && filters.campaignId !== 'all' && sub.campaignId !== filters.campaignId) {
+      return false;
+    }
+    if (filters?.platform && filters.platform !== 'All' && sub.platform !== filters.platform) {
+      return false;
+    }
+    if (filters?.status && filters.status !== 'all' && sub.status !== filters.status) {
+      return false;
+    }
+    if (filters?.month && filters.month !== 'all' && sub.postedDate.slice(0, 7) !== filters.month) {
+      return false;
+    }
+    return true;
+  });
+
+  let totalViews = 0;
+  let pendingPayout = 0;
+  let approvedPayout = 0;
+  let pendingCount = 0;
+  let approvedCount = 0;
+  let rejectedCount = 0;
+
+  const campaignMap = new Map<string, EarningsBreakdownRow>();
+  const platformMap = new Map<string, EarningsBreakdownRow>();
+  const monthMap = new Map<string, EarningsBreakdownRow>();
+
+  function accumulate(
+    map: Map<string, EarningsBreakdownRow>,
+    key: string,
+    label: string,
+    sub: EarningsSubmission
+  ) {
+    const entry = map.get(key) ?? {
+      key,
+      label,
+      postCount: 0,
+      totalViews: 0,
+      pendingPayout: 0,
+      approvedPayout: 0,
+    };
+    entry.postCount += 1;
+    entry.totalViews += sub.views;
+    if (sub.status === 'pending') entry.pendingPayout += sub.payout;
+    if (sub.status === 'approved') entry.approvedPayout += sub.payout;
+    map.set(key, entry);
+  }
+
+  for (const sub of submissions) {
+    totalViews += sub.views;
+    if (sub.status === 'pending') {
+      pendingPayout += sub.payout;
+      pendingCount += 1;
+    } else if (sub.status === 'approved') {
+      approvedPayout += sub.payout;
+      approvedCount += 1;
+    } else {
+      rejectedCount += 1;
+    }
+
+    accumulate(campaignMap, sub.campaignId, sub.campaignName, sub);
+    accumulate(platformMap, sub.platform, sub.platform, sub);
+    const monthKey = sub.postedDate.slice(0, 7);
+    accumulate(monthMap, monthKey, monthKey, sub);
+  }
+
+  const byCampaign = Array.from(campaignMap.values()).sort(
+    (a, b) => b.approvedPayout + b.pendingPayout - (a.approvedPayout + a.pendingPayout)
+  );
+  const byPlatform = Array.from(platformMap.values()).sort(
+    (a, b) => b.totalViews - a.totalViews
+  );
+  const byMonth = Array.from(monthMap.values()).sort((a, b) => b.key.localeCompare(a.key));
+
+  return {
+    submissions,
+    totals: {
+      totalPosts: submissions.length,
+      totalViews,
+      pendingPayout: Math.round(pendingPayout * 100) / 100,
+      approvedPayout: Math.round(approvedPayout * 100) / 100,
+      pendingCount,
+      approvedCount,
+      rejectedCount,
+    },
+    byCampaign,
+    byPlatform,
+    byMonth,
+  };
+}
+
+export function createSubmission(input: EarningsSubmissionCreateInput): EarningsSubmission {
+  const db = getDb();
+  const campaign = getCampaignById(input.campaignId);
+  if (!campaign) {
+    throw new Error('Selected campaign does not exist.');
+  }
+  if (!ALL_PLATFORMS.includes(input.platform)) {
+    throw new Error('Invalid platform selected.');
+  }
+  if (input.status !== 'pending' && input.status !== 'approved' && input.status !== 'rejected') {
+    throw new Error('Invalid submission status.');
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.postedDate)) {
+    throw new Error('Posted date must be YYYY-MM-DD.');
+  }
+  const postUrl = input.postUrl.trim();
+  if (postUrl && !isValidHttpUrl(postUrl)) {
+    throw new Error('Post URL must be a valid http:// or https:// link.');
+  }
+
+  const views = Math.max(0, Math.round(Number(input.views) || 0));
+  const payout = Math.max(0, Math.round((Number(input.payout) || 0) * 100) / 100);
+  const postTitle = input.postTitle.trim().slice(0, 140) || 'Manual Post Entry';
+
+  const id = `sub_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    INSERT INTO submissions (
+      id, campaign_id, queue_item_id, post_title, post_url,
+      platform, posted_date, views, status, payout, notes, created_at, updated_at
+    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    input.campaignId,
+    postTitle,
+    postUrl,
+    input.platform,
+    input.postedDate,
+    views,
+    input.status,
+    payout,
+    input.notes.trim().slice(0, 500),
+    now,
+    now
+  );
+
+  const created = getSubmissionById(id);
+  if (!created) throw new Error('Failed to create submission record.');
+  return created;
+}
+
+export function updateSubmission(
+  id: string,
+  patch: EarningsSubmissionUpdateInput
+): EarningsSubmission | null {
+  const existing = getSubmissionById(id);
+  if (!existing) return null;
+
+  const nextCampaignId = patch.campaignId && getCampaignById(patch.campaignId)
+    ? patch.campaignId
+    : existing.campaignId;
+  const nextPlatform =
+    patch.platform && ALL_PLATFORMS.includes(patch.platform) ? patch.platform : existing.platform;
+  const nextStatus =
+    patch.status === 'pending' || patch.status === 'approved' || patch.status === 'rejected'
+      ? patch.status
+      : existing.status;
+
+  let nextPostedDate = existing.postedDate;
+  if (patch.postedDate !== undefined) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(patch.postedDate)) {
+      throw new Error('Posted date must be YYYY-MM-DD.');
+    }
+    nextPostedDate = patch.postedDate;
+  }
+
+  let nextPostUrl = existing.postUrl;
+  if (patch.postUrl !== undefined) {
+    const trimmed = patch.postUrl.trim();
+    if (trimmed && !isValidHttpUrl(trimmed)) {
+      throw new Error('Post URL must be a valid http:// or https:// link.');
+    }
+    nextPostUrl = trimmed;
+  }
+
+  const nextTitle =
+    patch.postTitle !== undefined
+      ? patch.postTitle.trim().slice(0, 140) || existing.postTitle
+      : existing.postTitle;
+  const nextViews =
+    patch.views !== undefined ? Math.max(0, Math.round(Number(patch.views) || 0)) : existing.views;
+  const nextPayout =
+    patch.payout !== undefined
+      ? Math.max(0, Math.round((Number(patch.payout) || 0) * 100) / 100)
+      : existing.payout;
+  const nextNotes =
+    patch.notes !== undefined ? patch.notes.trim().slice(0, 500) : existing.notes;
+  const now = new Date().toISOString();
+
+  const db = getDb();
+  db.prepare(`
+    UPDATE submissions
+    SET campaign_id = ?,
+        post_title = ?,
+        post_url = ?,
+        platform = ?,
+        posted_date = ?,
+        views = ?,
+        status = ?,
+        payout = ?,
+        notes = ?,
+        updated_at = ?
+    WHERE id = ?
+  `).run(
+    nextCampaignId,
+    nextTitle,
+    nextPostUrl,
+    nextPlatform,
+    nextPostedDate,
+    nextViews,
+    nextStatus,
+    nextPayout,
+    nextNotes,
+    now,
+    id
+  );
+
+  return getSubmissionById(id);
+}
+
+export function deleteSubmission(id: string): boolean {
+  const db = getDb();
+  const res = db.prepare('DELETE FROM submissions WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+function escapeCsvCell(value: string | number): string {
+  const str = String(value);
+  // Prevent CSV spreadsheet formula injection on text cells starting with =, +, -, @, tab, CR
+  const safe =
+    typeof value === 'string' && /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export function buildEarningsCsv(submissions: EarningsSubmission[]): string {
+  const headers = [
+    'ID',
+    'Posted Date',
+    'Campaign',
+    'Post Title',
+    'Platform',
+    'Views',
+    'Submission Status',
+    'Payout USD',
+    'Post URL',
+    'Notes',
+  ];
+  const lines = [headers.join(',')];
+
+  for (const sub of submissions) {
+    lines.push(
+      [
+        escapeCsvCell(sub.id),
+        escapeCsvCell(sub.postedDate),
+        escapeCsvCell(sub.campaignName),
+        escapeCsvCell(sub.postTitle),
+        escapeCsvCell(sub.platform),
+        escapeCsvCell(sub.views),
+        escapeCsvCell(sub.status),
+        escapeCsvCell(sub.payout.toFixed(2)),
+        escapeCsvCell(sub.postUrl),
+        escapeCsvCell(sub.notes),
+      ].join(',')
+    );
+  }
+
+  return lines.join('\r\n');
+}
+
+
