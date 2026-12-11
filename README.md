@@ -126,5 +126,5 @@ You can also inspect your current data folder path anytime in the app under **Lo
 This repository includes `.github/workflows/build-windows.yml`, which runs on a `windows-latest` GitHub Actions runner:
 
 1. Triggers automatically on every push to `main` (or manually via **Actions → Build Windows Portable EXE → Run workflow**).
-2. Runs `npm ci`, `npm run lint`, and `npm run dist:win`.
+2. Runs `npm install`, `npm run lint`, and `npm run dist:win`.
 3. Uploads `Whop-Clipper-1.0.0-Portable-win-x64.exe` as a downloadable build artifact named `whop-clipper-windows-portable`.
