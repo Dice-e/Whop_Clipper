@@ -17,6 +17,7 @@ import {
   deletePublishQueueItem,
   deleteSourceVideo,
   deleteSubmission,
+  exportWorkspaceBackup,
   getCampaignById,
   getClipById,
   getDashboardSummary,
@@ -30,6 +31,7 @@ import {
   listSourceVideos,
   markClipExported,
   markPublishQueueItemPosted,
+  restoreWorkspaceBackup,
   saveSourceVideoTranscript,
   setClipRuleChecked,
   setPublishQueueApproval,
@@ -39,12 +41,14 @@ import {
   updateSubmission,
   validateCampaignInput,
 } from './server/db.ts';
+import { inspectWhopCampaignUrl, syncWhopApiCampaigns } from './server/integrations/whopApi.ts';
 import { getMediaServices } from './server/media/index.ts';
 import { getPublicLocalSettings, updateLocalSettings } from './server/settings.ts';
 import {
   ALL_PLATFORMS,
   type CaptionStyle,
   type ClipStatus,
+  type CropFocus,
   type LocalSettingsUpdate,
   type Platform,
   type SubmissionStatus,
@@ -233,6 +237,101 @@ export function createApp() {
     }
   });
 
+  app.post('/api/videos/download', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const url = typeof body.url === 'string' ? body.url.trim() : '';
+      const campaignId = typeof body.campaignId === 'string' && body.campaignId.trim() ? body.campaignId.trim() : null;
+
+      if (!url) {
+        res.status(400).json({ error: 'Provide a footage URL to download.' });
+        return;
+      }
+      if (campaignId && !getCampaignById(campaignId)) {
+        res.status(400).json({ error: 'Selected campaign does not exist.' });
+        return;
+      }
+
+      const { mediaProcessor } = getMediaServices();
+      const download = await mediaProcessor.downloadFootage(url);
+      const probe = await mediaProcessor.probeVideo(download.filePath);
+
+      const video = createSourceVideo({
+        campaignId,
+        fileName: download.fileName,
+        filePath: download.filePath,
+        durationSeconds: probe.durationSeconds || 180,
+        width: probe.width || 1920,
+        height: probe.height || 1080,
+        fps: probe.fps || 60,
+        adapterMode: download.adapter,
+      });
+
+      res.status(201).json({ video, download, probe });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download source footage.' });
+    }
+  });
+
+  app.get('/api/videos/:id/stream', (req, res) => {
+    try {
+      const video = getSourceVideoById(req.params.id);
+      if (!video || !video.filePath) {
+        res.status(404).json({ error: 'Video file not available on disk.' });
+        return;
+      }
+
+      const resolved = path.resolve(video.filePath);
+      const ext = path.extname(resolved).toLowerCase();
+      const mimeByExt: Record<string, string> = {
+        '.mp4': 'video/mp4',
+        '.m4v': 'video/mp4',
+        '.mov': 'video/quicktime',
+        '.webm': 'video/webm',
+        '.mkv': 'video/x-matroska',
+      };
+      const mimeType = mimeByExt[ext];
+      if (!mimeType || !fs.existsSync(resolved)) {
+        res.status(404).json({ error: 'Local video file not found for streaming.' });
+        return;
+      }
+
+      const stat = fs.statSync(resolved);
+      const fileSize = stat.size;
+      const range = req.headers.range;
+
+      if (range) {
+        const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+        if (!match) {
+          res.status(416).end();
+          return;
+        }
+        const start = Number(match[1]);
+        const end = match[2] ? Math.min(fileSize - 1, Number(match[2])) : fileSize - 1;
+        if (start >= fileSize || start > end) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': end - start + 1,
+          'Content-Type': mimeType,
+        });
+        fs.createReadStream(resolved, { start, end }).pipe(res);
+      } else {
+        res.writeHead(200, {
+          'Content-Length': fileSize,
+          'Accept-Ranges': 'bytes',
+          'Content-Type': mimeType,
+        });
+        fs.createReadStream(resolved).pipe(res);
+      }
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to stream local video.' });
+    }
+  });
+
   app.delete('/api/videos/:id', (req, res) => {
     try {
       const ok = deleteSourceVideo(req.params.id);
@@ -270,10 +369,14 @@ export function createApp() {
         return;
       }
 
-      const validStyles: CaptionStyle[] = ['bold-bottom', 'center-highlight', 'minimal-clean'];
+      const validStyles: CaptionStyle[] = ['bold-bottom', 'center-highlight', 'word-highlight', 'minimal-clean'];
+      const validCrops: CropFocus[] = ['left', 'center', 'right'];
       const captionStyle = validStyles.includes(body.captionStyle as CaptionStyle)
         ? (body.captionStyle as CaptionStyle)
         : 'bold-bottom';
+      const cropFocus = validCrops.includes(body.cropFocus as CropFocus)
+        ? (body.cropFocus as CropFocus)
+        : 'center';
 
       const clip = createClip({
         campaignId,
@@ -287,6 +390,8 @@ export function createApp() {
         transcriptText: typeof body.transcriptText === 'string' ? body.transcriptText : '',
         captionStyle,
         captionsEnabled: body.captionsEnabled !== false,
+        cropFocus,
+        trimSilence: body.trimSilence === true,
       });
 
       res.status(201).json({ clip });
@@ -298,7 +403,8 @@ export function createApp() {
   app.put('/api/clips/:id', (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const validStyles: CaptionStyle[] = ['bold-bottom', 'center-highlight', 'minimal-clean'];
+      const validStyles: CaptionStyle[] = ['bold-bottom', 'center-highlight', 'word-highlight', 'minimal-clean'];
+      const validCrops: CropFocus[] = ['left', 'center', 'right'];
       const validStatuses: ClipStatus[] = ['in_progress', 'ready', 'posted'];
 
       const updated = updateClip(req.params.id, {
@@ -310,6 +416,10 @@ export function createApp() {
           ? (body.captionStyle as CaptionStyle)
           : undefined,
         captionsEnabled: typeof body.captionsEnabled === 'boolean' ? body.captionsEnabled : undefined,
+        cropFocus: validCrops.includes(body.cropFocus as CropFocus)
+          ? (body.cropFocus as CropFocus)
+          : undefined,
+        trimSilence: typeof body.trimSilence === 'boolean' ? body.trimSilence : undefined,
         status: validStatuses.includes(body.status as ClipStatus) ? (body.status as ClipStatus) : undefined,
       });
 
@@ -357,6 +467,8 @@ export function createApp() {
         captionsEnabled: clip.captionsEnabled,
         captionStyle: clip.captionStyle,
         transcriptText: clip.transcriptText,
+        cropFocus: clip.cropFocus,
+        trimSilence: clip.trimSilence,
       });
 
       const updated = markClipExported(
@@ -671,6 +783,51 @@ export function createApp() {
       res.json({ probe, transcription });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Media adapter test failed.' });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Integrations: Whop API Sync / URL Prefill & Local Workspace Backup
+  // -------------------------------------------------------------------------
+
+  app.post('/api/integrations/whop/inspect-url', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { url?: unknown };
+      const url = typeof body.url === 'string' ? body.url : '';
+      const result = await inspectWhopCampaignUrl(url);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to inspect Whop URL.' });
+    }
+  });
+
+  app.post('/api/integrations/whop/sync', async (_req, res) => {
+    try {
+      const result = await syncWhopApiCampaigns();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Whop API sync failed.' });
+    }
+  });
+
+  app.get('/api/backup/export', (_req, res) => {
+    try {
+      const backup = exportWorkspaceBackup();
+      const dateStr = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="whop-clipper-backup-${dateStr}.json"`);
+      res.send(JSON.stringify(backup, null, 2));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to export workspace backup.' });
+    }
+  });
+
+  app.post('/api/backup/restore', (req, res) => {
+    try {
+      const restored = restoreWorkspaceBackup(req.body);
+      res.json({ ok: true, restored });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to restore workspace backup.' });
     }
   });
 

@@ -25,7 +25,7 @@ async function main() {
     logLevel: 'info',
   });
 
-  console.log('3/3 Bundling Electron preload script...');
+  console.log('3/4 Bundling Electron preload script...');
   await esbuild.build({
     entryPoints: [path.join(rootDir, 'electron', 'preload.ts')],
     bundle: true,
@@ -38,7 +38,20 @@ async function main() {
     logLevel: 'info',
   });
 
-  console.log('Electron build completed -> dist/ and dist-electron/');
+  console.log('4/4 Bundling local MCP stdio server...');
+  await esbuild.build({
+    entryPoints: [path.join(rootDir, 'mcp', 'server.ts')],
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    format: 'cjs',
+    outfile: path.join(outDir, 'mcp-server.cjs'),
+    external: ['node:sqlite', 'vite'],
+    sourcemap: false,
+    logLevel: 'info',
+  });
+
+  console.log('Electron & MCP build completed -> dist/ and dist-electron/');
 }
 
 main().catch((err) => {

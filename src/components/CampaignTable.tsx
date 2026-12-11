@@ -244,8 +244,32 @@ export function CampaignTable({
                   </td>
 
                   {/* Budget */}
-                  <td className="py-3.5 px-4 text-right font-mono-tabular text-sm text-slate-200 whitespace-nowrap hidden sm:table-cell">
-                    ${campaign.budget.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+                  <td className="py-3.5 px-4 text-right font-mono-tabular whitespace-nowrap hidden sm:table-cell">
+                    {(() => {
+                      const remaining = Math.max(
+                        0,
+                        campaign.budget - campaign.receivedEarnings - campaign.expectedEarnings
+                      );
+                      const isLow = campaign.budget > 0 && remaining / campaign.budget <= 0.15;
+                      return (
+                        <>
+                          <div className="text-sm text-slate-200">
+                            ${campaign.budget.toLocaleString('en-US', { maximumFractionDigits: 0 })}
+                          </div>
+                          <div
+                            className={`text-[11px] ${
+                              remaining === 0 && campaign.budget > 0
+                                ? 'text-red-400'
+                                : isLow
+                                  ? 'text-amber-400'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            ${remaining.toLocaleString('en-US', { maximumFractionDigits: 0 })} left
+                          </div>
+                        </>
+                      );
+                    })()}
                   </td>
 
                   {/* Deadline */}

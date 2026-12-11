@@ -1,5 +1,7 @@
 import type {
   CaptionStyle,
+  CropFocus,
+  DownloadFootageResult,
   MediaProbeResult,
   TranscriptionPreviewResult,
   WhisperDevice,
@@ -21,6 +23,8 @@ export interface ExportVerticalClipOptions {
   captionsEnabled: boolean;
   captionStyle: CaptionStyle;
   transcriptText: string;
+  cropFocus?: CropFocus;
+  trimSilence?: boolean;
 }
 
 export interface ExportVerticalClipResult {
@@ -34,6 +38,7 @@ export interface MediaProcessorAdapter {
   readonly mode: 'mock' | 'local';
   probeVideo(filePath: string, hints?: ProbeVideoHints): Promise<MediaProbeResult>;
   exportVerticalClip(options: ExportVerticalClipOptions): Promise<ExportVerticalClipResult>;
+  downloadFootage(url: string): Promise<DownloadFootageResult>;
 }
 
 export interface TranscribeOptions {

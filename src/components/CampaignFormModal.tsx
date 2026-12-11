@@ -1,5 +1,6 @@
-import { ArrowDown, ArrowUp, Plus, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
+import { inspectWhopUrlApi } from '../api/client';
 import type {
   Campaign,
   CampaignInput,
@@ -34,11 +35,14 @@ export function CampaignFormModal({
   const [newRuleText, setNewRuleText] = useState('');
   const [newRuleRequired, setNewRuleRequired] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [inspectNotice, setInspectNotice] = useState<string | null>(null);
+  const [inspectingUrl, setInspectingUrl] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setInspectNotice(null);
     setNewRuleText('');
     setNewRuleRequired(true);
 
@@ -117,6 +121,32 @@ export function CampaignFormModal({
         idx === index ? { ...rule, isRequired: !rule.isRequired } : rule
       )
     );
+  }
+
+  async function handlePrefillFromUrl() {
+    setError(null);
+    setInspectNotice(null);
+    const trimmed = link.trim();
+    if (!trimmed) {
+      setError('Paste a whop.com campaign URL first.');
+      return;
+    }
+    setInspectingUrl(true);
+    try {
+      const result = await inspectWhopUrlApi(trimmed);
+      if (result.suggestedName) {
+        setName(result.suggestedName);
+      }
+      setInspectNotice(
+        result.description
+          ? `Prefilled title from Whop page metadata.`
+          : `Prefilled title from Whop URL slug.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not inspect Whop URL.');
+    } finally {
+      setInspectingUrl(false);
+    }
   }
 
   async function handleFormSubmit(e: FormEvent) {
@@ -220,9 +250,20 @@ export function CampaignFormModal({
             </div>
 
             <div className="sm:col-span-2">
-              <label htmlFor="camp-link" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Whop Campaign Link
-              </label>
+              <div className="flex items-center justify-between mb-1.5 gap-2">
+                <label htmlFor="camp-link" className="block text-xs font-medium text-slate-300">
+                  Whop Campaign Link
+                </label>
+                <button
+                  type="button"
+                  disabled={inspectingUrl || !link.trim()}
+                  onClick={handlePrefillFromUrl}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-400 hover:text-blue-300 disabled:opacity-45 transition-colors whitespace-nowrap"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>{inspectingUrl ? 'Inspecting...' : 'Prefill from URL'}</span>
+                </button>
+              </div>
               <input
                 id="camp-link"
                 type="url"
@@ -232,6 +273,9 @@ export function CampaignFormModal({
                 placeholder="https://whop.com/discover/..."
                 className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
+              {inspectNotice && (
+                <p className="mt-1 text-[11px] text-emerald-400">{inspectNotice}</p>
+              )}
             </div>
 
             <div>

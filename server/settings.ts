@@ -9,6 +9,7 @@ import { getDataDir, getDbPath, getDefaultOutputDir, getSettingsPath } from './p
 
 interface StoredLocalSettings {
   ffmpegPath: string;
+  ytdlpPath: string;
   whisperCommand: string;
   whisperModel: WhisperModelSize;
   whisperDevice: WhisperDevice;
@@ -22,6 +23,7 @@ const VALID_DEVICES: WhisperDevice[] = ['auto', 'cuda', 'cpu'];
 function getDefaultStoredSettings(): StoredLocalSettings {
   return {
     ffmpegPath: process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg',
+    ytdlpPath: process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp',
     whisperCommand: process.platform === 'win32' ? 'python -m faster_whisper' : 'python3 -m faster_whisper',
     whisperModel: 'medium',
     whisperDevice: 'auto',
@@ -44,6 +46,7 @@ export function readRawLocalSettings(): StoredLocalSettings {
     const parsed = JSON.parse(raw) as Partial<StoredLocalSettings>;
     return {
       ffmpegPath: typeof parsed.ffmpegPath === 'string' && parsed.ffmpegPath.trim() ? parsed.ffmpegPath.trim() : defaults.ffmpegPath,
+      ytdlpPath: typeof parsed.ytdlpPath === 'string' && parsed.ytdlpPath.trim() ? parsed.ytdlpPath.trim() : defaults.ytdlpPath,
       whisperCommand:
         typeof parsed.whisperCommand === 'string' && parsed.whisperCommand.trim()
           ? parsed.whisperCommand.trim()
@@ -57,6 +60,11 @@ export function readRawLocalSettings(): StoredLocalSettings {
   } catch {
     return defaults;
   }
+}
+
+export function getWhopApiKey(): string {
+  const stored = readRawLocalSettings();
+  return (stored.whopApiKey || '').trim();
 }
 
 function maskKey(secret?: string): string {
@@ -77,6 +85,7 @@ export function getPublicLocalSettings(): LocalSettingsPublic {
     settingsPath: getSettingsPath(),
     mediaMode,
     ffmpegPath: stored.ffmpegPath,
+    ytdlpPath: stored.ytdlpPath,
     whisperCommand: stored.whisperCommand,
     whisperModel: stored.whisperModel,
     whisperDevice: stored.whisperDevice,
@@ -93,6 +102,10 @@ export function updateLocalSettings(patch: LocalSettingsUpdate): LocalSettingsPu
       typeof patch.ffmpegPath === 'string' && patch.ffmpegPath.trim().length > 0
         ? patch.ffmpegPath.trim()
         : current.ffmpegPath,
+    ytdlpPath:
+      typeof patch.ytdlpPath === 'string' && patch.ytdlpPath.trim().length > 0
+        ? patch.ytdlpPath.trim()
+        : current.ytdlpPath,
     whisperCommand:
       typeof patch.whisperCommand === 'string' && patch.whisperCommand.trim().length > 0
         ? patch.whisperCommand.trim()

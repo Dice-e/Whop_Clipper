@@ -1,5 +1,9 @@
 import path from 'path';
-import type { MediaProbeResult, TranscriptionPreviewResult } from '../../src/types/clipper.ts';
+import type {
+  DownloadFootageResult,
+  MediaProbeResult,
+  TranscriptionPreviewResult,
+} from '../../src/types/clipper.ts';
 import { readRawLocalSettings } from '../settings.ts';
 import type {
   ExportVerticalClipOptions,
@@ -37,14 +41,40 @@ export class MockMediaProcessorAdapter implements MediaProcessorAdapter {
     const safeName = options.outputFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
     const outputPath = path.join(settings.outputDir, safeName);
     const duration = Math.max(1, Math.round((options.endSeconds - options.startSeconds) * 100) / 100);
+    const cropLabel = options.cropFocus || 'center';
+    const silenceNote = options.trimSilence ? ', silence-trimmed' : '';
 
     return {
       adapter: 'mock',
       outputPath,
       durationSeconds: duration,
       notes: options.captionsEnabled
-        ? `Preview export recorded (${options.captionStyle} captions, 1080x1920 9:16). Run with WHOP_CLIPPER_MEDIA_MODE=local on Windows for real FFmpeg encoding.`
-        : 'Preview export recorded (1080x1920 9:16, no captions). Run with WHOP_CLIPPER_MEDIA_MODE=local on Windows for real FFmpeg encoding.',
+        ? `Preview export recorded (${options.captionStyle} captions, ${cropLabel} 9:16 crop${silenceNote}). Run locally on Windows for real FFmpeg encoding.`
+        : `Preview export recorded (${cropLabel} 9:16 crop${silenceNote}, no captions). Run locally on Windows for real FFmpeg encoding.`,
+    };
+  }
+
+  async downloadFootage(url: string): Promise<DownloadFootageResult> {
+    let parsed: URL;
+    try {
+      parsed = new URL(url.trim());
+    } catch {
+      throw new Error('Provide a valid http:// or https:// video URL.');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Only http:// and https:// URLs are supported.');
+    }
+
+    const settings = readRawLocalSettings();
+    const rawSlug = `${parsed.hostname}_${parsed.pathname}`.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+    const fileName = `${(rawSlug || 'source_footage').slice(0, 48)}.mp4`;
+    const filePath = path.join(settings.outputDir, 'sources', fileName);
+
+    return {
+      adapter: 'mock',
+      fileName,
+      filePath,
+      notes: 'Preview sandbox active: simulated yt-dlp download. On Windows with yt-dlp installed, this downloads the real MP4 locally.',
     };
   }
 }

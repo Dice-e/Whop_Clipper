@@ -1,4 +1,4 @@
-import { ArrowUpDown, RotateCcw, Search } from 'lucide-react';
+import { ArrowUpDown, RefreshCw, RotateCcw, Search } from 'lucide-react';
 import type { CampaignStatus, Platform } from '../types/clipper';
 import { ALL_PLATFORMS } from '../types/clipper';
 
@@ -21,6 +21,8 @@ interface CampaignToolbarProps {
   filteredCount: number;
   totalCount: number;
   onResetFilters: () => void;
+  onSyncWhop?: () => void;
+  syncingWhop?: boolean;
 }
 
 export function CampaignToolbar({
@@ -35,6 +37,8 @@ export function CampaignToolbar({
   filteredCount,
   totalCount,
   onResetFilters,
+  onSyncWhop,
+  syncingWhop,
 }: CampaignToolbarProps) {
   const hasActiveFilter =
     search.trim().length > 0 || platformFilter !== 'All' || statusFilter !== 'all';
@@ -116,6 +120,18 @@ export function CampaignToolbar({
               <option value="budget-desc">Budget: High to low</option>
             </select>
           </div>
+
+          {onSyncWhop && (
+            <button
+              type="button"
+              disabled={syncingWhop}
+              onClick={onSyncWhop}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#111827] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 text-blue-400 ${syncingWhop ? 'animate-spin' : ''}`} />
+              <span>{syncingWhop ? 'Syncing...' : 'Sync Whop API'}</span>
+            </button>
+          )}
 
           {hasActiveFilter && (
             <button

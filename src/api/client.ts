@@ -5,6 +5,8 @@ import type {
   ClipCreateInput,
   ClipUpdateInput,
   DashboardSummary,
+  DownloadFootageInput,
+  DownloadFootageResult,
   EarningsLedgerResponse,
   EarningsSubmission,
   EarningsSubmissionCreateInput,
@@ -21,6 +23,9 @@ import type {
   SourceVideoImportInput,
   SubmissionStatus,
   TranscriptionPreviewResult,
+  WhopApiSyncResult,
+  WhopUrlInspectResult,
+  WorkspaceBackupData,
 } from '../types/clipper';
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -98,6 +103,21 @@ export async function importSourceVideoApi(input: SourceVideoImportInput): Promi
     method: 'POST',
     body: JSON.stringify(input),
   });
+}
+
+export async function downloadFootageApi(input: DownloadFootageInput): Promise<{
+  video: SourceVideo;
+  download: DownloadFootageResult;
+  probe: MediaProbeResult;
+}> {
+  return requestJson('/api/videos/download', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function getVideoStreamUrl(videoId: string): string {
+  return `/api/videos/${encodeURIComponent(videoId)}/stream`;
 }
 
 export async function transcribeSourceVideoApi(videoId: string): Promise<{
@@ -321,3 +341,33 @@ export async function testMediaAdaptersApi(): Promise<{
 }> {
   return requestJson('/api/media/test-adapters', { method: 'POST' });
 }
+
+// Integrations & Local Backup
+
+export async function inspectWhopUrlApi(url: string): Promise<WhopUrlInspectResult> {
+  return requestJson<WhopUrlInspectResult>('/api/integrations/whop/inspect-url', {
+    method: 'POST',
+    body: JSON.stringify({ url }),
+  });
+}
+
+export async function syncWhopApiCampaignsApi(): Promise<WhopApiSyncResult> {
+  return requestJson<WhopApiSyncResult>('/api/integrations/whop/sync', {
+    method: 'POST',
+  });
+}
+
+export function getWorkspaceBackupDownloadUrl(): string {
+  return '/api/backup/export';
+}
+
+export async function restoreWorkspaceBackupApi(backup: WorkspaceBackupData): Promise<{
+  ok: boolean;
+  restored: { campaigns: number; clips: number; queueItems: number; submissions: number };
+}> {
+  return requestJson('/api/backup/restore', {
+    method: 'POST',
+    body: JSON.stringify(backup),
+  });
+}
+

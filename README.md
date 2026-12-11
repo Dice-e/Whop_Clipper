@@ -8,11 +8,11 @@ All data stays strictly local in a SQLite database—no login, no cloud database
 
 ## Features
 
-- **Stage 1 — Campaigns & Dashboard:** Track active campaigns, clips in progress, total views, and expected vs. received earnings. Add, edit, delete, sort, and filter campaigns with checklist rules.
-- **Stage 2 — Clip Studio:** Import local videos, transcribe speech with `faster-whisper` (CUDA GPU with automatic CPU fallback) to suggest short segments, fine-tune start/end timestamps, check off campaign rules, and export vertical `1080x1920` (9:16) MP4 clips with burned-in captions via FFmpeg.
+- **Stage 1 — Campaigns & Dashboard:** Track active campaigns, remaining budgets, clips in progress, total views, and expected vs. received earnings. Add, edit, delete, sort, and filter campaigns with checklist rules, prefill names from `whop.com` links, or sync directly when a Whop API key is saved in Local Settings.
+- **Stage 2 — Clip Studio:** Import local videos or download source VODs via `yt-dlp`, transcribe speech with `faster-whisper` (CUDA GPU with automatic CPU fallback and word-level timings), choose `left | center | right` 9:16 crop focus, optionally trim dead-air pauses, check off campaign rules, and export `1080x1920` (9:16) MP4 clips with burned-in `.ass` / word-highlight captions via FFmpeg.
 - **Stage 3 — Publish Queue:** Store post title, caption, hashtags, target platform, and planned date. Every clip requires manual review and approval before posting, with quick folder open, caption copy, and post link capture.
-- **Stage 4 — Earnings Ledger:** Track views, submission status (`pending`, `approved`, `rejected`), and payouts per post, inspect totals by campaign, platform, and month, and export filtered CSV reports.
-- **Stage 5 — Portable Windows App:** Wrapped in Electron (`electron-builder`) as a standalone portable `.exe` with persistent user data stored outside the app folder.
+- **Stage 4 — Earnings Ledger & Backup:** Track views, submission status (`pending`, `approved`, `rejected`), and payouts per post, inspect totals by campaign, platform, and month, export filtered CSV reports, and export/restore full JSON workspace backups.
+- **Stage 5 — Portable Windows App & Local MCP Server:** Wrapped in Electron (`electron-builder`) as a standalone portable `.exe` with persistent user data stored outside the app folder, plus a local stdio MCP server (`npm run mcp` or `dist-electron/mcp-server.cjs`) for Claude Desktop / Cursor.
 
 ---
 
@@ -29,16 +29,17 @@ Rebuilding or replacing the `.exe` **never deletes your data**:
 
 ---
 
-## Installing FFmpeg and Whisper on Windows (HP Victus / RTX 4050)
+## Installing FFmpeg, yt-dlp, and Whisper on Windows (HP Victus / RTX 4050)
 
-The Electron `.exe` runs with **local CLI mode** enabled automatically so it calls your installed FFmpeg and `faster-whisper`.
+The Electron `.exe` runs with **local CLI mode** enabled automatically so it calls your installed FFmpeg, `yt-dlp`, and `faster-whisper`.
 
-### 1. Install FFmpeg (and FFprobe)
+### 1. Install FFmpeg (and optional `yt-dlp`)
 
 Open PowerShell or Command Prompt and install via `winget`:
 
 ```powershell
 winget install Gyan.FFmpeg
+winget install yt-dlp.yt-dlp
 ```
 
 Restart your terminal, then verify both binaries are on `PATH`:
@@ -46,6 +47,7 @@ Restart your terminal, then verify both binaries are on `PATH`:
 ```powershell
 ffmpeg -version
 ffprobe -version
+yt-dlp --version
 ```
 
 *(Alternatively, download the `ffmpeg-release-essentials.zip` build from [gyan.dev/ffmpeg/builds](https://www.gyan.dev/ffmpeg/builds/), extract it e.g. to `C:\ffmpeg`, and set `C:\ffmpeg\bin\ffmpeg.exe` in **Local Settings → FFmpeg Path**.)*
@@ -69,7 +71,15 @@ ffprobe -version
 
    - In **Local Settings**, keep **Whisper Device** set to `Auto (GPU CUDA -> CPU fallback)`. If CUDA libraries are present, transcription runs in `float16` on your RTX 4050; if not, it falls back cleanly to CPU `int8`.
 
-4. Launch Whop Clipper, open **Local Settings**, and click **Test Local Adapters** to verify FFmpeg and `faster-whisper`.
+4. Launch Whop Clipper, open **Local Settings**, and click **Test Media Interfaces** to verify FFmpeg and `faster-whisper`.
+
+### 3. Local MCP Server (Claude Desktop / Cursor)
+
+Whop Clipper includes a local stdio Model Context Protocol (MCP) server (`mcp/server.ts` / `dist-electron/mcp-server.cjs`) exposing workspace summary, campaigns, clips, publish queue, earnings ledger, submission logging, and CSV export tools directly over your local SQLite database. Open **Local Settings** inside the app to copy the ready-to-paste MCP client configuration snippet, or run manually with:
+
+```bash
+npm run mcp
+```
 
 ---
 

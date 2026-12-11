@@ -11,6 +11,7 @@ import type {
   ClipRuleChecklistItem,
   ClipStatus,
   ClipUpdateInput,
+  CropFocus,
   DashboardSummary,
   EarningsBreakdownRow,
   EarningsLedgerResponse,
@@ -25,6 +26,7 @@ import type {
   SourceVideo,
   SubmissionStatus,
   TranscriptSegmentSuggestion,
+  WorkspaceBackupData,
 } from '../src/types/clipper.ts';
 import { ALL_PLATFORMS } from '../src/types/clipper.ts';
 import { getDbPath } from './paths.ts';
@@ -111,6 +113,8 @@ export function getDb(): DatabaseSync {
       transcript_text TEXT NOT NULL DEFAULT '',
       caption_style TEXT NOT NULL DEFAULT 'bold-bottom',
       captions_enabled INTEGER NOT NULL DEFAULT 1,
+      crop_focus TEXT NOT NULL DEFAULT 'center',
+      trim_silence INTEGER NOT NULL DEFAULT 0,
       output_file_path TEXT NOT NULL DEFAULT '',
       adapter_mode TEXT NOT NULL DEFAULT 'mock',
       export_notes TEXT NOT NULL DEFAULT '',
@@ -177,6 +181,8 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'clips', 'transcript_text', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'caption_style', "TEXT NOT NULL DEFAULT 'bold-bottom'");
   ensureColumn(db, 'clips', 'captions_enabled', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'clips', 'crop_focus', "TEXT NOT NULL DEFAULT 'center'");
+  ensureColumn(db, 'clips', 'trim_silence', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'clips', 'output_file_path', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'adapter_mode', "TEXT NOT NULL DEFAULT 'mock'");
   ensureColumn(db, 'clips', 'export_notes', "TEXT NOT NULL DEFAULT ''");
@@ -712,6 +718,8 @@ interface RawClipRow {
   transcript_text: string;
   caption_style: CaptionStyle;
   captions_enabled: number;
+  crop_focus: CropFocus;
+  trim_silence: number;
   output_file_path: string;
   adapter_mode: 'mock' | 'local';
   export_notes: string;
@@ -781,6 +789,8 @@ export function listClips(campaignId?: string): Clip[] {
     transcriptText: row.transcript_text,
     captionStyle: (row.caption_style || 'bold-bottom') as CaptionStyle,
     captionsEnabled: row.captions_enabled === 1,
+    cropFocus: (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
+    trimSilence: row.trim_silence === 1,
     outputFilePath: row.output_file_path,
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     exportNotes: row.export_notes,
@@ -818,6 +828,8 @@ export function getClipById(id: string): Clip | null {
     transcriptText: row.transcript_text,
     captionStyle: (row.caption_style || 'bold-bottom') as CaptionStyle,
     captionsEnabled: row.captions_enabled === 1,
+    cropFocus: (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
+    trimSilence: row.trim_silence === 1,
     outputFilePath: row.output_file_path,
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     exportNotes: row.export_notes,
@@ -844,9 +856,9 @@ export function createClip(input: ClipCreateInput): Clip {
       id, campaign_id, source_video_id, title, status,
       source_file_name, source_file_path, source_duration,
       start_seconds, end_seconds, transcript_text,
-      caption_style, captions_enabled, output_file_path,
-      adapter_mode, export_notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
+      caption_style, captions_enabled, crop_focus, trim_silence,
+      output_file_path, adapter_mode, export_notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
   `).run(
     id,
     input.campaignId,
@@ -860,6 +872,8 @@ export function createClip(input: ClipCreateInput): Clip {
     input.transcriptText.trim(),
     input.captionStyle ?? 'bold-bottom',
     input.captionsEnabled === false ? 0 : 1,
+    input.cropFocus ?? 'center',
+    input.trimSilence ? 1 : 0,
     now,
     now
   );
@@ -883,6 +897,8 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
   const nextTranscript = patch.transcriptText !== undefined ? patch.transcriptText : existing.transcriptText;
   const nextStyle = patch.captionStyle ?? existing.captionStyle;
   const nextCaptionsEnabled = patch.captionsEnabled !== undefined ? patch.captionsEnabled : existing.captionsEnabled;
+  const nextCropFocus = patch.cropFocus ?? existing.cropFocus;
+  const nextTrimSilence = patch.trimSilence !== undefined ? patch.trimSilence : existing.trimSilence;
   const nextStatus = patch.status ?? existing.status;
   const now = new Date().toISOString();
 
@@ -894,6 +910,8 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
         transcript_text = ?,
         caption_style = ?,
         captions_enabled = ?,
+        crop_focus = ?,
+        trim_silence = ?,
         status = ?,
         updated_at = ?
     WHERE id = ?
@@ -904,6 +922,8 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
     nextTranscript,
     nextStyle,
     nextCaptionsEnabled ? 1 : 0,
+    nextCropFocus,
+    nextTrimSilence ? 1 : 0,
     nextStatus,
     now,
     id
@@ -1597,5 +1617,211 @@ export function buildEarningsCsv(submissions: EarningsSubmission[]): string {
 
   return lines.join('\r\n');
 }
+
+// ---------------------------------------------------------------------------
+// Local Workspace Backup & Restore
+// ---------------------------------------------------------------------------
+
+export function exportWorkspaceBackup(): WorkspaceBackupData {
+  const db = getDb();
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    tables: {
+      campaigns: db.prepare('SELECT * FROM campaigns ORDER BY created_at ASC').all() as Record<string, unknown>[],
+      campaign_rules: db.prepare('SELECT * FROM campaign_rules ORDER BY sort_order ASC').all() as Record<string, unknown>[],
+      source_videos: db.prepare('SELECT * FROM source_videos ORDER BY created_at ASC').all() as Record<string, unknown>[],
+      clips: db.prepare('SELECT * FROM clips ORDER BY created_at ASC').all() as Record<string, unknown>[],
+      clip_rule_checks: db.prepare('SELECT * FROM clip_rule_checks').all() as Record<string, unknown>[],
+      publish_queue_items: db.prepare('SELECT * FROM publish_queue_items ORDER BY created_at ASC').all() as Record<string, unknown>[],
+      submissions: db.prepare('SELECT * FROM submissions ORDER BY created_at ASC').all() as Record<string, unknown>[],
+    },
+  };
+}
+
+export function restoreWorkspaceBackup(raw: unknown): {
+  campaigns: number;
+  clips: number;
+  queueItems: number;
+  submissions: number;
+} {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Invalid backup payload.');
+  }
+  const parsed = raw as Partial<WorkspaceBackupData>;
+  if (parsed.version !== 1 || !parsed.tables || typeof parsed.tables !== 'object') {
+    throw new Error('Unsupported backup format or version.');
+  }
+  const tables = parsed.tables;
+  const requiredArrays = [
+    tables.campaigns,
+    tables.campaign_rules,
+    tables.source_videos,
+    tables.clips,
+    tables.clip_rule_checks,
+    tables.publish_queue_items,
+    tables.submissions,
+  ];
+  if (requiredArrays.some((arr) => !Array.isArray(arr))) {
+    throw new Error('Backup file is missing required workspace tables.');
+  }
+
+  const db = getDb();
+  db.exec('BEGIN');
+  try {
+    db.exec(`
+      DELETE FROM submissions;
+      DELETE FROM publish_queue_items;
+      DELETE FROM clip_rule_checks;
+      DELETE FROM clips;
+      DELETE FROM source_videos;
+      DELETE FROM campaign_rules;
+      DELETE FROM campaigns;
+    `);
+
+    const insCampaign = db.prepare(`
+      INSERT INTO campaigns (id, name, link, pay_per_1k_views, budget, allowed_platforms, deadline, source_footage_link, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of tables.campaigns) {
+      insCampaign.run(
+        String(r.id),
+        String(r.name),
+        String(r.link ?? ''),
+        Number(r.pay_per_1k_views ?? 0),
+        Number(r.budget ?? 0),
+        String(r.allowed_platforms ?? '[]'),
+        String(r.deadline ?? ''),
+        String(r.source_footage_link ?? ''),
+        String(r.status ?? 'active'),
+        String(r.created_at ?? new Date().toISOString()),
+        String(r.updated_at ?? new Date().toISOString())
+      );
+    }
+
+    const insRule = db.prepare(`
+      INSERT INTO campaign_rules (id, campaign_id, rule_text, is_required, sort_order)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    for (const r of tables.campaign_rules) {
+      insRule.run(String(r.id), String(r.campaign_id), String(r.rule_text), Number(r.is_required ?? 1), Number(r.sort_order ?? 0));
+    }
+
+    const insVideo = db.prepare(`
+      INSERT INTO source_videos (id, campaign_id, file_name, file_path, duration_seconds, width, height, fps, transcript_json, transcribed_device, adapter_mode, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of tables.source_videos) {
+      insVideo.run(
+        String(r.id),
+        r.campaign_id ? String(r.campaign_id) : null,
+        String(r.file_name),
+        String(r.file_path ?? ''),
+        Number(r.duration_seconds ?? 0),
+        Number(r.width ?? 0),
+        Number(r.height ?? 0),
+        Number(r.fps ?? 30),
+        String(r.transcript_json ?? '[]'),
+        String(r.transcribed_device ?? ''),
+        String(r.adapter_mode ?? 'mock'),
+        String(r.created_at ?? new Date().toISOString())
+      );
+    }
+
+    const insClip = db.prepare(`
+      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, trim_silence, output_file_path, adapter_mode, export_notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of tables.clips) {
+      insClip.run(
+        String(r.id),
+        String(r.campaign_id),
+        r.source_video_id ? String(r.source_video_id) : null,
+        String(r.title),
+        String(r.status ?? 'in_progress'),
+        String(r.source_file_name ?? ''),
+        String(r.source_file_path ?? ''),
+        Number(r.source_duration ?? 0),
+        Number(r.start_seconds ?? 0),
+        Number(r.end_seconds ?? 30),
+        String(r.transcript_text ?? ''),
+        String(r.caption_style ?? 'bold-bottom'),
+        Number(r.captions_enabled ?? 1),
+        String(r.crop_focus ?? 'center'),
+        Number(r.trim_silence ?? 0),
+        String(r.output_file_path ?? ''),
+        String(r.adapter_mode ?? 'mock'),
+        String(r.export_notes ?? ''),
+        String(r.created_at ?? new Date().toISOString()),
+        String(r.updated_at ?? new Date().toISOString())
+      );
+    }
+
+    const insCheck = db.prepare(`
+      INSERT INTO clip_rule_checks (clip_id, rule_id, checked)
+      VALUES (?, ?, ?)
+    `);
+    for (const r of tables.clip_rule_checks) {
+      insCheck.run(String(r.clip_id), String(r.rule_id), Number(r.checked ?? 0));
+    }
+
+    const insQueue = db.prepare(`
+      INSERT INTO publish_queue_items (id, clip_id, campaign_id, title, caption, hashtags, platform, planned_date, review_status, post_url, approved_at, posted_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of tables.publish_queue_items) {
+      insQueue.run(
+        String(r.id),
+        String(r.clip_id),
+        String(r.campaign_id),
+        String(r.title),
+        String(r.caption ?? ''),
+        String(r.hashtags ?? ''),
+        String(r.platform),
+        String(r.planned_date),
+        String(r.review_status ?? 'pending_review'),
+        String(r.post_url ?? ''),
+        String(r.approved_at ?? ''),
+        String(r.posted_at ?? ''),
+        String(r.created_at ?? new Date().toISOString()),
+        String(r.updated_at ?? new Date().toISOString())
+      );
+    }
+
+    const insSub = db.prepare(`
+      INSERT INTO submissions (id, campaign_id, queue_item_id, post_title, post_url, platform, posted_date, views, status, payout, notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of tables.submissions) {
+      insSub.run(
+        String(r.id),
+        String(r.campaign_id),
+        r.queue_item_id ? String(r.queue_item_id) : null,
+        String(r.post_title ?? ''),
+        String(r.post_url ?? ''),
+        String(r.platform),
+        String(r.posted_date ?? ''),
+        Number(r.views ?? 0),
+        String(r.status ?? 'pending'),
+        Number(r.payout ?? 0),
+        String(r.notes ?? ''),
+        String(r.created_at ?? new Date().toISOString()),
+        String(r.updated_at ?? new Date().toISOString())
+      );
+    }
+
+    db.exec('COMMIT');
+    return {
+      campaigns: tables.campaigns.length,
+      clips: tables.clips.length,
+      queueItems: tables.publish_queue_items.length,
+      submissions: tables.submissions.length,
+    };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
 
 

@@ -6,6 +6,7 @@ import {
   Download,
   FileVideo,
   FolderPlus,
+  Link2,
   ListChecks,
   Pause,
   Play,
@@ -20,9 +21,12 @@ import {
   createClipApi,
   deleteClipApi,
   deleteSourceVideoApi,
+  downloadFootageApi,
   exportClipApi,
   fetchClips,
+  fetchLocalSettings,
   fetchSourceVideos,
+  getVideoStreamUrl,
   importSourceVideoApi,
   toggleClipRuleApi,
   transcribeSourceVideoApi,
@@ -32,6 +36,7 @@ import type {
   Campaign,
   CaptionStyle,
   Clip,
+  CropFocus,
   SourceVideo,
   TranscriptSegmentSuggestion,
 } from '../types/clipper';
@@ -51,15 +56,26 @@ function formatTime(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}.${tenths}`;
 }
 
-function getCaptionSlice(transcript: string, currentTime: number, start: number, end: number): string {
-  const words = transcript.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return '';
+function getCaptionSliceData(
+  transcript: string,
+  currentTime: number,
+  start: number,
+  end: number
+): { words: string[]; activeWordIndex: number } {
+  const allWords = transcript.trim().split(/\s+/).filter(Boolean);
+  if (allWords.length === 0) return { words: [], activeWordIndex: -1 };
   const span = Math.max(1, end - start);
   const progress = Math.min(0.999, Math.max(0, (currentTime - start) / span));
   const chunkSize = 5;
-  const totalChunks = Math.ceil(words.length / chunkSize);
-  const chunkIndex = Math.min(totalChunks - 1, Math.floor(progress * totalChunks));
-  return words.slice(chunkIndex * chunkSize, (chunkIndex + 1) * chunkSize).join(' ');
+  const totalChunks = Math.ceil(allWords.length / chunkSize);
+  const globalWordIdx = Math.min(allWords.length - 1, Math.floor(progress * allWords.length));
+  const chunkIndex = Math.min(totalChunks - 1, Math.floor(globalWordIdx / chunkSize));
+  const sliceStart = chunkIndex * chunkSize;
+  const words = allWords.slice(sliceStart, sliceStart + chunkSize);
+  return {
+    words,
+    activeWordIndex: globalWordIdx - sliceStart,
+  };
 }
 
 function readBrowserVideoMetadata(file: File): Promise<{
@@ -107,8 +123,11 @@ export function ClipStudioView({
   // Import state
   const [selectedCampaignId, setSelectedCampaignId] = useState<string>('');
   const [localPathInput, setLocalPathInput] = useState('');
+  const [footageUrlInput, setFootageUrlInput] = useState('');
   const [pickedFile, setPickedFile] = useState<File | null>(null);
   const [importing, setImporting] = useState(false);
+  const [downloadingUrl, setDownloadingUrl] = useState(false);
+  const [mediaMode, setMediaMode] = useState<'mock' | 'local'>('mock');
 
   // Browser session ObjectURLs keyed by sourceVideo.id
   const [videoBlobUrls, setVideoBlobUrls] = useState<Record<string, string>>({});
@@ -125,6 +144,8 @@ export function ClipStudioView({
   const [draftTranscript, setDraftTranscript] = useState('');
   const [draftCaptionStyle, setDraftCaptionStyle] = useState<CaptionStyle>('bold-bottom');
   const [draftCaptionsEnabled, setDraftCaptionsEnabled] = useState(true);
+  const [draftCropFocus, setDraftCropFocus] = useState<CropFocus>('center');
+  const [draftTrimSilence, setDraftTrimSilence] = useState(false);
   const [savingClip, setSavingClip] = useState(false);
   const [exportingClip, setExportingClip] = useState(false);
   const [confirmDeleteClipId, setConfirmDeleteClipId] = useState<string | null>(null);
@@ -154,6 +175,9 @@ export function ClipStudioView({
 
   useEffect(() => {
     loadStudioData();
+    fetchLocalSettings()
+      .then((s) => setMediaMode(s.mediaMode))
+      .catch(() => {});
   }, [loadStudioData]);
 
   useEffect(() => {
@@ -161,6 +185,11 @@ export function ClipStudioView({
       setSelectedCampaignId(campaigns[0].id);
     }
   }, [campaigns, selectedCampaignId]);
+
+  const selectedCampaign = useMemo(
+    () => campaigns.find((c) => c.id === selectedCampaignId) ?? null,
+    [campaigns, selectedCampaignId]
+  );
 
   const activeVideo = useMemo(
     () => videos.find((v) => v.id === activeVideoId) ?? null,
@@ -181,6 +210,8 @@ export function ClipStudioView({
     setDraftTranscript(activeClip.transcriptText);
     setDraftCaptionStyle(activeClip.captionStyle);
     setDraftCaptionsEnabled(activeClip.captionsEnabled);
+    setDraftCropFocus(activeClip.cropFocus);
+    setDraftTrimSilence(activeClip.trimSilence);
     setPlayheadSeconds(activeClip.startSeconds);
     setIsPlaying(false);
     setConfirmDeleteClipId(null);
@@ -199,8 +230,12 @@ export function ClipStudioView({
     if (activeVideo && videoBlobUrls[activeVideo.id]) {
       return videoBlobUrls[activeVideo.id];
     }
+    const streamSourceId = activeClip.sourceVideoId || activeVideo?.id;
+    if (mediaMode === 'local' && streamSourceId) {
+      return getVideoStreamUrl(streamSourceId);
+    }
     return null;
-  }, [activeClip, activeVideo, videoBlobUrls]);
+  }, [activeClip, activeVideo, videoBlobUrls, mediaMode]);
 
   function handleFilePicked(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0] ?? null;
@@ -260,6 +295,34 @@ export function ClipStudioView({
       setError(err instanceof Error ? err.message : 'Failed to import video.');
     } finally {
       setImporting(false);
+    }
+  }
+
+  async function handleDownloadFromUrl() {
+    setError(null);
+    setNotice(null);
+    const trimmed = footageUrlInput.trim();
+    if (!trimmed) {
+      setError('Enter an http:// or https:// VOD URL to download via yt-dlp.');
+      return;
+    }
+
+    setDownloadingUrl(true);
+    try {
+      const { video, download, probe } = await downloadFootageApi({
+        url: trimmed,
+        campaignId: selectedCampaignId || null,
+      });
+      setVideos((prev) => [video, ...prev]);
+      setActiveVideoId(video.id);
+      setFootageUrlInput('');
+      setNotice(
+        `Ready "${video.fileName}" (${probe.width}x${probe.height}, ${formatTime(probe.durationSeconds)}) · ${download.notes}`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to download footage from URL.');
+    } finally {
+      setDownloadingUrl(false);
     }
   }
 
@@ -332,6 +395,8 @@ export function ClipStudioView({
         transcriptText: segment ? segment.transcript : '',
         captionStyle: 'bold-bottom',
         captionsEnabled: true,
+        cropFocus: 'center',
+        trimSilence: false,
       });
 
       setClips((prev) => [created, ...prev]);
@@ -355,6 +420,8 @@ export function ClipStudioView({
       transcriptText: draftTranscript,
       captionStyle: draftCaptionStyle,
       captionsEnabled: draftCaptionsEnabled,
+      cropFocus: draftCropFocus,
+      trimSilence: draftTrimSilence,
     });
     setClips((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     return updated;
@@ -458,9 +525,9 @@ export function ClipStudioView({
     ? activeClip.ruleChecklist.filter((r) => r.isRequired && !r.checked)
     : [];
 
-  const liveCaptionText = draftCaptionsEnabled
-    ? getCaptionSlice(draftTranscript, playheadSeconds, parsedStart, parsedEnd)
-    : '';
+  const liveCaptionSlice = draftCaptionsEnabled
+    ? getCaptionSliceData(draftTranscript, playheadSeconds, parsedStart, parsedEnd)
+    : { words: [], activeWordIndex: -1 };
 
   if (campaigns.length === 0) {
     return (
@@ -563,6 +630,39 @@ export function ClipStudioView({
           >
             <FileVideo className="h-3.5 w-3.5" />
             <span>{importing ? 'Importing...' : 'Import Video'}</span>
+          </button>
+        </div>
+
+        {/* One-Click yt-dlp Footage Download Row */}
+        <div className="flex flex-col md:flex-row items-stretch md:items-center gap-3 border-t border-slate-800/80 pt-3">
+          <div className="relative flex-1">
+            <Link2 className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-500" />
+            <input
+              type="url"
+              value={footageUrlInput}
+              onChange={(e) => setFootageUrlInput(e.target.value)}
+              placeholder="Or paste YouTube / Twitch / VOD URL to download locally with yt-dlp..."
+              aria-label="Source footage URL for yt-dlp"
+              className="w-full rounded-md border border-slate-700 bg-[#0B0F17] pl-8 pr-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+          </div>
+          {selectedCampaign?.sourceFootageLink && (
+            <button
+              type="button"
+              onClick={() => setFootageUrlInput(selectedCampaign.sourceFootageLink)}
+              className="rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              Use Campaign Footage Link
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={downloadingUrl || !footageUrlInput.trim()}
+            onClick={handleDownloadFromUrl}
+            className="inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="h-3.5 w-3.5 text-blue-400" />
+            <span>{downloadingUrl ? 'Downloading...' : 'Download URL (yt-dlp)'}</span>
           </button>
         </div>
       </section>
@@ -840,7 +940,13 @@ export function ClipStudioView({
                             }
                           }}
                           onEnded={() => setIsPlaying(false)}
-                          className="h-full w-full object-cover"
+                          className={`h-full w-full object-cover ${
+                            draftCropFocus === 'left'
+                              ? 'object-left'
+                              : draftCropFocus === 'right'
+                                ? 'object-right'
+                                : 'object-center'
+                          }`}
                         />
                       ) : (
                         <div className="p-4 text-center space-y-2">
@@ -871,25 +977,43 @@ export function ClipStudioView({
                       )}
 
                       {/* Live Burned-In Caption Overlay */}
-                      {draftCaptionsEnabled && liveCaptionText && (
+                      {draftCaptionsEnabled && liveCaptionSlice.words.length > 0 && (
                         <div
                           className={`pointer-events-none absolute inset-x-3 flex justify-center text-center ${
-                            draftCaptionStyle === 'center-highlight'
+                            draftCaptionStyle === 'center-highlight' || draftCaptionStyle === 'word-highlight'
                               ? 'top-1/2 -translate-y-1/2'
                               : 'bottom-7'
                           }`}
                         >
-                          <span
-                            className={
-                              draftCaptionStyle === 'center-highlight'
-                                ? 'rounded bg-black/75 px-2.5 py-1 text-xs font-bold text-amber-300 uppercase tracking-wide shadow-sm'
-                                : draftCaptionStyle === 'minimal-clean'
-                                  ? 'rounded bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white'
-                                  : 'px-2 py-0.5 text-xs font-bold text-white drop-shadow-[0_2px_2px_rgba(0,0,0,0.95)]'
-                            }
-                          >
-                            {liveCaptionText}
-                          </span>
+                          {draftCaptionStyle === 'word-highlight' ? (
+                            <span className="rounded bg-black/75 px-2.5 py-1 text-xs font-extrabold uppercase tracking-wide shadow-sm">
+                              {liveCaptionSlice.words.map((word, idx) => (
+                                <span
+                                  key={`${idx}-${word}`}
+                                  className={
+                                    idx === liveCaptionSlice.activeWordIndex
+                                      ? 'text-amber-300'
+                                      : 'text-white'
+                                  }
+                                >
+                                  {idx > 0 ? ' ' : ''}
+                                  {word}
+                                </span>
+                              ))}
+                            </span>
+                          ) : (
+                            <span
+                              className={
+                                draftCaptionStyle === 'center-highlight'
+                                  ? 'rounded bg-black/75 px-2.5 py-1 text-xs font-bold text-amber-300 uppercase tracking-wide shadow-sm'
+                                  : draftCaptionStyle === 'minimal-clean'
+                                    ? 'rounded bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white'
+                                    : 'px-2 py-0.5 text-xs font-bold text-white drop-shadow-[0_2px_2px_rgba(0,0,0,0.95)]'
+                              }
+                            >
+                              {liveCaptionSlice.words.join(' ')}
+                            </span>
+                          )}
                         </div>
                       )}
                     </div>
@@ -992,7 +1116,7 @@ export function ClipStudioView({
                       Segment duration: {formatTime(clipDuration)} ({clipDuration.toFixed(1)}s)
                     </div>
 
-                    {/* Caption Settings */}
+                    {/* Caption & Export Controls */}
                     <div className="grid grid-cols-2 gap-3 pt-1">
                       <div>
                         <span className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -1024,8 +1148,48 @@ export function ClipStudioView({
                         >
                           <option value="bold-bottom">Bold Bottom</option>
                           <option value="center-highlight">Center Highlight</option>
+                          <option value="word-highlight">Word-by-Word Highlight</option>
                           <option value="minimal-clean">Minimal Clean</option>
                         </select>
+                      </div>
+
+                      <div>
+                        <span className="block text-xs font-medium text-slate-300 mb-1.5">
+                          9:16 Crop Focus
+                        </span>
+                        <div className="grid grid-cols-3 rounded-md border border-slate-700 bg-[#0B0F17] p-0.5">
+                          {(['left', 'center', 'right'] as const).map((focus) => (
+                            <button
+                              key={focus}
+                              type="button"
+                              onClick={() => setDraftCropFocus(focus)}
+                              className={`rounded py-1.5 text-xs font-medium capitalize transition-colors ${
+                                draftCropFocus === focus
+                                  ? 'bg-blue-600 text-white'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {focus}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <span className="block text-xs font-medium text-slate-300 mb-1.5">
+                          Silence Trimming
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setDraftTrimSilence((v) => !v)}
+                          className={`w-full rounded-md border px-3 py-2 text-xs font-medium transition-colors ${
+                            draftTrimSilence
+                              ? 'border-blue-500/40 bg-blue-500/12 text-blue-300'
+                              : 'border-slate-700 bg-[#0B0F17] text-slate-400'
+                          }`}
+                        >
+                          {draftTrimSilence ? 'Trim Pauses (FFmpeg)' : 'Keep Original Timing'}
+                        </button>
                       </div>
                     </div>
 

@@ -73,6 +73,7 @@ export interface LocalSettingsPublic {
   settingsPath: string;
   mediaMode: 'mock' | 'local';
   ffmpegPath: string;
+  ytdlpPath: string;
   whisperCommand: string;
   whisperModel: WhisperModelSize;
   whisperDevice: WhisperDevice;
@@ -83,6 +84,7 @@ export interface LocalSettingsPublic {
 
 export interface LocalSettingsUpdate {
   ffmpegPath?: string;
+  ytdlpPath?: string;
   whisperCommand?: string;
   whisperModel?: WhisperModelSize;
   whisperDevice?: WhisperDevice;
@@ -101,6 +103,12 @@ export interface MediaProbeResult {
   notes: string;
 }
 
+export interface TranscriptWordTiming {
+  word: string;
+  start: number;
+  end: number;
+}
+
 export interface TranscriptSegmentSuggestion {
   id: string;
   startSeconds: number;
@@ -108,6 +116,7 @@ export interface TranscriptSegmentSuggestion {
   title: string;
   transcript: string;
   confidence: number;
+  words?: TranscriptWordTiming[];
 }
 
 export interface TranscriptionPreviewResult {
@@ -122,7 +131,8 @@ export interface TranscriptionPreviewResult {
 // Stage 2: Clip Production types
 
 export type ClipStatus = 'in_progress' | 'ready' | 'posted';
-export type CaptionStyle = 'bold-bottom' | 'center-highlight' | 'minimal-clean';
+export type CaptionStyle = 'bold-bottom' | 'center-highlight' | 'word-highlight' | 'minimal-clean';
+export type CropFocus = 'left' | 'center' | 'right';
 
 export interface SourceVideo {
   id: string;
@@ -171,6 +181,8 @@ export interface Clip {
   transcriptText: string;
   captionStyle: CaptionStyle;
   captionsEnabled: boolean;
+  cropFocus: CropFocus;
+  trimSilence: boolean;
   outputFilePath: string;
   adapterMode: 'mock' | 'local';
   exportNotes: string;
@@ -191,6 +203,8 @@ export interface ClipCreateInput {
   transcriptText: string;
   captionStyle?: CaptionStyle;
   captionsEnabled?: boolean;
+  cropFocus?: CropFocus;
+  trimSilence?: boolean;
 }
 
 export interface ClipUpdateInput {
@@ -200,6 +214,8 @@ export interface ClipUpdateInput {
   transcriptText?: string;
   captionStyle?: CaptionStyle;
   captionsEnabled?: boolean;
+  cropFocus?: CropFocus;
+  trimSilence?: boolean;
   status?: ClipStatus;
 }
 
@@ -326,4 +342,44 @@ export interface EarningsLedgerResponse {
   byMonth: EarningsBreakdownRow[];
 }
 
+// Integrations, yt-dlp Downloader & Backup types
 
+export interface DownloadFootageInput {
+  url: string;
+  campaignId: string | null;
+}
+
+export interface DownloadFootageResult {
+  adapter: 'mock' | 'local';
+  fileName: string;
+  filePath: string;
+  notes: string;
+}
+
+export interface WhopUrlInspectResult {
+  url: string;
+  suggestedName: string;
+  description: string;
+}
+
+export interface WhopApiSyncResult {
+  connected: boolean;
+  importedCount: number;
+  updatedCount: number;
+  accountLabel: string;
+  notes: string;
+}
+
+export interface WorkspaceBackupData {
+  version: number;
+  exportedAt: string;
+  tables: {
+    campaigns: Record<string, unknown>[];
+    campaign_rules: Record<string, unknown>[];
+    source_videos: Record<string, unknown>[];
+    clips: Record<string, unknown>[];
+    clip_rule_checks: Record<string, unknown>[];
+    publish_queue_items: Record<string, unknown>[];
+    submissions: Record<string, unknown>[];
+  };
+}

@@ -4,8 +4,11 @@ import path from 'path';
 import { promisify } from 'util';
 import type {
   CaptionStyle,
+  CropFocus,
+  DownloadFootageResult,
   MediaProbeResult,
   TranscriptSegmentSuggestion,
+  TranscriptWordTiming,
   TranscriptionPreviewResult,
 } from '../../src/types/clipper.ts';
 import { readRawLocalSettings } from '../settings.ts';
@@ -49,6 +52,58 @@ function buildSrtFromTranscript(transcript: string, durationSeconds: number): st
     .join('\n');
 }
 
+function formatAssTimestamp(seconds: number): string {
+  const safe = Math.max(0, seconds);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  const cs = Math.min(99, Math.round((safe - Math.floor(safe)) * 100));
+  return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/\{/g, '(').replace(/\}/g, ')');
+}
+
+function buildWordHighlightAss(transcript: string, durationSeconds: number): string {
+  const words = transcript.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return '';
+
+  const chunkSize = 4;
+  const chunks: string[][] = [];
+  for (let i = 0; i < words.length; i += chunkSize) {
+    chunks.push(words.slice(i, i + chunkSize));
+  }
+
+  const slotDuration = Math.max(0.8, durationSeconds / chunks.length);
+  const header = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    'PlayResX: 1080',
+    'PlayResY: 1920',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    'Style: WordHighlight,Arial,62,&H0000FFFF,&H00FFFFFF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,4,2,2,48,48,260,1',
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ];
+
+  const events = chunks.map((chunkWords, idx) => {
+    const start = idx * slotDuration;
+    const end = Math.min(durationSeconds, (idx + 1) * slotDuration);
+    const totalCs = Math.max(10, Math.round((end - start) * 100));
+    const perWordCs = Math.max(5, Math.floor(totalCs / chunkWords.length));
+    const karaokeLine = chunkWords
+      .map((w) => `{\\kf${perWordCs}}${escapeAssText(w)}`)
+      .join(' ');
+    return `Dialogue: 0,${formatAssTimestamp(start)},${formatAssTimestamp(end)},WordHighlight,,0,0,0,,${karaokeLine}`;
+  });
+
+  return [...header, ...events].join('\n');
+}
+
 function getAssForceStyle(style: CaptionStyle): string {
   switch (style) {
     case 'center-highlight':
@@ -58,6 +113,18 @@ function getAssForceStyle(style: CaptionStyle): string {
     case 'bold-bottom':
     default:
       return 'FontName=Arial,FontSize=21,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1,Alignment=2,MarginV=70';
+  }
+}
+
+function getCropFilter(cropFocus?: CropFocus): string {
+  switch (cropFocus) {
+    case 'left':
+      return 'crop=1080:1920:0:0';
+    case 'right':
+      return 'crop=1080:1920:iw-1080:0';
+    case 'center':
+    default:
+      return 'crop=1080:1920:(iw-1080)/2:0';
   }
 }
 
@@ -137,28 +204,40 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     const outputPath = resolveInsideDir(settings.outputDir, options.outputFileName);
     const duration = Math.max(1, options.endSeconds - options.startSeconds);
 
-    // Center 9:16 crop preserving full height when landscape, or fit/pad cleanly to 1080x1920
     const filterParts = [
       'scale=1080:1920:force_original_aspect_ratio=increase',
-      'crop=1080:1920',
+      getCropFilter(options.cropFocus),
     ];
 
-    let tempSrtPath: string | null = null;
+    let tempSubPath: string | null = null;
     if (options.captionsEnabled && options.transcriptText.trim().length > 0) {
-      const srtContent = buildSrtFromTranscript(options.transcriptText, duration);
-      if (srtContent) {
-        tempSrtPath = resolveInsideDir(
-          settings.outputDir,
-          `${path.parse(options.outputFileName).name}.srt`
-        );
-        fs.writeFileSync(tempSrtPath, srtContent, 'utf8');
-        const escapedSrt = tempSrtPath.replace(/\\/g, '/').replace(/:/g, '\\:');
-        const forceStyle = getAssForceStyle(options.captionStyle);
-        filterParts.push(`subtitles='${escapedSrt}':force_style='${forceStyle}'`);
+      if (options.captionStyle === 'word-highlight') {
+        const assContent = buildWordHighlightAss(options.transcriptText, duration);
+        if (assContent) {
+          tempSubPath = resolveInsideDir(
+            settings.outputDir,
+            `${path.parse(options.outputFileName).name}.ass`
+          );
+          fs.writeFileSync(tempSubPath, assContent, 'utf8');
+          const escapedAss = tempSubPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+          filterParts.push(`ass='${escapedAss}'`);
+        }
+      } else {
+        const srtContent = buildSrtFromTranscript(options.transcriptText, duration);
+        if (srtContent) {
+          tempSubPath = resolveInsideDir(
+            settings.outputDir,
+            `${path.parse(options.outputFileName).name}.srt`
+          );
+          fs.writeFileSync(tempSubPath, srtContent, 'utf8');
+          const escapedSrt = tempSubPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+          const forceStyle = getAssForceStyle(options.captionStyle);
+          filterParts.push(`subtitles='${escapedSrt}':force_style='${forceStyle}'`);
+        }
       }
     }
 
-    await execFileAsync(settings.ffmpegPath, [
+    const args = [
       '-y',
       '-ss',
       String(options.startSeconds),
@@ -174,22 +253,82 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       'fast',
       '-crf',
       '20',
-      '-c:a',
-      'aac',
-      '-b:a',
-      '160k',
-      '-movflags',
-      '+faststart',
-      outputPath,
-    ]);
+    ];
+
+    if (options.trimSilence) {
+      args.push('-af', 'silenceremove=stop_periods=-1:stop_duration=0.45:stop_threshold=-38dB');
+    }
+
+    args.push('-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', outputPath);
+
+    await execFileAsync(settings.ffmpegPath, args);
 
     return {
       adapter: 'local',
       outputPath,
       durationSeconds: Math.round(duration * 100) / 100,
-      notes: tempSrtPath
-        ? 'Exported locally to 1080x1920 MP4 with burned-in captions via FFmpeg.'
-        : 'Exported locally to 1080x1920 MP4 via FFmpeg.',
+      notes: tempSubPath
+        ? `Exported locally to 1080x1920 MP4 (${options.cropFocus || 'center'} crop, ${options.captionStyle} captions) via FFmpeg.`
+        : `Exported locally to 1080x1920 MP4 (${options.cropFocus || 'center'} crop) via FFmpeg.`,
+    };
+  }
+
+  async downloadFootage(url: string): Promise<DownloadFootageResult> {
+    let parsed: URL;
+    try {
+      parsed = new URL(url.trim());
+    } catch {
+      throw new Error('Provide a valid http:// or https:// video URL.');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Only http:// and https:// URLs are supported.');
+    }
+
+    const settings = readRawLocalSettings();
+    const sourcesDir = path.resolve(settings.outputDir, 'sources');
+    if (!fs.existsSync(sourcesDir)) {
+      fs.mkdirSync(sourcesDir, { recursive: true });
+    }
+
+    const template = path.join(sourcesDir, '%(title).80s [%(id)s].%(ext)s');
+    const { stdout } = await execFileAsync(
+      settings.ytdlpPath,
+      [
+        '-f',
+        'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
+        '--merge-output-format',
+        'mp4',
+        '--no-playlist',
+        '--print',
+        'after_move:filepath',
+        '-o',
+        template,
+        '--',
+        parsed.toString(),
+      ],
+      { maxBuffer: 10 * 1024 * 1024 }
+    );
+
+    const downloadedRaw = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .pop();
+
+    if (!downloadedRaw) {
+      throw new Error('yt-dlp did not return an output file path.');
+    }
+
+    const resolvedOutput = path.resolve(downloadedRaw);
+    if (!resolvedOutput.startsWith(sourcesDir + path.sep) || !fs.existsSync(resolvedOutput)) {
+      throw new Error('Downloaded file could not be verified inside configured sources directory.');
+    }
+
+    return {
+      adapter: 'local',
+      fileName: path.basename(resolvedOutput),
+      filePath: resolvedOutput,
+      notes: 'Downloaded locally via yt-dlp.',
     };
   }
 }
@@ -197,7 +336,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 /**
  * Local Windows / Desktop implementation backed by faster-whisper.
  * Attempts CUDA GPU acceleration first (RTX 4050) and falls back cleanly to CPU int8.
- * Groups raw speech segments into 20-55 second short-form clip suggestions.
+ * Groups raw speech segments into 20-55 second short-form clip suggestions with word timings.
  */
 export class LocalCliTranscriberAdapter implements TranscriberAdapter {
   public readonly mode = 'local' as const;
@@ -210,8 +349,12 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
       'def run_model(dev):',
       '  compute = "float16" if dev == "cuda" else "int8"',
       '  m = WhisperModel(model_size, device=dev, compute_type=compute)',
-      '  segs, info = m.transcribe(video_path, vad_filter=True)',
-      '  raw = [{"start": float(s.start), "end": float(s.end), "text": s.text.strip()} for s in segs if s.text.strip()]',
+      '  segs, info = m.transcribe(video_path, vad_filter=True, word_timestamps=True)',
+      '  raw = []',
+      '  for s in segs:',
+      '    if not s.text.strip(): continue',
+      '    wlist = [{"word": w.word.strip(), "start": float(w.start), "end": float(w.end)} for w in (s.words or []) if w.word.strip()]',
+      '    raw.append({"start": float(s.start), "end": float(s.end), "text": s.text.strip(), "words": wlist})',
       '  return {"deviceUsed": dev, "language": info.language, "raw": raw}',
       'try:',
       '  res = run_model("cuda" if device in ("auto", "cuda") else "cpu")',
@@ -223,19 +366,23 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
   }
 
   private groupIntoClipSuggestions(
-    raw: Array<{ start: number; end: number; text: string }>
+    raw: Array<{ start: number; end: number; text: string; words?: TranscriptWordTiming[] }>
   ): TranscriptSegmentSuggestion[] {
     if (raw.length === 0) return [];
     const grouped: TranscriptSegmentSuggestion[] = [];
     let currentStart = raw[0].start;
     let currentEnd = raw[0].end;
     let buffer: string[] = [];
+    let wordBuffer: TranscriptWordTiming[] = [];
 
     for (const seg of raw) {
       if (buffer.length === 0) {
         currentStart = seg.start;
       }
       buffer.push(seg.text);
+      if (Array.isArray(seg.words)) {
+        wordBuffer.push(...seg.words);
+      }
       currentEnd = seg.end;
 
       const span = currentEnd - currentStart;
@@ -248,8 +395,10 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
           title: joined.slice(0, 56) + (joined.length > 56 ? '...' : ''),
           transcript: joined,
           confidence: 0.92,
+          words: wordBuffer,
         });
         buffer = [];
+        wordBuffer = [];
       }
     }
 
@@ -262,6 +411,7 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
         title: joined.slice(0, 56) + (joined.length > 56 ? '...' : ''),
         transcript: joined,
         confidence: 0.9,
+        words: wordBuffer,
       });
     }
 

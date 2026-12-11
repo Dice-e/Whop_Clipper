@@ -1,7 +1,9 @@
-import { CheckCircle2, Cpu, Terminal, X } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { CheckCircle2, Copy, Cpu, Download, Terminal, Upload, X } from 'lucide-react';
+import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from 'react';
 import {
   fetchLocalSettings,
+  getWorkspaceBackupDownloadUrl,
+  restoreWorkspaceBackupApi,
   testMediaAdaptersApi,
   updateLocalSettingsApi,
 } from '../api/client';
@@ -11,16 +13,19 @@ import type {
   TranscriptionPreviewResult,
   WhisperDevice,
   WhisperModelSize,
+  WorkspaceBackupData,
 } from '../types/clipper';
 
 interface LocalSettingsModalProps {
   open: boolean;
   onClose: () => void;
+  onWorkspaceChanged?: () => Promise<void>;
 }
 
-export function LocalSettingsModal({ open, onClose }: LocalSettingsModalProps) {
+export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalSettingsModalProps) {
   const [settings, setSettings] = useState<LocalSettingsPublic | null>(null);
   const [ffmpegPath, setFfmpegPath] = useState('');
+  const [ytdlpPath, setYtdlpPath] = useState('');
   const [whisperCommand, setWhisperCommand] = useState('');
   const [whisperModel, setWhisperModel] = useState<WhisperModelSize>('medium');
   const [whisperDevice, setWhisperDevice] = useState<WhisperDevice>('auto');
@@ -39,11 +44,18 @@ export function LocalSettingsModal({ open, onClose }: LocalSettingsModalProps) {
     transcription: TranscriptionPreviewResult;
   } | null>(null);
 
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [copiedMcp, setCopiedMcp] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     if (!open) return;
     setError(null);
     setSavedNotice(false);
     setAdapterResult(null);
+    setBackupNotice(null);
+    setCopiedMcp(false);
     setNewWhopApiKey('');
     setClearApiKey(false);
 
@@ -52,6 +64,7 @@ export function LocalSettingsModal({ open, onClose }: LocalSettingsModalProps) {
       .then((data) => {
         setSettings(data);
         setFfmpegPath(data.ffmpegPath);
+        setYtdlpPath(data.ytdlpPath);
         setWhisperCommand(data.whisperCommand);
         setWhisperModel(data.whisperModel);
         setWhisperDevice(data.whisperDevice);
@@ -82,6 +95,7 @@ export function LocalSettingsModal({ open, onClose }: LocalSettingsModalProps) {
     try {
       const updated = await updateLocalSettingsApi({
         ffmpegPath,
+        ytdlpPath,
         whisperCommand,
         whisperModel,
         whisperDevice,
@@ -109,6 +123,54 @@ export function LocalSettingsModal({ open, onClose }: LocalSettingsModalProps) {
       setError(err instanceof Error ? err.message : 'Failed to test media interfaces.');
     } finally {
       setTestingAdapters(false);
+    }
+  }
+
+  async function handleRestoreBackup(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setRestoringBackup(true);
+    setError(null);
+    setBackupNotice(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as WorkspaceBackupData;
+      const result = await restoreWorkspaceBackupApi(parsed);
+      await onWorkspaceChanged?.();
+      setBackupNotice(
+        `Restored ${result.restored.campaigns} campaigns, ${result.restored.clips} clips, ${result.restored.queueItems} queue items, and ${result.restored.submissions} submissions.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to restore workspace backup.');
+    } finally {
+      setRestoringBackup(false);
+      if (backupInputRef.current) backupInputRef.current.value = '';
+    }
+  }
+
+  const mcpSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        'whop-clipper': {
+          command: 'npm',
+          args: ['run', 'mcp', '--silent'],
+          env: {
+            WHOP_CLIPPER_DATA_DIR: settings?.dataDir || '.data',
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  async function handleCopyMcpConfig() {
+    try {
+      await navigator.clipboard.writeText(mcpSnippet);
+      setCopiedMcp(true);
+      setTimeout(() => setCopiedMcp(false), 2000);
+    } catch {
+      setError('Could not copy MCP snippet to clipboard.');
     }
   }
 
@@ -239,7 +301,20 @@ export function LocalSettingsModal({ open, onClose }: LocalSettingsModalProps) {
                   </select>
                 </div>
 
-                <div className="sm:col-span-2">
+                <div>
+                  <label htmlFor="set-ytdlp" className="block text-xs font-medium text-slate-300 mb-1.5">
+                    yt-dlp Executable (URL Downloader)
+                  </label>
+                  <input
+                    id="set-ytdlp"
+                    type="text"
+                    value={ytdlpPath}
+                    onChange={(e) => setYtdlpPath(e.target.value)}
+                    className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono-tabular text-xs text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  />
+                </div>
+
+                <div>
                   <label htmlFor="set-output" className="block text-xs font-medium text-slate-300 mb-1.5">
                     Exported Clips Folder
                   </label>
@@ -256,7 +331,7 @@ export function LocalSettingsModal({ open, onClose }: LocalSettingsModalProps) {
                 <div className="sm:col-span-2 border-t border-slate-800 pt-4">
                   <div className="flex items-center justify-between mb-1.5">
                     <label htmlFor="set-whop-key" className="text-xs font-medium text-slate-300">
-                      Whop API Key (Optional, for future discovery)
+                      Whop API Key (Optional, enables Whop API campaign sync)
                     </label>
                     {settings?.hasWhopApiKey && !clearApiKey && (
                       <div className="flex items-center gap-2 text-xs">
@@ -331,6 +406,73 @@ export function LocalSettingsModal({ open, onClose }: LocalSettingsModalProps) {
                     <div className="text-slate-500">{adapterResult.transcription.notes}</div>
                   </div>
                 )}
+              </div>
+
+              {/* Workspace Backup & Restore */}
+              <div className="border-t border-slate-800 pt-4 space-y-3">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div>
+                    <h3 className="text-xs font-medium text-slate-200">Local Workspace Backup</h3>
+                    <p className="text-[11px] text-slate-500">
+                      Export or restore campaigns, clips, publish queue, and earnings ledger as JSON.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <a
+                      href={getWorkspaceBackupDownloadUrl()}
+                      download
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors whitespace-nowrap"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>Export JSON</span>
+                    </a>
+                    <input
+                      ref={backupInputRef}
+                      type="file"
+                      accept="application/json,.json"
+                      onChange={handleRestoreBackup}
+                      className="hidden"
+                      id="restore-workspace-backup"
+                    />
+                    <label
+                      htmlFor="restore-workspace-backup"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer transition-colors whitespace-nowrap"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      <span>{restoringBackup ? 'Restoring...' : 'Restore JSON'}</span>
+                    </label>
+                  </div>
+                </div>
+                {backupNotice && (
+                  <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                    {backupNotice}
+                  </div>
+                )}
+              </div>
+
+              {/* Local MCP Server Setup */}
+              <div className="border-t border-slate-800 pt-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div>
+                    <h3 className="text-xs font-medium text-slate-200">
+                      Local MCP Server (Claude Desktop / Cursor)
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Connect desktop AI assistants directly to your local SQLite campaigns, clips, queue, and earnings tools.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCopyMcpConfig}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors whitespace-nowrap"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>{copiedMcp ? 'Copied Snippet' : 'Copy MCP Config'}</span>
+                  </button>
+                </div>
+                <pre className="rounded-md border border-slate-800 bg-[#0B0F17] p-3 font-mono-tabular text-[11px] text-slate-300 overflow-x-auto leading-relaxed">
+                  {mcpSnippet}
+                </pre>
               </div>
             </>
           )}

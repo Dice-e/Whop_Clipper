@@ -1,4 +1,4 @@
-import { AlertCircle, Menu, Plus } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Menu, Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   createCampaignApi,
@@ -6,6 +6,7 @@ import {
   deleteCampaignApi,
   fetchCampaigns,
   fetchDashboard,
+  syncWhopApiCampaignsApi,
   updateCampaignApi,
 } from './api/client';
 import { CampaignDetailDrawer } from './components/CampaignDetailDrawer';
@@ -48,6 +49,8 @@ export default function App() {
   const [editingCampaign, setEditingCampaign] = useState<Campaign | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [initialQueueId, setInitialQueueId] = useState<string | null>(null);
+  const [syncingWhop, setSyncingWhop] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const loadWorkspaceData = useCallback(async () => {
     setLoading(true);
@@ -164,6 +167,23 @@ export default function App() {
     setActiveSection('publish-queue');
   }
 
+  async function handleSyncWhopApi() {
+    setSyncingWhop(true);
+    setSyncNotice(null);
+    setError(null);
+    try {
+      const result = await syncWhopApiCampaignsApi();
+      setSyncNotice(result.notes);
+      if (result.importedCount > 0 || result.updatedCount > 0) {
+        await loadWorkspaceData();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to sync Whop API.');
+    } finally {
+      setSyncingWhop(false);
+    }
+  }
+
   const pageHeading =
     activeSection === 'campaigns'
       ? 'Campaigns & Dashboard'
@@ -228,6 +248,22 @@ export default function App() {
             </div>
           )}
 
+          {syncNotice && activeSection === 'campaigns' && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-blue-500/40 bg-blue-500/10 px-4 py-2.5 text-xs text-blue-200">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 text-blue-400 shrink-0" />
+                <span>{syncNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSyncNotice(null)}
+                className="text-slate-400 hover:text-slate-200 text-[11px]"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {activeSection === 'campaigns' ? (
             <>
               <KpiStrip summary={summary} loading={loading} />
@@ -245,6 +281,8 @@ export default function App() {
                   filteredCount={filteredAndSortedCampaigns.length}
                   totalCount={campaigns.length}
                   onResetFilters={handleResetFilters}
+                  onSyncWhop={handleSyncWhopApi}
+                  syncingWhop={syncingWhop}
                 />
 
                 <CampaignTable
@@ -305,6 +343,7 @@ export default function App() {
       <LocalSettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
+        onWorkspaceChanged={loadWorkspaceData}
       />
     </div>
   );
