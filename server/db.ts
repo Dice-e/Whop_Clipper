@@ -31,6 +31,17 @@ import { getDbPath } from './paths.ts';
 
 let dbInstance: DatabaseSync | null = null;
 
+export function closeDb(): void {
+  if (dbInstance) {
+    try {
+      dbInstance.close();
+    } catch {
+      // ignore if already closed
+    }
+    dbInstance = null;
+  }
+}
+
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
   const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   const exists = columns.some((c) => c.name === column);

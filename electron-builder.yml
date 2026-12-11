@@ -1,0 +1,20 @@
+appId: com.whopclipper.desktop
+productName: Whop Clipper
+directories:
+  output: release
+asar: true
+npmRebuild: false
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - electron/icon.png
+  - package.json
+  - "!**/*.map"
+win:
+  icon: electron/icon.png
+  target:
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: Whop-Clipper-${version}-Portable-win-x64.exe

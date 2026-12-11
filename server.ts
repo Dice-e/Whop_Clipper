@@ -2,9 +2,9 @@ import { execFile } from 'child_process';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
+import type { AddressInfo } from 'net';
 import path from 'path';
 import { promisify } from 'util';
-import { createServer as createViteServer } from 'vite';
 import {
   buildEarningsCsv,
   createCampaign,
@@ -62,7 +62,7 @@ export function createApp() {
   getDb();
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, stage: 4 });
+    res.json({ ok: true, stage: 5 });
   });
 
   app.get('/api/dashboard', (_req, res) => {
@@ -677,19 +677,35 @@ export function createApp() {
   return app;
 }
 
-async function startServer() {
+export interface StartServerOptions {
+  port?: number;
+  host?: string;
+  distDir?: string;
+  mode?: 'dev' | 'production';
+}
+
+export interface StartedServer {
+  port: number;
+  close: () => Promise<void>;
+}
+
+export async function startServer(options: StartServerOptions = {}): Promise<StartedServer> {
   const app = createApp();
-  const port = Number(process.env.PORT || 3000);
-  const isProd = process.env.NODE_ENV === 'production';
+  const requestedPort = options.port ?? Number(process.env.PORT || 3000);
+  const host = options.host ?? '0.0.0.0';
+  const isProd = options.mode ? options.mode === 'production' : process.env.NODE_ENV === 'production';
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
+    const distDir = path.resolve(
+      options.distDir || process.env.WHOP_CLIPPER_DIST_DIR || path.resolve(process.cwd(), 'dist')
+    );
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
@@ -698,12 +714,29 @@ async function startServer() {
     }
   }
 
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`Whop Clipper server listening on http://localhost:${port}`);
+  return new Promise<StartedServer>((resolve, reject) => {
+    const server = app.listen(requestedPort, host, () => {
+      const addr = server.address() as AddressInfo | null;
+      const actualPort = addr?.port ?? requestedPort;
+      console.log(`Whop Clipper server listening on http://${host}:${actualPort}`);
+      resolve({
+        port: actualPort,
+        close: () =>
+          new Promise<void>((resClose, rejClose) => {
+            server.close((err) => {
+              if (err) rejClose(err);
+              else resClose();
+            });
+          }),
+      });
+    });
+    server.on('error', reject);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Whop Clipper server:', err);
-  process.exit(1);
-});
+if (process.env.WHOP_CLIPPER_EMBEDDED !== '1' && !process.versions.electron) {
+  startServer().catch((err) => {
+    console.error('Failed to start Whop Clipper server:', err);
+    process.exit(1);
+  });
+}
