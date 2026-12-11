@@ -20,13 +20,12 @@ interface SidebarProps {
 const NAV_ITEMS: Array<{
   id: NavSection;
   label: string;
-  stageTag: string;
   icon: typeof FolderKanban;
 }> = [
-  { id: 'campaigns', label: 'Campaigns', stageTag: 'Stage 1', icon: FolderKanban },
-  { id: 'clip-studio', label: 'Clip Studio', stageTag: 'Stage 2', icon: Clapperboard },
-  { id: 'publish-queue', label: 'Publish Queue', stageTag: 'Stage 3', icon: ListChecks },
-  { id: 'earnings', label: 'Earnings', stageTag: 'Stage 4', icon: DollarSign },
+  { id: 'campaigns', label: 'Campaigns', icon: FolderKanban },
+  { id: 'clip-studio', label: 'Clip Studio', icon: Clapperboard },
+  { id: 'publish-queue', label: 'Publish Queue', icon: ListChecks },
+  { id: 'earnings', label: 'Earnings', icon: DollarSign },
 ];
 
 export function Sidebar({
@@ -66,19 +65,14 @@ export function Sidebar({
                 onSelectSection(item.id);
                 onCloseMobile();
               }}
-              className={`group flex w-full items-center justify-between rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+              className={`group flex w-full items-center gap-2.5 rounded-md px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
                 isActive
                   ? 'bg-blue-500/12 text-blue-400 border border-blue-500/25'
                   : 'text-slate-300 hover:bg-slate-800/60 hover:text-slate-100 border border-transparent'
               }`}
             >
-              <span className="flex items-center gap-2.5 truncate">
-                <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-blue-400' : 'text-slate-400'}`} />
-                <span className="truncate">{item.label}</span>
-              </span>
-              <span className="text-[11px] font-medium text-blue-400/90 shrink-0">
-                {item.stageTag}
-              </span>
+              <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-blue-400' : 'text-slate-400'}`} />
+              <span className="truncate">{item.label}</span>
             </button>
           );
         })}
