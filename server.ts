@@ -831,6 +831,126 @@ export function createApp() {
     }
   });
 
+  app.get('/api/app/check-updates', async (_req, res) => {
+    const currentVersion = '1.0.0';
+    const releasesPageUrl = 'https://github.com/Dice-e/Whop_Clipper/releases';
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 7000);
+
+    try {
+      const ghRes = await fetch('https://api.github.com/repos/Dice-e/Whop_Clipper/releases?per_page=3', {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'WhopClipperDesktop/1.0',
+        },
+        signal: controller.signal,
+      });
+
+      if (ghRes.status === 404 || ghRes.status === 401 || ghRes.status === 403) {
+        res.json({
+          currentVersion,
+          latestTag: '',
+          releaseName: '',
+          publishedAt: '',
+          assetName: '',
+          downloadUrl: releasesPageUrl,
+          releasesPageUrl,
+          updateAvailable: false,
+          isPrivateOrUnavailable: true,
+          notes:
+            'Your GitHub repository is private or has no public release yet. Sign in to GitHub and open Releases to download the latest .exe.',
+        });
+        return;
+      }
+
+      if (!ghRes.ok) {
+        res.json({
+          currentVersion,
+          latestTag: '',
+          releaseName: '',
+          publishedAt: '',
+          assetName: '',
+          downloadUrl: releasesPageUrl,
+          releasesPageUrl,
+          updateAvailable: false,
+          isPrivateOrUnavailable: true,
+          notes: `Could not query GitHub Releases (HTTP ${ghRes.status}). Open GitHub Releases directly to check builds.`,
+        });
+        return;
+      }
+
+      const releases = (await ghRes.json().catch(() => [])) as Array<{
+        tag_name?: string;
+        name?: string;
+        published_at?: string;
+        html_url?: string;
+        assets?: Array<{ name?: string; browser_download_url?: string }>;
+      }>;
+
+      const newest = Array.isArray(releases) ? releases[0] : undefined;
+      if (!newest) {
+        res.json({
+          currentVersion,
+          latestTag: '',
+          releaseName: '',
+          publishedAt: '',
+          assetName: '',
+          downloadUrl: releasesPageUrl,
+          releasesPageUrl,
+          updateAvailable: false,
+          isPrivateOrUnavailable: false,
+          notes: 'No GitHub Releases published yet. Push to main or run the Windows build workflow to publish one.',
+        });
+        return;
+      }
+
+      const exeAsset = newest.assets?.find((a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.exe'));
+      const latestTag = String(newest.tag_name || 'latest');
+      const normalizedRemote = latestTag.replace(/^v/i, '');
+      const semverMatch = /^\d+\.\d+\.\d+$/.test(normalizedRemote);
+      const updateAvailable = semverMatch ? normalizedRemote !== currentVersion : false;
+
+      const rawAssetUrl = exeAsset?.browser_download_url || newest.html_url || releasesPageUrl;
+      const safeDownloadUrl =
+        /^https:\/\/(github\.com|objects\.githubusercontent\.com)\//i.test(rawAssetUrl)
+          ? rawAssetUrl
+          : releasesPageUrl;
+
+      res.json({
+        currentVersion,
+        latestTag,
+        releaseName: String(newest.name || latestTag),
+        publishedAt: String(newest.published_at || ''),
+        assetName: String(exeAsset?.name || ''),
+        downloadUrl: safeDownloadUrl,
+        releasesPageUrl,
+        updateAvailable,
+        isPrivateOrUnavailable: false,
+        notes: updateAvailable
+          ? `New version ${latestTag} is available on GitHub Releases.`
+          : `Latest GitHub Release is "${newest.name || latestTag}" (current app version: v${currentVersion}).`,
+      });
+    } catch (err) {
+      res.json({
+        currentVersion,
+        latestTag: '',
+        releaseName: '',
+        publishedAt: '',
+        assetName: '',
+        downloadUrl: releasesPageUrl,
+        releasesPageUrl,
+        updateAvailable: false,
+        isPrivateOrUnavailable: true,
+        notes:
+          err instanceof Error
+            ? `Update check could not reach GitHub (${err.message}).`
+            : 'Update check could not reach GitHub.',
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
   return app;
 }
 

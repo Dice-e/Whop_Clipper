@@ -371,3 +371,8 @@ export async function restoreWorkspaceBackupApi(backup: WorkspaceBackupData): Pr
   });
 }
 
+export async function checkAppUpdatesApi(): Promise<import('../types/clipper').AppUpdateCheckResult> {
+  return requestJson('/api/app/check-updates');
+}
+
+

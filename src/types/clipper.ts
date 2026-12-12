@@ -383,3 +383,17 @@ export interface WorkspaceBackupData {
     submissions: Record<string, unknown>[];
   };
 }
+
+export interface AppUpdateCheckResult {
+  currentVersion: string;
+  latestTag: string;
+  releaseName: string;
+  publishedAt: string;
+  assetName: string;
+  downloadUrl: string;
+  releasesPageUrl: string;
+  updateAvailable: boolean;
+  isPrivateOrUnavailable: boolean;
+  notes: string;
+}
+

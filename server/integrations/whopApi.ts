@@ -1,5 +1,6 @@
 import type {
   CampaignInput,
+  CampaignStatus,
   Platform,
   WhopApiSyncResult,
   WhopUrlInspectResult,
@@ -111,12 +112,22 @@ interface WhopRemoteItem {
   id?: string;
   name?: string;
   title?: string;
+  description?: string;
   url?: string;
+  status?: string;
   pay_per_1k_views?: number;
   budget?: number;
+  budget_amount?: number;
+  gross_reward_amount?: number;
+  net_reward_amount?: number;
   deadline?: string;
   rules?: string[];
   allowed_platforms?: string[];
+  hosting_account?: {
+    id?: string;
+    title?: string;
+    route?: string;
+  } | null;
 }
 
 function normalizeRemotePlatforms(raw?: string[]): Platform[] {
@@ -132,12 +143,42 @@ function normalizeRemotePlatforms(raw?: string[]): Platform[] {
   return mapped.length > 0 ? Array.from(new Set(mapped)) : ['TikTok', 'YouTube Shorts'];
 }
 
+function normalizeRemoteStatus(raw?: string): CampaignStatus {
+  const lower = (raw || '').toLowerCase();
+  if (lower === 'closed' || lower === 'completed' || lower === 'canceled') return 'completed';
+  if (lower === 'scheduled' || lower === 'paused' || lower === 'draft') return 'paused';
+  return 'active';
+}
+
+async function extractWhopErrorMessage(res: Response): Promise<string> {
+  try {
+    const body = (await res.json()) as {
+      error?: { message?: string; code?: string } | string;
+      message?: string;
+    };
+    if (typeof body?.error === 'object' && body.error?.message) {
+      return body.error.message;
+    }
+    if (typeof body?.error === 'string' && body.error) {
+      return body.error;
+    }
+    if (typeof body?.message === 'string' && body.message) {
+      return body.message;
+    }
+  } catch {
+    // ignore non-JSON body
+  }
+  return `HTTP ${res.status}`;
+}
+
 /**
- * Queries Whop's official API using the API key stored in Git-ignored settings.local.json.
+ * Queries Whop's official API (v1 primary, v5 legacy fallback) using the API key
+ * stored in Git-ignored settings.local.json.
  * Always keeps manual campaign entry as the reliable fallback.
  */
 export async function syncWhopApiCampaigns(): Promise<WhopApiSyncResult> {
-  const apiKey = getWhopApiKey();
+  const rawKey = getWhopApiKey();
+  const apiKey = rawKey.replace(/^Bearer\s+/i, '').trim();
   if (!apiKey) {
     return {
       connected: false,
@@ -150,60 +191,86 @@ export async function syncWhopApiCampaigns(): Promise<WhopApiSyncResult> {
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
+  const headers = {
+    Authorization: `Bearer ${apiKey}`,
+    Accept: 'application/json',
+  };
 
   try {
-    const meRes = await fetch('https://api.whop.com/api/v5/me', {
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
+    // Whop current API v1 account endpoint
+    let meRes = await fetch('https://api.whop.com/api/v1/accounts/me', {
+      headers,
       signal: controller.signal,
     });
 
+    let apiVersion: 'v1' | 'v5' = 'v1';
+
+    // Fallback to legacy v5 endpoint only if v1 returns 404
+    if (meRes.status === 404) {
+      meRes = await fetch('https://api.whop.com/api/v5/me', {
+        headers,
+        signal: controller.signal,
+      });
+      apiVersion = 'v5';
+    }
+
     if (meRes.status === 401 || meRes.status === 403) {
+      const detail = await extractWhopErrorMessage(meRes);
       return {
         connected: false,
         importedCount: 0,
         updatedCount: 0,
         accountLabel: '',
-        notes: 'Whop API rejected the stored key (401/403). Verify your key permissions in Local Settings.',
+        notes: `Whop API rejected the stored key (${detail}). Check that it is an active Whop API key from dash.whop.com/settings/developer without extra spaces.`,
       };
     }
 
     if (!meRes.ok) {
+      const detail = await extractWhopErrorMessage(meRes);
       return {
         connected: false,
         importedCount: 0,
         updatedCount: 0,
         accountLabel: '',
-        notes: `Whop API returned HTTP ${meRes.status}. Keep using manual campaign entry or Prefill from Whop URL.`,
+        notes: `Whop API error (${detail}). Keep using manual campaign entry or Prefill from Whop URL.`,
       };
     }
 
     const meData = (await meRes.json().catch(() => ({}))) as {
+      title?: string;
+      route?: string;
       username?: string;
       email?: string;
       name?: string;
       id?: string;
     };
-    const accountLabel = meData.username || meData.name || meData.email || meData.id || 'Whop Account';
+    const accountLabel =
+      meData.title ||
+      meData.username ||
+      meData.name ||
+      meData.route ||
+      meData.email ||
+      meData.id ||
+      'Whop Account';
 
-    // Check official Whop v5 company bounties/campaigns endpoint if token has company scope
-    const bountiesRes = await fetch('https://api.whop.com/api/v5/company/bounties', {
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
+    const bountiesUrl =
+      apiVersion === 'v1'
+        ? 'https://api.whop.com/api/v1/bounties'
+        : 'https://api.whop.com/api/v5/company/bounties';
+
+    const bountiesRes = await fetch(bountiesUrl, {
+      headers,
       signal: controller.signal,
     });
 
     if (!bountiesRes.ok) {
+      const detail = await extractWhopErrorMessage(bountiesRes);
       return {
         connected: true,
         importedCount: 0,
         updatedCount: 0,
         accountLabel,
-        notes: `Verified Whop API key for ${accountLabel}. Your key does not expose company clipping bounties (HTTP ${bountiesRes.status})—use manual entry or Prefill from Whop URL.`,
+        notes: `Verified Whop API key for ${accountLabel}, but bounties could not be listed (${detail}). Check key scopes (bounty:read) or use manual entry / Prefill from URL.`,
       };
     }
 
@@ -216,7 +283,7 @@ export async function syncWhopApiCampaigns(): Promise<WhopApiSyncResult> {
         importedCount: 0,
         updatedCount: 0,
         accountLabel,
-        notes: `Connected to Whop API as ${accountLabel}. No company clipping bounties were returned on this account.`,
+        notes: `Connected to Whop API as ${accountLabel}. No clipping bounties were returned on this account (Whop's API only returns bounties hosted by your company/app—add creator marketplace campaigns manually or via Prefill from URL).`,
       };
     }
 
@@ -228,19 +295,36 @@ export async function syncWhopApiCampaigns(): Promise<WhopApiSyncResult> {
     for (const item of remoteItems) {
       const name = String(item.title || item.name || '').trim().slice(0, 120);
       if (!name) continue;
-      const link = item.url && /^https?:\/\//i.test(item.url) ? item.url : 'https://whop.com';
+
+      const hostRoute = item.hosting_account?.route?.trim();
+      const fallbackUrl = hostRoute ? `https://whop.com/${hostRoute}` : 'https://whop.com';
+      const link = item.url && /^https?:\/\//i.test(item.url) ? item.url : fallbackUrl;
+
+      const budget = Math.max(
+        0,
+        Number(item.budget_amount ?? item.budget ?? item.gross_reward_amount ?? 0) || 0
+      );
+      const payPer1kViews = Math.max(
+        0,
+        Number(item.pay_per_1k_views ?? item.net_reward_amount ?? item.gross_reward_amount ?? 0) || 0
+      );
+
+      const rulesList = Array.isArray(item.rules)
+        ? item.rules.map((r) => ({ ruleText: String(r), isRequired: true }))
+        : item.description
+          ? [{ ruleText: String(item.description).slice(0, 280), isRequired: true }]
+          : [];
+
       const input: CampaignInput = {
         name,
         link,
-        payPer1kViews: Math.max(0, Number(item.pay_per_1k_views) || 0),
-        budget: Math.max(0, Number(item.budget) || 0),
+        payPer1kViews,
+        budget,
         allowedPlatforms: normalizeRemotePlatforms(item.allowed_platforms),
         deadline: item.deadline && /^\d{4}-\d{2}-\d{2}$/.test(item.deadline) ? item.deadline : defaultDeadline,
         sourceFootageLink: '',
-        status: 'active',
-        rules: Array.isArray(item.rules)
-          ? item.rules.map((r) => ({ ruleText: String(r), isRequired: true }))
-          : [],
+        status: normalizeRemoteStatus(item.status),
+        rules: rulesList,
       };
 
       const match = existing.find(

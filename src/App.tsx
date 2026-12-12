@@ -19,6 +19,7 @@ import { KpiStrip } from './components/KpiStrip';
 import { LocalSettingsModal } from './components/LocalSettingsModal';
 import { PublishQueueView } from './components/PublishQueueView';
 import { type NavSection, Sidebar } from './components/Sidebar';
+import { BugReportModal, HelpModal, UpdatesModal } from './components/SupportModals';
 import type {
   Campaign,
   CampaignInput,
@@ -48,6 +49,9 @@ export default function App() {
   const [formOpen, setFormOpen] = useState(false);
   const [editingCampaign, setEditingCampaign] = useState<Campaign | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [updatesOpen, setUpdatesOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [bugReportOpen, setBugReportOpen] = useState(false);
   const [initialQueueId, setInitialQueueId] = useState<string | null>(null);
   const [syncingWhop, setSyncingWhop] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
@@ -199,6 +203,9 @@ export default function App() {
         activeSection={activeSection}
         onSelectSection={setActiveSection}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenUpdates={() => setUpdatesOpen(true)}
+        onOpenHelp={() => setHelpOpen(true)}
+        onOpenBugReport={() => setBugReportOpen(true)}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
       />
@@ -345,6 +352,11 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         onWorkspaceChanged={loadWorkspaceData}
       />
+
+      {/* Updates, Help & Bug Report Modals */}
+      <UpdatesModal open={updatesOpen} onClose={() => setUpdatesOpen(false)} />
+      <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
+      <BugReportModal open={bugReportOpen} onClose={() => setBugReportOpen(false)} />
     </div>
   );
 }

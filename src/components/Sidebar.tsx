@@ -1,8 +1,11 @@
 import {
+  Bug,
   Clapperboard,
   DollarSign,
   FolderKanban,
+  HelpCircle,
   ListChecks,
+  RefreshCw,
   Settings,
   X,
 } from 'lucide-react';
@@ -13,6 +16,9 @@ interface SidebarProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
   onOpenSettings: () => void;
+  onOpenUpdates: () => void;
+  onOpenHelp: () => void;
+  onOpenBugReport: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -32,6 +38,9 @@ export function Sidebar({
   activeSection,
   onSelectSection,
   onOpenSettings,
+  onOpenUpdates,
+  onOpenHelp,
+  onOpenBugReport,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -78,15 +87,51 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Bottom Local Settings Action */}
-      <div className="border-t border-slate-800/90 p-3">
+      {/* Bottom Utility & Settings Actions */}
+      <div className="border-t border-slate-800/90 p-3 space-y-1">
+        <button
+          type="button"
+          onClick={() => {
+            onOpenUpdates();
+            onCloseMobile();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800/60 hover:text-slate-100 transition-colors whitespace-nowrap"
+        >
+          <RefreshCw className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+          <span>Check Updates</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onOpenHelp();
+            onCloseMobile();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800/60 hover:text-slate-100 transition-colors whitespace-nowrap"
+        >
+          <HelpCircle className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+          <span>Help</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onOpenBugReport();
+            onCloseMobile();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800/60 hover:text-slate-100 transition-colors whitespace-nowrap"
+        >
+          <Bug className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+          <span>Report Bug</span>
+        </button>
+
         <button
           type="button"
           onClick={() => {
             onOpenSettings();
             onCloseMobile();
           }}
-          className="flex w-full items-center gap-2.5 rounded-md px-3 py-2.5 text-sm font-medium text-slate-300 hover:bg-slate-800/60 hover:text-slate-100 transition-colors whitespace-nowrap"
+          className="flex w-full items-center gap-2.5 rounded-md px-3 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-800/60 hover:text-slate-100 transition-colors whitespace-nowrap"
         >
           <Settings className="h-4 w-4 text-slate-400 shrink-0" />
           <span>Local Settings</span>
