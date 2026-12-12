@@ -10,7 +10,9 @@ import type {
   TranscriptSegmentSuggestion,
   TranscriptWordTiming,
   TranscriptionPreviewResult,
+  VideoZoomMode,
 } from '../../src/types/clipper.ts';
+import { assertSafePublicMediaUrl } from '../security.ts';
 import { readRawLocalSettings } from '../settings.ts';
 import type {
   ExportVerticalClipOptions,
@@ -116,15 +118,77 @@ function getAssForceStyle(style: CaptionStyle): string {
   }
 }
 
-function getCropFilter(cropFocus?: CropFocus): string {
+function getCropFilter(cropFocus?: CropFocus, height = 1920): string {
   switch (cropFocus) {
     case 'left':
-      return 'crop=1080:1920:0:0';
+      return `crop=1080:${height}:0:0`;
     case 'right':
-      return 'crop=1080:1920:iw-1080:0';
+      return `crop=1080:${height}:iw-1080:0`;
     case 'center':
     default:
-      return 'crop=1080:1920:(iw-1080)/2:0';
+      return `crop=1080:${height}:(iw-1080)/2:0`;
+  }
+}
+
+function getZoomFilters(zoomMode: VideoZoomMode | undefined, durationSeconds: number): string[] {
+  const safeDur = Math.max(1, Math.round(durationSeconds * 10) / 10);
+  if (zoomMode === 'slow-push') {
+    return [
+      `scale=w='trunc(1080*(1+0.12*min(t/${safeDur},1))/2)*2':h='trunc(1920*(1+0.12*min(t/${safeDur},1))/2)*2':eval=frame`,
+      'crop=1080:1920:(iw-1080)/2:(ih-1920)/2',
+    ];
+  }
+  if (zoomMode === 'punch-in') {
+    return [
+      `scale=w='trunc(1080*(1+0.12*lt(mod(t,6),3))/2)*2':h='trunc(1920*(1+0.12*lt(mod(t,6),3))/2)*2':eval=frame`,
+      'crop=1080:1920:(iw-1080)/2:(ih-1920)/2',
+    ];
+  }
+  return [];
+}
+
+function wrapHookTextForBanner(raw: string): string {
+  const clean = raw.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90);
+  if (!clean) return '';
+  const words = clean.split(' ');
+  const lines: string[] = [];
+  let current = '';
+  for (const word of words) {
+    if (!current) {
+      current = word;
+    } else if (`${current} ${word}`.length <= 24) {
+      current = `${current} ${word}`;
+    } else {
+      lines.push(current);
+      current = word;
+    }
+    if (lines.length === 2) break;
+  }
+  if (current && lines.length < 3) {
+    lines.push(current);
+  }
+  return lines.slice(0, 3).join('\n');
+}
+
+function escapeFfmpegFilterPath(filePath: string): string {
+  return filePath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+}
+
+const ALLOWED_OVERLAY_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+
+function resolveValidOverlayImage(rawPath?: string): string | null {
+  const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!trimmed) return null;
+  const resolved = path.resolve(trimmed);
+  const ext = path.extname(resolved).toLowerCase();
+  if (!ALLOWED_OVERLAY_IMAGE_EXTS.has(ext)) return null;
+  try {
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      return null;
+    }
+    return resolved;
+  } catch {
+    return null;
   }
 }
 
@@ -202,42 +266,56 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     }
 
     const outputPath = resolveInsideDir(settings.outputDir, options.outputFileName);
+    const baseName = path.parse(options.outputFileName).name;
     const duration = Math.max(1, options.endSeconds - options.startSeconds);
 
-    const filterParts = [
-      'scale=1080:1920:force_original_aspect_ratio=increase',
-      getCropFilter(options.cropFocus),
-    ];
+    const tempFilesToCleanup: string[] = [];
+    const postFilters: string[] = [];
 
-    let tempSubPath: string | null = null;
+    // 1. Optional Dynamic Zoom
+    postFilters.push(...getZoomFilters(options.zoomMode, duration));
+
+    // 2. Optional On-Screen Hook Banner (first 4.5s, rendered safely via UTF-8 textfile)
+    const wrappedHook = wrapHookTextForBanner(options.hookText || '');
+    if (wrappedHook) {
+      const hookTextPath = resolveInsideDir(settings.outputDir, `${baseName}.hook.txt`);
+      fs.writeFileSync(hookTextPath, wrappedHook, 'utf8');
+      tempFilesToCleanup.push(hookTextPath);
+      const escapedHookPath = escapeFfmpegFilterPath(hookTextPath);
+      postFilters.push(
+        `drawtext=textfile='${escapedHookPath}':expansion=none:fontcolor=white:fontsize=54:line_spacing=10:box=1:boxcolor=black@0.82:boxborderw=24:x=(w-text_w)/2:y=165:enable='between(t,0,4.5)'`
+      );
+    }
+
+    // 3. Optional Burned-In Captions
+    let hasSubtitles = false;
     if (options.captionsEnabled && options.transcriptText.trim().length > 0) {
       if (options.captionStyle === 'word-highlight') {
         const assContent = buildWordHighlightAss(options.transcriptText, duration);
         if (assContent) {
-          tempSubPath = resolveInsideDir(
-            settings.outputDir,
-            `${path.parse(options.outputFileName).name}.ass`
-          );
-          fs.writeFileSync(tempSubPath, assContent, 'utf8');
-          const escapedAss = tempSubPath.replace(/\\/g, '/').replace(/:/g, '\\:');
-          filterParts.push(`ass='${escapedAss}'`);
+          const tempAssPath = resolveInsideDir(settings.outputDir, `${baseName}.ass`);
+          fs.writeFileSync(tempAssPath, assContent, 'utf8');
+          tempFilesToCleanup.push(tempAssPath);
+          postFilters.push(`ass='${escapeFfmpegFilterPath(tempAssPath)}'`);
+          hasSubtitles = true;
         }
       } else {
         const srtContent = buildSrtFromTranscript(options.transcriptText, duration);
         if (srtContent) {
-          tempSubPath = resolveInsideDir(
-            settings.outputDir,
-            `${path.parse(options.outputFileName).name}.srt`
-          );
-          fs.writeFileSync(tempSubPath, srtContent, 'utf8');
-          const escapedSrt = tempSubPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+          const tempSrtPath = resolveInsideDir(settings.outputDir, `${baseName}.srt`);
+          fs.writeFileSync(tempSrtPath, srtContent, 'utf8');
+          tempFilesToCleanup.push(tempSrtPath);
           const forceStyle = getAssForceStyle(options.captionStyle);
-          filterParts.push(`subtitles='${escapedSrt}':force_style='${forceStyle}'`);
+          postFilters.push(`subtitles='${escapeFfmpegFilterPath(tempSrtPath)}':force_style='${forceStyle}'`);
+          hasSubtitles = true;
         }
       }
     }
 
-    const args = [
+    // 4. Optional Campaign Logo / Watermark Image Overlay
+    const validOverlay = resolveValidOverlayImage(options.overlayAssetPath);
+
+    const args: string[] = [
       '-y',
       '-ss',
       String(options.startSeconds),
@@ -245,15 +323,50 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       String(options.endSeconds),
       '-i',
       resolvedInput,
-      '-vf',
-      filterParts.join(','),
-      '-c:v',
-      'libx264',
-      '-preset',
-      'fast',
-      '-crf',
-      '20',
     ];
+
+    if (validOverlay) {
+      args.push('-i', validOverlay);
+    }
+
+    const isSplitScreen = options.layoutMode === 'split-screen';
+    const postChain = postFilters.length > 0 ? `,${postFilters.join(',')}` : '';
+
+    if (isSplitScreen || validOverlay) {
+      const graphParts: string[] = [];
+
+      if (isSplitScreen) {
+        graphParts.push(
+          `[0:v]split=2[vtop][vbot]`,
+          `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 960)}[top]`,
+          `[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot]`,
+          `[top][bot]vstack=inputs=2${postChain}[vbase]`
+        );
+      } else {
+        graphParts.push(
+          `[0:v]scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)}${postChain}[vbase]`
+        );
+      }
+
+      if (validOverlay) {
+        graphParts.push(
+          `[1:v]scale=160:-1[logo]`,
+          `[vbase][logo]overlay=x=W-w-44:y=60[vout]`
+        );
+      }
+
+      const finalLabel = validOverlay ? '[vout]' : '[vbase]';
+      args.push('-filter_complex', graphParts.join(';'), '-map', finalLabel, '-map', '0:a?');
+    } else {
+      const singleChain = [
+        'scale=1080:1920:force_original_aspect_ratio=increase',
+        getCropFilter(options.cropFocus, 1920),
+        ...postFilters,
+      ];
+      args.push('-vf', singleChain.join(','));
+    }
+
+    args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '20');
 
     if (options.trimSilence) {
       args.push('-af', 'silenceremove=stop_periods=-1:stop_duration=0.45:stop_threshold=-38dB');
@@ -261,28 +374,37 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     args.push('-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', outputPath);
 
-    await execFileAsync(settings.ffmpegPath, args);
+    try {
+      await execFileAsync(settings.ffmpegPath, args, { maxBuffer: 20 * 1024 * 1024 });
+    } finally {
+      for (const tempFile of tempFilesToCleanup) {
+        try {
+          if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+
+    const activeEffects = [
+      isSplitScreen ? 'split-screen' : `${options.cropFocus || 'center'} crop`,
+      options.zoomMode && options.zoomMode !== 'none' ? options.zoomMode : '',
+      wrappedHook ? 'hook banner' : '',
+      hasSubtitles ? `${options.captionStyle} captions` : '',
+      validOverlay ? 'logo overlay' : '',
+      options.trimSilence ? 'silence-trimmed' : '',
+    ].filter(Boolean);
 
     return {
       adapter: 'local',
       outputPath,
       durationSeconds: Math.round(duration * 100) / 100,
-      notes: tempSubPath
-        ? `Exported locally to 1080x1920 MP4 (${options.cropFocus || 'center'} crop, ${options.captionStyle} captions) via FFmpeg.`
-        : `Exported locally to 1080x1920 MP4 (${options.cropFocus || 'center'} crop) via FFmpeg.`,
+      notes: `Exported locally to 1080x1920 MP4 (${activeEffects.join(', ')}) via FFmpeg.`,
     };
   }
 
   async downloadFootage(url: string): Promise<DownloadFootageResult> {
-    let parsed: URL;
-    try {
-      parsed = new URL(url.trim());
-    } catch {
-      throw new Error('Provide a valid http:// or https:// video URL.');
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('Only http:// and https:// URLs are supported.');
-    }
+    const parsed = await assertSafePublicMediaUrl(url, true);
 
     const settings = readRawLocalSettings();
     const sourcesDir = path.resolve(settings.outputDir, 'sources');

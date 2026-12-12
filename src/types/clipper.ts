@@ -161,6 +161,8 @@ export interface TranscriptionPreviewResult {
 export type ClipStatus = 'in_progress' | 'ready' | 'posted';
 export type CaptionStyle = 'bold-bottom' | 'center-highlight' | 'word-highlight' | 'minimal-clean';
 export type CropFocus = 'left' | 'center' | 'right';
+export type VideoZoomMode = 'none' | 'slow-push' | 'punch-in';
+export type VideoLayoutMode = 'single' | 'split-screen';
 
 export interface SourceVideo {
   id: string;
@@ -211,6 +213,10 @@ export interface Clip {
   captionsEnabled: boolean;
   cropFocus: CropFocus;
   trimSilence: boolean;
+  hookText: string;
+  zoomMode: VideoZoomMode;
+  layoutMode: VideoLayoutMode;
+  overlayAssetPath: string;
   outputFilePath: string;
   adapterMode: 'mock' | 'local';
   exportNotes: string;
@@ -233,6 +239,10 @@ export interface ClipCreateInput {
   captionsEnabled?: boolean;
   cropFocus?: CropFocus;
   trimSilence?: boolean;
+  hookText?: string;
+  zoomMode?: VideoZoomMode;
+  layoutMode?: VideoLayoutMode;
+  overlayAssetPath?: string;
 }
 
 export interface ClipUpdateInput {
@@ -244,7 +254,18 @@ export interface ClipUpdateInput {
   captionsEnabled?: boolean;
   cropFocus?: CropFocus;
   trimSilence?: boolean;
+  hookText?: string;
+  zoomMode?: VideoZoomMode;
+  layoutMode?: VideoLayoutMode;
+  overlayAssetPath?: string;
   status?: ClipStatus;
+}
+
+export interface AutoFindClipsResult {
+  video: SourceVideo;
+  clips: Clip[];
+  usedAi: boolean;
+  notes: string;
 }
 
 // Stage 3: Publishing Queue types

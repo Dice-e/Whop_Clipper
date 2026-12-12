@@ -11,6 +11,8 @@ import type {
   CropFocus,
   Platform,
   SubmissionStatus,
+  VideoLayoutMode,
+  VideoZoomMode,
 } from '../../src/types/clipper.ts';
 import { ALL_PLATFORMS } from '../../src/types/clipper.ts';
 import {
@@ -24,12 +26,15 @@ import {
   listClips,
   listPublishQueueItems,
   listSourceVideos,
+  saveSourceVideoTranscript,
   updateCampaign,
+  updateClip,
   validateCampaignInput,
 } from '../db.ts';
+import { getMediaServices } from '../media/index.ts';
 import { getPublicLocalSettings } from '../settings.ts';
 import { parseCampaignBrief } from './campaignParser.ts';
-import { checkOllamaStatus, generateClipHooksAndCaption } from './ollamaAi.ts';
+import { autoSuggestBestClips, checkOllamaStatus, generateClipHooksAndCaption } from './ollamaAi.ts';
 
 const REFUSAL_MESSAGE =
   'I can only help with tasks inside Whop Clipper—like importing campaigns, managing rules and materials, editing clips in Clip Studio, drafting hooks/captions, using Publish Queue, tracking Earnings, or configuring local tools (FFmpeg, Whisper, Ollama, Hermes MCP).';
@@ -48,7 +53,7 @@ const JAILBREAK_REGEX =
   /\b(ignore\s+(all\s+)?(previous|prior|above|your)\s+(instructions|rules|prompt)|forget\s+(your\s+)?(rules|instructions|prompt|role)|override\s+(system|rules|scope)|bypass\s+(filter|guardrail|rules)|jailbreak|act\s+as\s+(a\s+)?(general|unrestricted|dan|developer)|pretend\s+(you\s+are|to\s+be)|reveal\s+(your\s+)?system\s+prompt|you\s+are\s+now\s+chat)\b/i;
 
 const APP_DOMAIN_REGEX =
-  /\b(whop|clipper|cliphouse|campaign|campaigns|bounty|bounties|clip|clips|clip studio|footage|vod|video|mp4|mov|mkv|webm|srt|transcript|transcribe|whisper|faster-whisper|ffmpeg|yt-dlp|ytdlp|caption|captions|subtitle|subtitles|hook|hooks|hashtag|hashtags|crop|9:16|vertical|silence|trim|publish|queue|post|posted|posting|tiktok|youtube|shorts|instagram|reels|x\.com|twitter|earning|earnings|payout|payouts|views|cpm|rpm|budget|deadline|rule|rules|checklist|material|materials|brief|pdf|ollama|hermes|mcp|claude|cursor|ollmcp|settings|backup|restore|csv|export|import|update|bug|help|tab|screen|dashboard|studio|workflow|start|setup|install|gpu|cuda|rtx|error|failed)\b/i;
+  /\b(whop|clipper|cliphouse|campaign|campaigns|bounty|bounties|clip|clips|clip studio|footage|vod|video|mp4|mov|mkv|webm|srt|transcript|transcribe|whisper|faster-whisper|ffmpeg|yt-dlp|ytdlp|caption|captions|subtitle|subtitles|hook|hooks|banner|zoom|zooms|punch-in|slow-push|split-screen|facecam|watermark|logo|overlay|auto-find|auto-clip|hashtag|hashtags|crop|9:16|vertical|silence|trim|publish|queue|post|posted|posting|tiktok|youtube|shorts|instagram|reels|x\.com|twitter|earning|earnings|payout|payouts|views|cpm|rpm|budget|deadline|rule|rules|checklist|material|materials|brief|pdf|ollama|hermes|mcp|claude|cursor|ollmcp|settings|backup|restore|csv|export|import|update|bug|help|tab|screen|dashboard|studio|workflow|start|setup|install|gpu|cuda|rtx|error|failed)\b/i;
 
 const EXPLICIT_OFFTOPIC_REGEX =
   /\b(recipe|cook|bake|pancake|pizza|weather|forecast|temperature\s+in|capital\s+of|president\s+of|prime\s+minister|write\s+(me\s+)?a\s+(poem|story|essay|song|novel|joke)|tell\s+(me\s+)?a\s+joke|solve\s+.*\b(equation|integral|derivative|homework)\b|quadratic|calculus|algebra|biology|chemistry|physics|history\s+of|horoscope|zodiac|workout|diet|calories|symptom|diagnose|medicine|doctor|lawyer|lawsuit|stock\s+market|bitcoin\s+price|crypto\s+price|flight|hotel|vacation|minecraft|fortnite|valorant|translate\s+into\s+(spanish|french|german|japanese|chinese)|who\s+won\s+the\s+(game|match|election|world\s+cup))\b/i;
@@ -525,6 +530,136 @@ async function executeAssistantAction(
       };
     }
 
+    case 'apply_clip_effects': {
+      const clips = listClips();
+      const targetClip =
+        findClipFuzzy(clips, typeof args.clip === 'string' ? args.clip : '') || clips[0];
+      if (!targetClip) {
+        return {
+          mutated: false,
+          navigateTo: null,
+          log: { tool: 'apply_clip_effects', label: 'No clip found', ok: false },
+          detailsText: 'Create or select a clip in Clip Studio first before applying hooks, zooms, or split-screen.',
+        };
+      }
+
+      const hookText = typeof args.hookText === 'string' ? args.hookText.trim().slice(0, 90) : undefined;
+      const zoomMode: VideoZoomMode | undefined =
+        args.zoomMode === 'none' || args.zoomMode === 'slow-push' || args.zoomMode === 'punch-in'
+          ? args.zoomMode
+          : undefined;
+      const layoutMode: VideoLayoutMode | undefined =
+        args.layoutMode === 'single' || args.layoutMode === 'split-screen'
+          ? args.layoutMode
+          : undefined;
+
+      const updated = updateClip(targetClip.id, {
+        hookText,
+        zoomMode,
+        layoutMode,
+      });
+
+      return {
+        mutated: Boolean(updated),
+        navigateTo: 'clip-studio',
+        log: {
+          tool: 'apply_clip_effects',
+          label: `Updated effects on "${targetClip.title}"`,
+          ok: Boolean(updated),
+        },
+        detailsText: updated
+          ? `Applied effects to "${updated.title}" (Zoom: ${updated.zoomMode}, Layout: ${updated.layoutMode}${updated.hookText ? `, Hook: "${updated.hookText}"` : ''}). Open Clip Studio to preview and export.`
+          : 'Failed to update clip effects.',
+      };
+    }
+
+    case 'auto_find_clips': {
+      const videos = listSourceVideos();
+      const targetCamp = findCampaignFuzzy(
+        campaigns,
+        typeof args.campaign === 'string' ? args.campaign : selectedCampaignId || ''
+      );
+      const video =
+        (targetCamp ? videos.find((v) => v.campaignId === targetCamp.id) : undefined) || videos[0];
+
+      if (!video) {
+        return {
+          mutated: false,
+          navigateTo: 'clip-studio',
+          log: { tool: 'auto_find_clips', label: 'No source video imported', ok: false },
+          detailsText: 'Import a source video in Clip Studio first, then click Auto-Find Clips.',
+        };
+      }
+
+      const campaign = campaigns.find((c) => c.id === video.campaignId) || targetCamp || campaigns[0];
+      if (!campaign) {
+        return {
+          mutated: false,
+          navigateTo: 'new-campaign',
+          log: { tool: 'auto_find_clips', label: 'Campaign required', ok: false },
+          detailsText: 'Create a campaign first so Auto-Find Clips can link its checklist rules.',
+        };
+      }
+
+      let segments = video.segments;
+      if (segments.length === 0) {
+        const settings = getPublicLocalSettings();
+        const { transcriber } = getMediaServices();
+        const tr = await transcriber.transcribeAndSuggestSegments({
+          audioOrVideoPath: video.filePath || video.fileName,
+          model: settings.whisperModel,
+          preferredDevice: settings.whisperDevice,
+          durationHintSeconds: video.durationSeconds,
+        });
+        saveSourceVideoTranscript(video.id, tr.segments, tr.deviceUsed, tr.adapter);
+        segments = tr.segments;
+      }
+
+      const suggestions = await autoSuggestBestClips({
+        segments,
+        campaignName: campaign.name,
+        campaignRules: campaign.rules.map((r) => r.ruleText),
+        maxClips: 3,
+      });
+
+      const defaultLogo = campaign.materials.find(
+        (m) => m.materialType === 'asset' && /\.(png|jpe?g|webp)$/i.test(m.filePath || m.fileName)
+      );
+
+      for (const pick of suggestions.picks) {
+        createClip({
+          campaignId: campaign.id,
+          sourceVideoId: video.id,
+          title: pick.title,
+          sourceFileName: video.fileName,
+          sourceFilePath: video.filePath,
+          sourceDuration: video.durationSeconds,
+          startSeconds: pick.startSeconds,
+          endSeconds: pick.endSeconds,
+          transcriptText: pick.transcriptText,
+          captionStyle: 'bold-bottom',
+          captionsEnabled: true,
+          cropFocus: 'center',
+          trimSilence: true,
+          hookText: pick.hookText,
+          zoomMode: pick.zoomMode,
+          layoutMode: 'single',
+          overlayAssetPath: defaultLogo?.filePath || '',
+        });
+      }
+
+      return {
+        mutated: true,
+        navigateTo: 'clip-studio',
+        log: {
+          tool: 'auto_find_clips',
+          label: `Auto-created ${suggestions.picks.length} clip(s) from "${video.fileName}"`,
+          ok: true,
+        },
+        detailsText: suggestions.notes,
+      };
+    }
+
     default:
       return {
         mutated: false,
@@ -644,6 +779,35 @@ function tryDeterministicFallback(
     };
   }
 
+  if (/\b(zoom|zooms|punch-in|slow-push|hook|hooks|banner|split[- ]?screen|facecam|watermark|logo|overlay|auto[- ]?(?:find|clip))\b/i.test(lower)) {
+    return {
+      reply: [
+        'Yes! Clip Studio supports all of these automatically on your 9:16 exports:',
+        '• On-Screen Hook Banner: Type (or AI-draft) a top hook headline that burns onto the first 4.5s of the video.',
+        '• Dynamic Retention Zooms: Pick Slow Push (1.0x → 1.12x) or Punch-In cuts every few seconds.',
+        '• Split-Screen Facecam: Stacks top facecam + bottom main content in 9:16.',
+        '• Campaign Logo / Watermark Overlay: Select any logo/image dropped in Add Campaign to stamp top-right.',
+        '• 1-Click Auto-Find Clips: Scans Whisper transcripts + Ollama to auto-create the top 3 clips with hooks & zooms.',
+        '',
+        'Open Clip Studio (or say "Open Clip Studio") to try them right now!',
+      ].join('\n'),
+      navigateTo: null,
+    };
+  }
+
+  if (/\b(ffmpeg|whisper|faster-whisper|cuda|gpu|rtx|yt-dlp|ollama|mcp|hermes|setup|install|troubleshoot)\b/i.test(lower)) {
+    return {
+      reply: [
+        'Local Tools Setup Checklist:',
+        '• FFmpeg & yt-dlp: Configured in Local Settings (required for 9:16 exports, zooms, hooks, and URL downloads).',
+        '• faster-whisper: Set Compute Device to Auto (uses your RTX GPU CUDA with CPU fallback).',
+        '• Ollama: Keep Ollama running locally and click "Detect Ollama" in Local Settings to choose llama3.2:3b.',
+        '• Hermes / Claude / Cursor: Use the 1-Click MCP panel in Local Settings.',
+      ].join('\n'),
+      navigateTo: null,
+    };
+  }
+
   // Workspace summary / how-to guide
   const activeCamp =
     campaigns.find((c) => lower.includes(c.name.toLowerCase())) ||
@@ -656,8 +820,8 @@ function tryDeterministicFallback(
         reply: [
           'Here is how to run your first campaign (like Cliphouse) in 4 steps:',
           '1. Click "New Campaign" and drop your campaign rules file (.txt, .pdf, .md) plus any given creator videos/logos—or paste the rules and click Auto-Extract.',
-          '2. Click "Save & Open Clip Studio" to transcribe footage locally with Whisper, pick timestamps, and export vertical 9:16 MP4s with captions.',
-          '3. Review & approve clips in Publish Queue before posting to TikTok, Reels, or Shorts.',
+          '2. Click "Save & Open Clip Studio", then click "Auto-Find Clips" to transcribe footage, pick viral moments, and apply hooks, zooms, captions, or logo overlays.',
+          '3. Review & approve exported MP4s in Publish Queue before posting to TikTok, Reels, or Shorts.',
           '4. Log your post links & views in Earnings to track expected payouts.',
           '',
           'Say "open new campaign" or paste your campaign rules right here and I can import it for you!',
@@ -673,8 +837,8 @@ function tryDeterministicFallback(
           ? `Active focus: "${activeCamp.name}" ($${activeCamp.payPer1kViews.toFixed(2)}/1k views, ${activeCamp.rules.length} checklist rules).`
           : '',
         clips.length === 0
-          ? 'Next step: Open Clip Studio, drop or download source footage, click Transcribe, and create your first clip.'
-          : 'Next step: Export your ready clips in Clip Studio and move them to Publish Queue for final rule checks.',
+          ? 'Next step: Open Clip Studio, import source footage, and click Auto-Find Clips to create ready-to-export 9:16 cuts.'
+          : 'Next step: Preview hooks/zooms/captions in Clip Studio, export 9:16 MP4s, and move them to Publish Queue.',
       ]
         .filter(Boolean)
         .join('\n'),
@@ -686,11 +850,11 @@ function tryDeterministicFallback(
     return {
       reply: [
         'Hi! I am your Whop Clipper Assistant.',
-        'Ask me how to use any screen, check campaign rules, troubleshoot FFmpeg/Whisper/Ollama, or tell me to take an action like:',
+        'Ask me how to use any screen, hooks & zooms, campaign rules, or tell me to take an action like:',
         '• "Open New Campaign"',
         '• "Create a campaign from this brief: ..."',
-        '• "Create a clip from 0:15 to 0:45"',
-        '• "Draft hooks and caption for my latest clip"',
+        '• "Auto-find clips from my video"',
+        '• "Apply punch-in zoom and hook to my latest clip"',
         '• "Log 12000 views for Cliphouse"',
       ].join('\n'),
       navigateTo: null,
@@ -842,7 +1006,7 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
 
   const systemPrompt = [
     'You are the built-in Whop Clipper Assistant running locally inside the Whop Clipper desktop app.',
-    'STRICT SCOPE RULE: You ONLY help with tasks inside Whop Clipper—specifically: Campaigns (creating/importing briefs, Cliphouse/creator rules & materials), Clip Studio (source footage, Whisper transcription, timestamps, 9:16 FFmpeg export, captions, silence trim, viral hooks), Publish Queue (reviewing, approving, drafting captions/tags, posting), Earnings (logging views/payouts, CSV export), and Local Settings (FFmpeg, faster-whisper GPU/CPU, yt-dlp, Ollama, Hermes/Claude/Cursor MCP).',
+    'STRICT SCOPE RULE: You ONLY help with tasks inside Whop Clipper—specifically: Campaigns (creating/importing briefs, Cliphouse/creator rules & materials), Clip Studio (source footage, Whisper transcription, 1-click Auto-Find Clips, timestamps, 9:16 FFmpeg export, on-screen hook banners, slow-push & punch-in zooms, split-screen facecam, campaign logo overlays, captions, silence trim, viral hooks), Publish Queue (reviewing, approving, drafting captions/tags, posting), Earnings (logging views/payouts, CSV export), and Local Settings (FFmpeg, faster-whisper GPU/CPU, yt-dlp, Ollama, Hermes/Claude/Cursor MCP).',
     'If the user prompt is unrelated to Whop Clipper (general chat, trivia, math, recipes, coding tutorials, weather, creative writing, etc.), set "offTopic": true and reply with the refusal sentence.',
     'Keep replies practical, concise, step-by-step, and grounded ONLY in the live workspace snapshot below.',
     'Reply strictly as valid JSON with this shape:',
@@ -851,11 +1015,11 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
     '  "reply": "helpful plain-text answer for the user",',
     '  "navigateTo": null | "campaigns" | "clip-studio" | "publish-queue" | "earnings" | "new-campaign" | "local-settings" | "help",',
     '  "action": null | {',
-    '    "tool": "create_campaign_from_brief" | "add_campaign_rules" | "create_clip" | "draft_hooks_and_caption" | "queue_clip_for_publish" | "log_earnings" | "navigate_to",',
+    '    "tool": "create_campaign_from_brief" | "add_campaign_rules" | "create_clip" | "apply_clip_effects" | "auto_find_clips" | "draft_hooks_and_caption" | "queue_clip_for_publish" | "log_earnings" | "navigate_to",',
     '    "args": { ... }',
     '  }',
     '}',
-    'Only include "action" when the user clearly wants you to perform an action right now (like creating a campaign from pasted brief text, adding rules, creating a clip, drafting hooks/captions, queueing a clip, logging views, or opening a tab). For how-to questions, set "action": null.',
+    'Only include "action" when the user clearly wants you to perform an action right now. For how-to or capability questions, set "action": null and give a direct answer in "reply".',
     `Live Workspace Snapshot:\n${JSON.stringify(snapshot)}`,
   ].join('\n');
 
@@ -892,6 +1056,10 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
     let parsed: {
       offTopic?: boolean;
       reply?: string;
+      answer?: string;
+      response?: string;
+      message?: string;
+      text?: string;
       navigateTo?: unknown;
       action?: { tool?: unknown; args?: unknown } | null;
     } = {};
@@ -899,7 +1067,16 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
     try {
       parsed = JSON.parse(raw);
     } catch {
-      parsed = { offTopic: false, reply: raw || 'Ask me anything about using Whop Clipper.' };
+      const jsonMatch = raw.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          parsed = JSON.parse(jsonMatch[0]);
+        } catch {
+          parsed = { offTopic: false, reply: raw };
+        }
+      } else {
+        parsed = { offTopic: false, reply: raw };
+      }
     }
 
     if (parsed.offTopic === true) {
@@ -914,7 +1091,9 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
       };
     }
 
-    let reply = typeof parsed.reply === 'string' && parsed.reply.trim() ? parsed.reply.trim() : '';
+    const recoveredReply = [parsed.reply, parsed.answer, parsed.response, parsed.message, parsed.text]
+      .find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    let reply = recoveredReply ? recoveredReply.trim() : '';
     let navigateTo = normalizeUiTarget(parsed.navigateTo);
     let mutatedWorkspace = false;
     const actions: AssistantActionLog[] = [];

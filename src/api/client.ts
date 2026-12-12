@@ -4,6 +4,7 @@ import type {
   AppUpdateCheckResult,
   AssistantChatInput,
   AssistantChatResult,
+  AutoFindClipsResult,
   Campaign,
   CampaignBriefParseInput,
   CampaignBriefParseResult,
@@ -43,6 +44,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: {
       'Content-Type': 'application/json',
+      'X-Whop-Clipper-Client': '1',
       ...(init?.headers ?? {}),
     },
     ...init,
@@ -149,6 +151,20 @@ export async function transcribeSourceVideoApi(videoId: string): Promise<{
 }> {
   return requestJson(`/api/videos/${encodeURIComponent(videoId)}/transcribe`, {
     method: 'POST',
+  });
+}
+
+export async function autoFindClipsApi(
+  videoId: string,
+  campaignId?: string | null,
+  maxClips = 3
+): Promise<AutoFindClipsResult> {
+  return requestJson<AutoFindClipsResult>(`/api/videos/${encodeURIComponent(videoId)}/auto-clips`, {
+    method: 'POST',
+    body: JSON.stringify({
+      campaignId: campaignId || undefined,
+      maxClips,
+    }),
   });
 }
 

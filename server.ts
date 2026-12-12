@@ -44,21 +44,29 @@ import {
 import { runScopedAppAssistant } from './server/integrations/appAssistant.ts';
 import { parseCampaignBrief } from './server/integrations/campaignParser.ts';
 import { getMcpConnectionInfo, installMcpClientConfig } from './server/integrations/mcpInstaller.ts';
-import { checkOllamaStatus, generateClipHooksAndCaption } from './server/integrations/ollamaAi.ts';
+import {
+  autoSuggestBestClips,
+  checkOllamaStatus,
+  generateClipHooksAndCaption,
+} from './server/integrations/ollamaAi.ts';
 import { inspectWhopCampaignUrl, syncWhopApiCampaigns } from './server/integrations/whopApi.ts';
 import { getMediaServices } from './server/media/index.ts';
+import { isLoopbackRemoteAddress, isValidOverlayImageExtension } from './server/security.ts';
 import { getPublicLocalSettings, updateLocalSettings } from './server/settings.ts';
 import {
   ALL_PLATFORMS,
   type AssistantChatMessage,
   type AssistantSectionTarget,
   type CaptionStyle,
+  type Clip,
   type ClipStatus,
   type CropFocus,
   type LocalSettingsUpdate,
   type McpInstallTarget,
   type Platform,
   type SubmissionStatus,
+  type VideoLayoutMode,
+  type VideoZoomMode,
 } from './src/types/clipper.ts';
 
 const execFileAsync = promisify(execFile);
@@ -68,6 +76,65 @@ dotenv.config();
 export function createApp() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
+
+  // Embedded desktop loopback guard: reject external LAN/WAN peers when running inside Electron
+  app.use('/api', (req, res, next) => {
+    if (process.env.WHOP_CLIPPER_EMBEDDED === '1' && !isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+      res.status(403).json({ error: 'Local desktop API only accepts loopback connections.' });
+      return;
+    }
+    next();
+  });
+
+  // Same-origin / CSRF guard on mutating API calls (blocks malicious third-party websites calling 127.0.0.1)
+  app.use('/api', (req, res, next) => {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      next();
+      return;
+    }
+
+    const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer.trim() : '';
+    const hasCustomClientHeader = req.headers['x-whop-clipper-client'] === '1';
+
+    if (originHeader) {
+      if (originHeader === 'null') {
+        if (!hasCustomClientHeader) {
+          res.status(403).json({ error: 'Blocked cross-origin request to local Whop Clipper API.' });
+          return;
+        }
+      } else {
+        try {
+          const originHost = new URL(originHeader).host.toLowerCase();
+          if (hostHeader && originHost !== hostHeader) {
+            res.status(403).json({ error: 'Blocked cross-origin request to local Whop Clipper API.' });
+            return;
+          }
+        } catch {
+          res.status(403).json({ error: 'Blocked malformed Origin header.' });
+          return;
+        }
+      }
+    } else if (refererHeader) {
+      try {
+        const refererHost = new URL(refererHeader).host.toLowerCase();
+        if (hostHeader && refererHost !== hostHeader) {
+          res.status(403).json({ error: 'Blocked cross-origin request to local Whop Clipper API.' });
+          return;
+        }
+      } catch {
+        res.status(403).json({ error: 'Blocked malformed Referer header.' });
+        return;
+      }
+    }
+
+    next();
+  });
 
   // Initialize local SQLite database
   getDb();
@@ -244,6 +311,94 @@ export function createApp() {
     }
   });
 
+  app.post('/api/videos/:id/auto-clips', async (req, res) => {
+    try {
+      const video = getSourceVideoById(req.params.id);
+      if (!video) {
+        res.status(404).json({ error: 'Imported video not found.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { campaignId?: unknown; maxClips?: unknown };
+      const allCampaigns = listCampaigns();
+      const targetCampaignId =
+        typeof body.campaignId === 'string' && body.campaignId.trim()
+          ? body.campaignId.trim()
+          : video.campaignId || allCampaigns[0]?.id || '';
+
+      const campaign = targetCampaignId ? getCampaignById(targetCampaignId) : null;
+      if (!campaign) {
+        res.status(400).json({ error: 'Create or select a campaign before running Auto-Find Clips.' });
+        return;
+      }
+
+      let currentVideo = video;
+      if (currentVideo.segments.length === 0) {
+        const settings = getPublicLocalSettings();
+        const { transcriber } = getMediaServices();
+        const transcription = await transcriber.transcribeAndSuggestSegments({
+          audioOrVideoPath: currentVideo.filePath || currentVideo.fileName,
+          model: settings.whisperModel,
+          preferredDevice: settings.whisperDevice,
+          durationHintSeconds: currentVideo.durationSeconds,
+        });
+        const saved = saveSourceVideoTranscript(
+          currentVideo.id,
+          transcription.segments,
+          transcription.deviceUsed,
+          transcription.adapter
+        );
+        if (saved) currentVideo = saved;
+      }
+
+      const suggested = await autoSuggestBestClips({
+        segments: currentVideo.segments,
+        campaignName: campaign.name,
+        campaignRules: campaign.rules.map((r) => r.ruleText),
+        maxClips: typeof body.maxClips === 'number' ? body.maxClips : 3,
+      });
+
+      const matchedLogo = campaign.materials.find((m) =>
+        /\.(png|jpe?g|webp)$/i.test(m.filePath || m.fileName)
+      );
+      const defaultOverlayAsset = matchedLogo ? matchedLogo.filePath || matchedLogo.fileName : '';
+
+      const createdClips: Clip[] = [];
+      for (const pick of suggested.picks) {
+        const clip = createClip({
+          campaignId: campaign.id,
+          sourceVideoId: currentVideo.id,
+          title: pick.title,
+          sourceFileName: currentVideo.fileName,
+          sourceFilePath: currentVideo.filePath,
+          sourceDuration: currentVideo.durationSeconds,
+          startSeconds: pick.startSeconds,
+          endSeconds: pick.endSeconds,
+          transcriptText: pick.transcriptText,
+          captionStyle: 'word-highlight',
+          captionsEnabled: true,
+          cropFocus: 'center',
+          trimSilence: false,
+          hookText: pick.hookText,
+          zoomMode: pick.zoomMode,
+          layoutMode: 'single',
+          overlayAssetPath: defaultOverlayAsset,
+        });
+        createdClips.push(clip);
+      }
+
+      res.status(201).json({
+        video: currentVideo,
+        clips: createdClips,
+        usedAi: suggested.usedAi,
+        modelUsed: suggested.modelUsed,
+        notes: suggested.notes,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Auto-Find Clips failed.' });
+    }
+  });
+
   app.post('/api/videos/download', async (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
@@ -304,6 +459,10 @@ export function createApp() {
       }
 
       const stat = fs.statSync(resolved);
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'Local video target is not a regular file.' });
+        return;
+      }
       const fileSize = stat.size;
       const range = req.headers.range;
 
@@ -378,12 +537,25 @@ export function createApp() {
 
       const validStyles: CaptionStyle[] = ['bold-bottom', 'center-highlight', 'word-highlight', 'minimal-clean'];
       const validCrops: CropFocus[] = ['left', 'center', 'right'];
+      const validZooms: VideoZoomMode[] = ['none', 'slow-push', 'punch-in'];
+      const validLayouts: VideoLayoutMode[] = ['single', 'split-screen'];
       const captionStyle = validStyles.includes(body.captionStyle as CaptionStyle)
         ? (body.captionStyle as CaptionStyle)
         : 'bold-bottom';
       const cropFocus = validCrops.includes(body.cropFocus as CropFocus)
         ? (body.cropFocus as CropFocus)
         : 'center';
+      const zoomMode = validZooms.includes(body.zoomMode as VideoZoomMode)
+        ? (body.zoomMode as VideoZoomMode)
+        : 'none';
+      const layoutMode = validLayouts.includes(body.layoutMode as VideoLayoutMode)
+        ? (body.layoutMode as VideoLayoutMode)
+        : 'single';
+      const overlayAssetPath = typeof body.overlayAssetPath === 'string' ? body.overlayAssetPath.trim() : '';
+      if (!isValidOverlayImageExtension(overlayAssetPath)) {
+        res.status(400).json({ error: 'Overlay logo/watermark must be a .png, .jpg, .jpeg, or .webp file.' });
+        return;
+      }
 
       const clip = createClip({
         campaignId,
@@ -399,6 +571,10 @@ export function createApp() {
         captionsEnabled: body.captionsEnabled !== false,
         cropFocus,
         trimSilence: body.trimSilence === true,
+        hookText: typeof body.hookText === 'string' ? body.hookText.slice(0, 90) : '',
+        zoomMode,
+        layoutMode,
+        overlayAssetPath,
       });
 
       res.status(201).json({ clip });
@@ -412,7 +588,19 @@ export function createApp() {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const validStyles: CaptionStyle[] = ['bold-bottom', 'center-highlight', 'word-highlight', 'minimal-clean'];
       const validCrops: CropFocus[] = ['left', 'center', 'right'];
+      const validZooms: VideoZoomMode[] = ['none', 'slow-push', 'punch-in'];
+      const validLayouts: VideoLayoutMode[] = ['single', 'split-screen'];
       const validStatuses: ClipStatus[] = ['in_progress', 'ready', 'posted'];
+
+      let nextOverlayAssetPath: string | undefined;
+      if (typeof body.overlayAssetPath === 'string') {
+        const trimmedOverlay = body.overlayAssetPath.trim();
+        if (!isValidOverlayImageExtension(trimmedOverlay)) {
+          res.status(400).json({ error: 'Overlay logo/watermark must be a .png, .jpg, .jpeg, or .webp file.' });
+          return;
+        }
+        nextOverlayAssetPath = trimmedOverlay;
+      }
 
       const updated = updateClip(req.params.id, {
         title: typeof body.title === 'string' ? body.title : undefined,
@@ -427,6 +615,14 @@ export function createApp() {
           ? (body.cropFocus as CropFocus)
           : undefined,
         trimSilence: typeof body.trimSilence === 'boolean' ? body.trimSilence : undefined,
+        hookText: typeof body.hookText === 'string' ? body.hookText.slice(0, 90) : undefined,
+        zoomMode: validZooms.includes(body.zoomMode as VideoZoomMode)
+          ? (body.zoomMode as VideoZoomMode)
+          : undefined,
+        layoutMode: validLayouts.includes(body.layoutMode as VideoLayoutMode)
+          ? (body.layoutMode as VideoLayoutMode)
+          : undefined,
+        overlayAssetPath: nextOverlayAssetPath,
         status: validStatuses.includes(body.status as ClipStatus) ? (body.status as ClipStatus) : undefined,
       });
 
@@ -476,6 +672,10 @@ export function createApp() {
         transcriptText: clip.transcriptText,
         cropFocus: clip.cropFocus,
         trimSilence: clip.trimSilence,
+        hookText: clip.hookText,
+        zoomMode: clip.zoomMode,
+        layoutMode: clip.layoutMode,
+        overlayAssetPath: clip.overlayAssetPath,
       });
 
       const updated = markClipExported(

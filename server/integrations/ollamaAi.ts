@@ -2,6 +2,8 @@ import type {
   AiDraftHooksInput,
   AiDraftHooksResult,
   OllamaStatusResult,
+  TranscriptSegmentSuggestion,
+  VideoZoomMode,
 } from '../../src/types/clipper.ts';
 import { readRawLocalSettings, validateLoopbackOllamaUrl } from '../settings.ts';
 
@@ -241,3 +243,174 @@ export async function generateClipHooksAndCaption(
     clearTimeout(timeout);
   }
 }
+
+export interface AutoClipSuggestionPick {
+  startSeconds: number;
+  endSeconds: number;
+  title: string;
+  hookText: string;
+  transcriptText: string;
+  zoomMode: VideoZoomMode;
+}
+
+export async function autoSuggestBestClips(input: {
+  segments: TranscriptSegmentSuggestion[];
+  campaignName?: string;
+  campaignRules?: string[];
+  maxClips?: number;
+}): Promise<{
+  picks: AutoClipSuggestionPick[];
+  usedAi: boolean;
+  modelUsed: string;
+  notes: string;
+}> {
+  const segments = Array.isArray(input.segments) ? input.segments : [];
+  if (segments.length === 0) {
+    throw new Error('No transcript segments available yet. Transcribe the video first.');
+  }
+
+  const maxClips = Math.min(5, Math.max(1, Number(input.maxClips) || 3));
+  const status = await checkOllamaStatus();
+
+  const scoreDeterministic = (seg: TranscriptSegmentSuggestion): number => {
+    const words = seg.transcript.trim().split(/\s+/).filter(Boolean).length;
+    const hookWords =
+      (seg.transcript.match(/\b(why|how|secret|mistake|never|always|first|most|wait|stop|crazy|truth|best|actually|\$\d+)\b/gi) ?? [])
+        .length;
+    return (seg.confidence || 0.8) * 10 + Math.min(12, words * 0.25) + hookWords * 2.5;
+  };
+
+  const makeFallbackHook = (seg: TranscriptSegmentSuggestion): string => {
+    const firstSentence = seg.transcript.split(/[.!?]/)[0]?.trim() || seg.title;
+    return firstSentence.slice(0, 58);
+  };
+
+  const buildDeterministicPicks = (): AutoClipSuggestionPick[] => {
+    const ranked = [...segments]
+      .map((seg, idx) => ({ seg, idx, score: scoreDeterministic(seg) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, maxClips)
+      .sort((a, b) => a.seg.startSeconds - b.seg.startSeconds);
+
+    return ranked.map(({ seg }, i) => ({
+      startSeconds: seg.startSeconds,
+      endSeconds: seg.endSeconds,
+      title: seg.title.slice(0, 120),
+      hookText: makeFallbackHook(seg),
+      transcriptText: seg.transcript,
+      zoomMode: i % 2 === 0 ? 'slow-push' : 'punch-in',
+    }));
+  };
+
+  if (!status.online || !status.selectedModel) {
+    const picks = buildDeterministicPicks();
+    return {
+      picks,
+      usedAi: false,
+      modelUsed: '',
+      notes: `Auto-selected top ${picks.length} high-density moments from Whisper transcript.`,
+    };
+  }
+
+  const compactSegments = segments.slice(0, 20).map((seg, idx) => ({
+    index: idx,
+    startSeconds: seg.startSeconds,
+    endSeconds: seg.endSeconds,
+    transcript: seg.transcript.slice(0, 320),
+  }));
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 35000);
+
+  try {
+    const res = await fetch(`${status.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: status.selectedModel,
+        stream: false,
+        format: 'json',
+        messages: [
+          {
+            role: 'system',
+            content:
+              `You select the top ${maxClips} viral short-form moments from transcript segments. Reply strictly in JSON: {"picks":[{"segmentIndex":0,"title":"short clip title","hookText":"punchy 5-8 word on-screen top hook","zoomMode":"slow-push"|"punch-in"}]}.`,
+          },
+          {
+            role: 'user',
+            content: JSON.stringify({
+              campaignName: input.campaignName || '',
+              rules: (input.campaignRules || []).slice(0, 6),
+              segments: compactSegments,
+            }),
+          },
+        ],
+      }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const payload = (await res.json()) as OllamaChatResponse;
+    const raw = (payload.message?.content || '')
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const parsed = JSON.parse(raw) as { picks?: unknown };
+    const rawPicks = Array.isArray(parsed?.picks) ? parsed.picks : [];
+    const usedIndexes = new Set<number>();
+    const aiPicks: AutoClipSuggestionPick[] = [];
+
+    for (const item of rawPicks) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const segIdx = Number(obj.segmentIndex);
+      if (!Number.isInteger(segIdx) || segIdx < 0 || segIdx >= segments.length || usedIndexes.has(segIdx)) {
+        continue;
+      }
+      usedIndexes.add(segIdx);
+      const seg = segments[segIdx];
+      const zoomMode: VideoZoomMode =
+        obj.zoomMode === 'punch-in' || obj.zoomMode === 'slow-push' ? obj.zoomMode : 'slow-push';
+      aiPicks.push({
+        startSeconds: seg.startSeconds,
+        endSeconds: seg.endSeconds,
+        title:
+          typeof obj.title === 'string' && obj.title.trim()
+            ? obj.title.trim().slice(0, 120)
+            : seg.title.slice(0, 120),
+        hookText:
+          typeof obj.hookText === 'string' && obj.hookText.trim()
+            ? obj.hookText.trim().slice(0, 75)
+            : makeFallbackHook(seg),
+        transcriptText: seg.transcript,
+        zoomMode,
+      });
+      if (aiPicks.length >= maxClips) break;
+    }
+
+    if (aiPicks.length > 0) {
+      return {
+        picks: aiPicks,
+        usedAi: true,
+        modelUsed: status.selectedModel,
+        notes: `AI selected ${aiPicks.length} viral clip(s) with hooks & retention zooms (${status.selectedModel}).`,
+      };
+    }
+  } catch {
+    // Fall back cleanly to deterministic ranking
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const picks = buildDeterministicPicks();
+  return {
+    picks,
+    usedAi: false,
+    modelUsed: status.selectedModel,
+    notes: `Auto-selected top ${picks.length} high-density moments from Whisper transcript.`,
+  };
+}
+

@@ -6,6 +6,7 @@ import type {
   WhisperModelSize,
 } from '../src/types/clipper.ts';
 import { getDataDir, getDbPath, getDefaultOutputDir, getSettingsPath } from './paths.ts';
+import { validateToolExecutablePath } from './security.ts';
 
 interface StoredLocalSettings {
   ffmpegPath: string;
@@ -83,13 +84,23 @@ export function readRawLocalSettings(): StoredLocalSettings {
       }
     }
 
+    const safeToolPath = (
+      val: unknown,
+      kind: 'ffmpeg' | 'ytdlp' | 'whisper',
+      fallback: string
+    ): string => {
+      if (typeof val !== 'string' || !val.trim()) return fallback;
+      try {
+        return validateToolExecutablePath(val, kind);
+      } catch {
+        return fallback;
+      }
+    };
+
     return {
-      ffmpegPath: typeof parsed.ffmpegPath === 'string' && parsed.ffmpegPath.trim() ? parsed.ffmpegPath.trim() : defaults.ffmpegPath,
-      ytdlpPath: typeof parsed.ytdlpPath === 'string' && parsed.ytdlpPath.trim() ? parsed.ytdlpPath.trim() : defaults.ytdlpPath,
-      whisperCommand:
-        typeof parsed.whisperCommand === 'string' && parsed.whisperCommand.trim()
-          ? parsed.whisperCommand.trim()
-          : defaults.whisperCommand,
+      ffmpegPath: safeToolPath(parsed.ffmpegPath, 'ffmpeg', defaults.ffmpegPath),
+      ytdlpPath: safeToolPath(parsed.ytdlpPath, 'ytdlp', defaults.ytdlpPath),
+      whisperCommand: safeToolPath(parsed.whisperCommand, 'whisper', defaults.whisperCommand),
       whisperModel: parsed.whisperModel && VALID_MODELS.includes(parsed.whisperModel) ? parsed.whisperModel : defaults.whisperModel,
       whisperDevice:
         parsed.whisperDevice && VALID_DEVICES.includes(parsed.whisperDevice) ? parsed.whisperDevice : defaults.whisperDevice,
@@ -143,19 +154,23 @@ export function updateLocalSettings(patch: LocalSettingsUpdate): LocalSettingsPu
   const nextOllamaUrl =
     typeof patch.ollamaUrl === 'string' ? validateLoopbackOllamaUrl(patch.ollamaUrl) : current.ollamaUrl;
 
+  const nextFfmpegPath =
+    typeof patch.ffmpegPath === 'string' && patch.ffmpegPath.trim().length > 0
+      ? validateToolExecutablePath(patch.ffmpegPath, 'ffmpeg')
+      : current.ffmpegPath;
+  const nextYtdlpPath =
+    typeof patch.ytdlpPath === 'string' && patch.ytdlpPath.trim().length > 0
+      ? validateToolExecutablePath(patch.ytdlpPath, 'ytdlp')
+      : current.ytdlpPath;
+  const nextWhisperCommand =
+    typeof patch.whisperCommand === 'string' && patch.whisperCommand.trim().length > 0
+      ? validateToolExecutablePath(patch.whisperCommand, 'whisper')
+      : current.whisperCommand;
+
   const next: StoredLocalSettings = {
-    ffmpegPath:
-      typeof patch.ffmpegPath === 'string' && patch.ffmpegPath.trim().length > 0
-        ? patch.ffmpegPath.trim()
-        : current.ffmpegPath,
-    ytdlpPath:
-      typeof patch.ytdlpPath === 'string' && patch.ytdlpPath.trim().length > 0
-        ? patch.ytdlpPath.trim()
-        : current.ytdlpPath,
-    whisperCommand:
-      typeof patch.whisperCommand === 'string' && patch.whisperCommand.trim().length > 0
-        ? patch.whisperCommand.trim()
-        : current.whisperCommand,
+    ffmpegPath: nextFfmpegPath,
+    ytdlpPath: nextYtdlpPath,
+    whisperCommand: nextWhisperCommand,
     whisperModel:
       patch.whisperModel && VALID_MODELS.includes(patch.whisperModel)
         ? patch.whisperModel

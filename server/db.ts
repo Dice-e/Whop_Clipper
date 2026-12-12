@@ -28,6 +28,8 @@ import type {
   SourceVideo,
   SubmissionStatus,
   TranscriptSegmentSuggestion,
+  VideoLayoutMode,
+  VideoZoomMode,
   WorkspaceBackupData,
 } from '../src/types/clipper.ts';
 import { ALL_PLATFORMS } from '../src/types/clipper.ts';
@@ -129,6 +131,10 @@ export function getDb(): DatabaseSync {
       captions_enabled INTEGER NOT NULL DEFAULT 1,
       crop_focus TEXT NOT NULL DEFAULT 'center',
       trim_silence INTEGER NOT NULL DEFAULT 0,
+      hook_text TEXT NOT NULL DEFAULT '',
+      zoom_mode TEXT NOT NULL DEFAULT 'none',
+      layout_mode TEXT NOT NULL DEFAULT 'single',
+      overlay_asset_path TEXT NOT NULL DEFAULT '',
       output_file_path TEXT NOT NULL DEFAULT '',
       adapter_mode TEXT NOT NULL DEFAULT 'mock',
       export_notes TEXT NOT NULL DEFAULT '',
@@ -197,6 +203,10 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'clips', 'captions_enabled', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'clips', 'crop_focus', "TEXT NOT NULL DEFAULT 'center'");
   ensureColumn(db, 'clips', 'trim_silence', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'clips', 'hook_text', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'clips', 'zoom_mode', "TEXT NOT NULL DEFAULT 'none'");
+  ensureColumn(db, 'clips', 'layout_mode', "TEXT NOT NULL DEFAULT 'single'");
+  ensureColumn(db, 'clips', 'overlay_asset_path', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'output_file_path', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'adapter_mode', "TEXT NOT NULL DEFAULT 'mock'");
   ensureColumn(db, 'clips', 'export_notes', "TEXT NOT NULL DEFAULT ''");
@@ -833,6 +843,10 @@ interface RawClipRow {
   captions_enabled: number;
   crop_focus: CropFocus;
   trim_silence: number;
+  hook_text: string;
+  zoom_mode: string;
+  layout_mode: string;
+  overlay_asset_path: string;
   output_file_path: string;
   adapter_mode: 'mock' | 'local';
   export_notes: string;
@@ -904,6 +918,10 @@ export function listClips(campaignId?: string): Clip[] {
     captionsEnabled: row.captions_enabled === 1,
     cropFocus: (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
     trimSilence: row.trim_silence === 1,
+    hookText: row.hook_text || '',
+    zoomMode: (row.zoom_mode === 'slow-push' || row.zoom_mode === 'punch-in' ? row.zoom_mode : 'none') as VideoZoomMode,
+    layoutMode: (row.layout_mode === 'split-screen' ? 'split-screen' : 'single') as VideoLayoutMode,
+    overlayAssetPath: row.overlay_asset_path || '',
     outputFilePath: row.output_file_path,
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     exportNotes: row.export_notes,
@@ -943,6 +961,10 @@ export function getClipById(id: string): Clip | null {
     captionsEnabled: row.captions_enabled === 1,
     cropFocus: (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
     trimSilence: row.trim_silence === 1,
+    hookText: row.hook_text || '',
+    zoomMode: (row.zoom_mode === 'slow-push' || row.zoom_mode === 'punch-in' ? row.zoom_mode : 'none') as VideoZoomMode,
+    layoutMode: (row.layout_mode === 'split-screen' ? 'split-screen' : 'single') as VideoLayoutMode,
+    overlayAssetPath: row.overlay_asset_path || '',
     outputFilePath: row.output_file_path,
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     exportNotes: row.export_notes,
@@ -963,6 +985,10 @@ export function createClip(input: ClipCreateInput): Clip {
   const now = new Date().toISOString();
   const start = Math.max(0, Number(input.startSeconds) || 0);
   const end = Math.max(start + 1, Number(input.endSeconds) || start + 30);
+  const zoomMode: VideoZoomMode =
+    input.zoomMode === 'slow-push' || input.zoomMode === 'punch-in' ? input.zoomMode : 'none';
+  const layoutMode: VideoLayoutMode =
+    input.layoutMode === 'split-screen' ? 'split-screen' : 'single';
 
   db.prepare(`
     INSERT INTO clips (
@@ -970,8 +996,9 @@ export function createClip(input: ClipCreateInput): Clip {
       source_file_name, source_file_path, source_duration,
       start_seconds, end_seconds, transcript_text,
       caption_style, captions_enabled, crop_focus, trim_silence,
+      hook_text, zoom_mode, layout_mode, overlay_asset_path,
       output_file_path, adapter_mode, export_notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
+    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
   `).run(
     id,
     input.campaignId,
@@ -987,6 +1014,10 @@ export function createClip(input: ClipCreateInput): Clip {
     input.captionsEnabled === false ? 0 : 1,
     input.cropFocus ?? 'center',
     input.trimSilence ? 1 : 0,
+    typeof input.hookText === 'string' ? input.hookText.trim().slice(0, 90) : '',
+    zoomMode,
+    layoutMode,
+    typeof input.overlayAssetPath === 'string' ? input.overlayAssetPath.trim().slice(0, 500) : '',
     now,
     now
   );
@@ -1012,6 +1043,17 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
   const nextCaptionsEnabled = patch.captionsEnabled !== undefined ? patch.captionsEnabled : existing.captionsEnabled;
   const nextCropFocus = patch.cropFocus ?? existing.cropFocus;
   const nextTrimSilence = patch.trimSilence !== undefined ? patch.trimSilence : existing.trimSilence;
+  const nextHookText = patch.hookText !== undefined ? patch.hookText.trim().slice(0, 90) : existing.hookText;
+  const nextZoomMode: VideoZoomMode =
+    patch.zoomMode === 'none' || patch.zoomMode === 'slow-push' || patch.zoomMode === 'punch-in'
+      ? patch.zoomMode
+      : existing.zoomMode;
+  const nextLayoutMode: VideoLayoutMode =
+    patch.layoutMode === 'single' || patch.layoutMode === 'split-screen'
+      ? patch.layoutMode
+      : existing.layoutMode;
+  const nextOverlayAssetPath =
+    patch.overlayAssetPath !== undefined ? patch.overlayAssetPath.trim().slice(0, 500) : existing.overlayAssetPath;
   const nextStatus = patch.status ?? existing.status;
   const now = new Date().toISOString();
 
@@ -1025,6 +1067,10 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
         captions_enabled = ?,
         crop_focus = ?,
         trim_silence = ?,
+        hook_text = ?,
+        zoom_mode = ?,
+        layout_mode = ?,
+        overlay_asset_path = ?,
         status = ?,
         updated_at = ?
     WHERE id = ?
@@ -1037,6 +1083,10 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
     nextCaptionsEnabled ? 1 : 0,
     nextCropFocus,
     nextTrimSilence ? 1 : 0,
+    nextHookText,
+    nextZoomMode,
+    nextLayoutMode,
+    nextOverlayAssetPath,
     nextStatus,
     now,
     id

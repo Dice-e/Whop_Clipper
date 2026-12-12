@@ -6,6 +6,7 @@ import {
   Download,
   FileVideo,
   FolderPlus,
+  Layers,
   Link2,
   ListChecks,
   Pause,
@@ -13,12 +14,16 @@ import {
   Plus,
   Scissors,
   Sparkles,
+  Stamp,
   Trash2,
   Upload,
   Wand2,
+  Zap,
+  ZoomIn,
 } from 'lucide-react';
 import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  autoFindClipsApi,
   createClipApi,
   deleteClipApi,
   deleteSourceVideoApi,
@@ -41,6 +46,8 @@ import type {
   CropFocus,
   SourceVideo,
   TranscriptSegmentSuggestion,
+  VideoLayoutMode,
+  VideoZoomMode,
 } from '../types/clipper';
 
 interface ClipStudioViewProps {
@@ -138,6 +145,7 @@ export function ClipStudioView({
   const [activeVideoId, setActiveVideoId] = useState<string | null>(null);
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [transcribingId, setTranscribingId] = useState<string | null>(null);
+  const [autoFindingId, setAutoFindingId] = useState<string | null>(null);
 
   // Clip editor draft state
   const [draftTitle, setDraftTitle] = useState('');
@@ -148,6 +156,10 @@ export function ClipStudioView({
   const [draftCaptionsEnabled, setDraftCaptionsEnabled] = useState(true);
   const [draftCropFocus, setDraftCropFocus] = useState<CropFocus>('center');
   const [draftTrimSilence, setDraftTrimSilence] = useState(false);
+  const [draftHookText, setDraftHookText] = useState('');
+  const [draftZoomMode, setDraftZoomMode] = useState<VideoZoomMode>('none');
+  const [draftLayoutMode, setDraftLayoutMode] = useState<VideoLayoutMode>('single');
+  const [draftOverlayAssetPath, setDraftOverlayAssetPath] = useState('');
   const [savingClip, setSavingClip] = useState(false);
   const [exportingClip, setExportingClip] = useState(false);
   const [confirmDeleteClipId, setConfirmDeleteClipId] = useState<string | null>(null);
@@ -206,6 +218,19 @@ export function ClipStudioView({
     [clips, activeClipId]
   );
 
+  const activeClipCampaign = useMemo(
+    () => (activeClip ? campaigns.find((c) => c.id === activeClip.campaignId) ?? null : null),
+    [activeClip, campaigns]
+  );
+
+  const imageAssetsForActiveClip = useMemo(
+    () =>
+      (activeClipCampaign?.materials ?? []).filter((m) =>
+        /\.(png|jpe?g|webp)$/i.test(m.filePath || m.fileName)
+      ),
+    [activeClipCampaign]
+  );
+
   // Sync draft state when activeClip changes
   useEffect(() => {
     if (!activeClip) return;
@@ -217,6 +242,10 @@ export function ClipStudioView({
     setDraftCaptionsEnabled(activeClip.captionsEnabled);
     setDraftCropFocus(activeClip.cropFocus);
     setDraftTrimSilence(activeClip.trimSilence);
+    setDraftHookText(activeClip.hookText || '');
+    setDraftZoomMode(activeClip.zoomMode || 'none');
+    setDraftLayoutMode(activeClip.layoutMode || 'single');
+    setDraftOverlayAssetPath(activeClip.overlayAssetPath || '');
     setPlayheadSeconds(activeClip.startSeconds);
     setIsPlaying(false);
     setConfirmDeleteClipId(null);
@@ -359,6 +388,33 @@ export function ClipStudioView({
     }
   }
 
+  async function handleAutoFindClips(video: SourceVideo) {
+    setError(null);
+    setNotice(null);
+    const targetCampaignId = selectedCampaignId || video.campaignId || campaigns[0]?.id;
+    if (!targetCampaignId) {
+      setError('Create or select a campaign before running Auto-Find Clips.');
+      return;
+    }
+
+    setAutoFindingId(video.id);
+    try {
+      const result = await autoFindClipsApi(video.id, targetCampaignId, 3);
+      setVideos((prev) => prev.map((v) => (v.id === result.video.id ? result.video : v)));
+      setActiveVideoId(result.video.id);
+      setClips((prev) => [...result.clips, ...prev]);
+      if (result.clips[0]) {
+        setActiveClipId(result.clips[0].id);
+      }
+      await onWorkspaceChanged();
+      setNotice(result.notes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Auto-Find Clips failed.');
+    } finally {
+      setAutoFindingId(null);
+    }
+  }
+
   async function handleDeleteVideo(videoId: string) {
     setError(null);
     try {
@@ -429,6 +485,10 @@ export function ClipStudioView({
       captionsEnabled: draftCaptionsEnabled,
       cropFocus: draftCropFocus,
       trimSilence: draftTrimSilence,
+      hookText: draftHookText.trim(),
+      zoomMode: draftZoomMode,
+      layoutMode: draftLayoutMode,
+      overlayAssetPath: draftOverlayAssetPath.trim(),
     });
     setClips((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     return updated;
@@ -722,6 +782,7 @@ export function ClipStudioView({
                 {videos.map((vid) => {
                   const isActive = activeVideoId === vid.id;
                   const isTranscribing = transcribingId === vid.id;
+                  const isAutoFinding = autoFindingId === vid.id;
                   return (
                     <div
                       key={vid.id}
@@ -753,7 +814,16 @@ export function ClipStudioView({
                       <div className="flex items-center gap-2 flex-wrap" onClick={(e) => e.stopPropagation()}>
                         <button
                           type="button"
-                          disabled={isTranscribing}
+                          disabled={isAutoFinding || isTranscribing}
+                          onClick={() => handleAutoFindClips(vid)}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors"
+                        >
+                          <Zap className="h-3.5 w-3.5" />
+                          <span>{isAutoFinding ? 'Finding Clips...' : 'Auto-Find Clips'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isTranscribing || isAutoFinding}
                           onClick={() => handleTranscribe(vid)}
                           className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-50 transition-colors"
                         >
@@ -958,28 +1028,122 @@ export function ClipStudioView({
                   <div className="md:col-span-5 flex flex-col items-center space-y-3">
                     <div className="relative aspect-[9/16] w-56 sm:w-60 rounded-lg overflow-hidden border border-slate-700 bg-black flex items-center justify-center">
                       {activePreviewUrl ? (
-                        <video
-                          ref={videoRef}
-                          src={activePreviewUrl}
-                          playsInline
-                          onTimeUpdate={(e) => {
-                            const t = e.currentTarget.currentTime;
-                            setPlayheadSeconds(t);
-                            if (t >= parsedEnd) {
-                              e.currentTarget.pause();
-                              e.currentTarget.currentTime = parsedStart;
-                              setIsPlaying(false);
-                            }
-                          }}
-                          onEnded={() => setIsPlaying(false)}
-                          className={`h-full w-full object-cover ${
-                            draftCropFocus === 'left'
-                              ? 'object-left'
-                              : draftCropFocus === 'right'
-                                ? 'object-right'
-                                : 'object-center'
+                        <div
+                          className={`h-full w-full ${
+                            draftZoomMode === 'slow-push'
+                              ? 'preview-zoom-slow-push'
+                              : draftZoomMode === 'punch-in'
+                                ? 'preview-zoom-punch-in'
+                                : ''
                           }`}
-                        />
+                        >
+                          {draftLayoutMode === 'split-screen' ? (
+                            <div className="flex flex-col h-full w-full">
+                              <div className="relative h-1/2 w-full overflow-hidden border-b border-slate-700/80">
+                                <video
+                                  ref={videoRef}
+                                  src={activePreviewUrl}
+                                  playsInline
+                                  onTimeUpdate={(e) => {
+                                    const t = e.currentTarget.currentTime;
+                                    setPlayheadSeconds(t);
+                                    if (t >= parsedEnd) {
+                                      e.currentTarget.pause();
+                                      e.currentTarget.currentTime = parsedStart;
+                                      setIsPlaying(false);
+                                    }
+                                  }}
+                                  onEnded={() => setIsPlaying(false)}
+                                  className={`h-full w-full object-cover ${
+                                    draftCropFocus === 'left'
+                                      ? 'object-left'
+                                      : draftCropFocus === 'right'
+                                        ? 'object-right'
+                                        : 'object-center'
+                                  }`}
+                                />
+                                <span className="pointer-events-none absolute top-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
+                                  CAM ({draftCropFocus})
+                                </span>
+                              </div>
+                              <div className="relative h-1/2 w-full overflow-hidden bg-slate-950">
+                                <video
+                                  src={activePreviewUrl}
+                                  muted
+                                  playsInline
+                                  ref={(el) => {
+                                    if (el && videoRef.current && Math.abs(el.currentTime - videoRef.current.currentTime) > 0.25) {
+                                      el.currentTime = videoRef.current.currentTime;
+                                    }
+                                  }}
+                                  className="h-full w-full object-cover object-center opacity-95"
+                                />
+                                <span className="pointer-events-none absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
+                                  MAIN CONTENT
+                                </span>
+                              </div>
+                            </div>
+                          ) : (
+                            <video
+                              ref={videoRef}
+                              src={activePreviewUrl}
+                              playsInline
+                              onTimeUpdate={(e) => {
+                                const t = e.currentTarget.currentTime;
+                                setPlayheadSeconds(t);
+                                if (t >= parsedEnd) {
+                                  e.currentTarget.pause();
+                                  e.currentTarget.currentTime = parsedStart;
+                                  setIsPlaying(false);
+                                }
+                              }}
+                              onEnded={() => setIsPlaying(false)}
+                              className={`h-full w-full object-cover ${
+                                draftCropFocus === 'left'
+                                  ? 'object-left'
+                                  : draftCropFocus === 'right'
+                                    ? 'object-right'
+                                    : 'object-center'
+                              }`}
+                            />
+                          )}
+                        </div>
+                      ) : draftLayoutMode === 'split-screen' ? (
+                        <div className="flex flex-col h-full w-full">
+                          <div className="flex-1 flex flex-col items-center justify-center border-b border-slate-700/80 bg-slate-900/80 p-3 text-center">
+                            <Layers className="h-5 w-5 text-blue-400 mb-1" />
+                            <div className="text-[10px] font-semibold text-slate-200 uppercase">
+                              Top Frame: Cam ({draftCropFocus})
+                            </div>
+                          </div>
+                          <div className="flex-1 flex flex-col items-center justify-center bg-slate-950 p-3 text-center">
+                            <FileVideo className="h-5 w-5 text-slate-500 mb-1" />
+                            <div className="text-[10px] font-semibold text-slate-300 uppercase">
+                              Bottom Frame: Main Content
+                            </div>
+                            <div className="font-mono-tabular text-[10px] text-slate-500 mt-1 break-all">
+                              {activeClip.sourceFileName}
+                            </div>
+                            {activeClip.sourceVideoId && (
+                              <>
+                                <input
+                                  ref={attachFileInputRef}
+                                  type="file"
+                                  accept="video/*"
+                                  onChange={handleAttachPreviewFile}
+                                  className="hidden"
+                                  id="attach-preview-file"
+                                />
+                                <label
+                                  htmlFor="attach-preview-file"
+                                  className="inline-block mt-2 rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800 cursor-pointer"
+                                >
+                                  Attach file to preview
+                                </label>
+                              </>
+                            )}
+                          </div>
+                        </div>
                       ) : (
                         <div className="p-4 text-center space-y-2">
                           <FileVideo className="mx-auto h-7 w-7 text-slate-600" />
@@ -1005,6 +1169,32 @@ export function ClipStudioView({
                               </label>
                             </>
                           )}
+                        </div>
+                      )}
+
+                      {/* Live Top-Right Campaign Logo / Watermark Overlay Indicator */}
+                      {draftOverlayAssetPath.trim() && (
+                        <div className="pointer-events-none absolute top-2.5 right-2.5 inline-flex items-center gap-1 rounded bg-black/75 border border-slate-600/60 px-2 py-0.5 text-[10px] font-semibold text-slate-200">
+                          <Stamp className="h-2.5 w-2.5 text-blue-400" />
+                          <span className="max-w-[72px] truncate">
+                            {draftOverlayAssetPath.split(/[/\\]/).pop()}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Live On-Screen Hook Banner (visible when paused or during first 4.5s) */}
+                      {draftHookText.trim() && (!isPlaying || playheadSeconds - parsedStart <= 4.5) && (
+                        <div className="pointer-events-none absolute top-9 inset-x-3 flex justify-center text-center">
+                          <span className="rounded-md bg-black/85 border border-white/15 px-3 py-1.5 text-xs font-extrabold text-white leading-snug shadow-md">
+                            {draftHookText}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Live Zoom Mode Indicator */}
+                      {draftZoomMode !== 'none' && (
+                        <div className="pointer-events-none absolute bottom-2 right-2 rounded bg-blue-600/80 px-1.5 py-0.5 text-[9px] font-semibold text-white uppercase">
+                          {draftZoomMode === 'slow-push' ? 'Slow Push' : 'Punch-In'}
                         </div>
                       )}
 
@@ -1112,7 +1302,10 @@ export function ClipStudioView({
                               <button
                                 key={`${idx}-${hook}`}
                                 type="button"
-                                onClick={() => setDraftTitle(hook)}
+                                onClick={() => {
+                                  setDraftTitle(hook);
+                                  setDraftHookText(hook.slice(0, 75));
+                                }}
                                 className="rounded border border-slate-700/80 bg-[#111827] px-2.5 py-1.5 text-left text-xs text-slate-200 hover:border-blue-500/60 hover:bg-slate-800 transition-colors"
                               >
                                 {hook}
@@ -1121,6 +1314,22 @@ export function ClipStudioView({
                           </div>
                         </div>
                       )}
+                    </div>
+
+                    {/* On-Screen Hook Banner (burned onto top of video for first 4.5s) */}
+                    <div>
+                      <label htmlFor="clip-hook-banner" className="block text-xs font-medium text-slate-300 mb-1.5">
+                        On-Screen Hook Banner (First 4.5s)
+                      </label>
+                      <input
+                        id="clip-hook-banner"
+                        type="text"
+                        maxLength={90}
+                        value={draftHookText}
+                        onChange={(e) => setDraftHookText(e.target.value)}
+                        placeholder="Optional bold top text banner burned onto the first 4.5s..."
+                        className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
                     </div>
 
                     {/* Start / End Time Inputs */}
@@ -1253,6 +1462,100 @@ export function ClipStudioView({
                           {draftTrimSilence ? 'Trim Pauses (FFmpeg)' : 'Keep Original Timing'}
                         </button>
                       </div>
+
+                      <div>
+                        <label htmlFor="zoom-mode" className="block text-xs font-medium text-slate-300 mb-1.5">
+                          <span className="inline-flex items-center gap-1">
+                            <ZoomIn className="h-3.5 w-3.5 text-blue-400" />
+                            <span>Retention Zoom</span>
+                          </span>
+                        </label>
+                        <select
+                          id="zoom-mode"
+                          value={draftZoomMode}
+                          onChange={(e) => setDraftZoomMode(e.target.value as VideoZoomMode)}
+                          className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        >
+                          <option value="none">Static Frame (None)</option>
+                          <option value="slow-push">Slow Push-In (+12%)</option>
+                          <option value="punch-in">Punch-In Cuts (Every 3s)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <span className="block text-xs font-medium text-slate-300 mb-1.5">
+                          <span className="inline-flex items-center gap-1">
+                            <Layers className="h-3.5 w-3.5 text-blue-400" />
+                            <span>Frame Layout</span>
+                          </span>
+                        </span>
+                        <div className="grid grid-cols-2 rounded-md border border-slate-700 bg-[#0B0F17] p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setDraftLayoutMode('single')}
+                            className={`rounded py-1.5 text-xs font-medium transition-colors ${
+                              draftLayoutMode === 'single'
+                                ? 'bg-blue-600 text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Single 9:16
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDraftLayoutMode('split-screen')}
+                            className={`rounded py-1.5 text-xs font-medium transition-colors ${
+                              draftLayoutMode === 'split-screen'
+                                ? 'bg-blue-600 text-white'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Split-Screen
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Campaign Logo / Watermark Overlay */}
+                    <div>
+                      <label htmlFor="overlay-asset" className="block text-xs font-medium text-slate-300 mb-1.5">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Stamp className="h-3.5 w-3.5 text-blue-400" />
+                          <span>Campaign Logo / Watermark Overlay (.png / .jpg / .webp)</span>
+                        </span>
+                      </label>
+                      {imageAssetsForActiveClip.length > 0 && (
+                        <select
+                          aria-label="Select campaign image asset"
+                          value={
+                            imageAssetsForActiveClip.some(
+                              (m) => (m.filePath || m.fileName) === draftOverlayAssetPath
+                            )
+                              ? draftOverlayAssetPath
+                              : ''
+                          }
+                          onChange={(e) => setDraftOverlayAssetPath(e.target.value)}
+                          className="mb-2 w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-200 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        >
+                          <option value="">No logo overlay (or enter local image path below)</option>
+                          {imageAssetsForActiveClip.map((asset) => {
+                            const assetVal = asset.filePath || asset.fileName;
+                            return (
+                              <option key={asset.id} value={assetVal}>
+                                Campaign Asset: {asset.fileName} ({assetVal})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      )}
+                      <input
+                        id="overlay-asset"
+                        type="text"
+                        value={draftOverlayAssetPath}
+                        onChange={(e) => setDraftOverlayAssetPath(e.target.value)}
+                        placeholder="Optional local logo path (e.g. C:\Branding\logo.png)"
+                        className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono-tabular text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
                     </div>
 
                     <div>

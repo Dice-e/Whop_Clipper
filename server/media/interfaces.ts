@@ -4,6 +4,8 @@ import type {
   DownloadFootageResult,
   MediaProbeResult,
   TranscriptionPreviewResult,
+  VideoLayoutMode,
+  VideoZoomMode,
   WhisperDevice,
   WhisperModelSize,
 } from '../../src/types/clipper.ts';
@@ -25,6 +27,10 @@ export interface ExportVerticalClipOptions {
   transcriptText: string;
   cropFocus?: CropFocus;
   trimSilence?: boolean;
+  hookText?: string;
+  zoomMode?: VideoZoomMode;
+  layoutMode?: VideoLayoutMode;
+  overlayAssetPath?: string;
 }
 
 export interface ExportVerticalClipResult {

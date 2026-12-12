@@ -4,6 +4,7 @@ import type {
   MediaProbeResult,
   TranscriptionPreviewResult,
 } from '../../src/types/clipper.ts';
+import { assertSafePublicMediaUrl } from '../security.ts';
 import { readRawLocalSettings } from '../settings.ts';
 import type {
   ExportVerticalClipOptions,
@@ -42,6 +43,15 @@ export class MockMediaProcessorAdapter implements MediaProcessorAdapter {
     const outputPath = path.join(settings.outputDir, safeName);
     const duration = Math.max(1, Math.round((options.endSeconds - options.startSeconds) * 100) / 100);
     const cropLabel = options.cropFocus || 'center';
+    const layoutLabel = options.layoutMode === 'split-screen' ? 'split-screen 9:16' : `${cropLabel} 9:16 crop`;
+    const zoomLabel =
+      options.zoomMode === 'slow-push'
+        ? ', slow-push zoom'
+        : options.zoomMode === 'punch-in'
+          ? ', punch-in zoom'
+          : '';
+    const hookLabel = options.hookText?.trim() ? ', top hook banner' : '';
+    const logoLabel = options.overlayAssetPath?.trim() ? ', logo overlay' : '';
     const silenceNote = options.trimSilence ? ', silence-trimmed' : '';
 
     return {
@@ -49,21 +59,13 @@ export class MockMediaProcessorAdapter implements MediaProcessorAdapter {
       outputPath,
       durationSeconds: duration,
       notes: options.captionsEnabled
-        ? `Preview export recorded (${options.captionStyle} captions, ${cropLabel} 9:16 crop${silenceNote}). Run locally on Windows for real FFmpeg encoding.`
-        : `Preview export recorded (${cropLabel} 9:16 crop${silenceNote}, no captions). Run locally on Windows for real FFmpeg encoding.`,
+        ? `Preview export recorded (${options.captionStyle} captions, ${layoutLabel}${zoomLabel}${hookLabel}${logoLabel}${silenceNote}). Run locally on Windows for real FFmpeg encoding.`
+        : `Preview export recorded (${layoutLabel}${zoomLabel}${hookLabel}${logoLabel}${silenceNote}, no captions). Run locally on Windows for real FFmpeg encoding.`,
     };
   }
 
   async downloadFootage(url: string): Promise<DownloadFootageResult> {
-    let parsed: URL;
-    try {
-      parsed = new URL(url.trim());
-    } catch {
-      throw new Error('Provide a valid http:// or https:// video URL.');
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('Only http:// and https:// URLs are supported.');
-    }
+    const parsed = await assertSafePublicMediaUrl(url, false);
 
     const settings = readRawLocalSettings();
     const rawSlug = `${parsed.hostname}_${parsed.pathname}`.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
