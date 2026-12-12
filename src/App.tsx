@@ -1,4 +1,4 @@
-import { AlertCircle, CheckCircle2, Menu, Plus } from 'lucide-react';
+import { AlertCircle, Bot, CheckCircle2, Menu, Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   createCampaignApi,
@@ -6,11 +6,13 @@ import {
   deleteCampaignApi,
   fetchCampaigns,
   fetchDashboard,
+  importSourceVideoApi,
   syncWhopApiCampaignsApi,
   updateCampaignApi,
 } from './api/client';
+import { AppAssistantDrawer } from './components/AppAssistantDrawer';
 import { CampaignDetailDrawer } from './components/CampaignDetailDrawer';
-import { CampaignFormModal } from './components/CampaignFormModal';
+import { CampaignFormModal, type SaveCampaignOptions } from './components/CampaignFormModal';
 import { CampaignTable } from './components/CampaignTable';
 import { CampaignToolbar, type SortOption } from './components/CampaignToolbar';
 import { ClipStudioView } from './components/ClipStudioView';
@@ -21,6 +23,7 @@ import { PublishQueueView } from './components/PublishQueueView';
 import { type NavSection, Sidebar } from './components/Sidebar';
 import { BugReportModal, HelpModal, UpdatesModal } from './components/SupportModals';
 import type {
+  AssistantUiTarget,
   Campaign,
   CampaignInput,
   CampaignStatus,
@@ -49,6 +52,7 @@ export default function App() {
   const [formOpen, setFormOpen] = useState(false);
   const [editingCampaign, setEditingCampaign] = useState<Campaign | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [bugReportOpen, setBugReportOpen] = useState(false);
@@ -131,14 +135,45 @@ export default function App() {
     setFormOpen(true);
   }
 
-  async function handleSaveCampaign(input: CampaignInput, editingId?: string) {
+  async function handleSaveCampaign(
+    input: CampaignInput,
+    editingId?: string,
+    options?: SaveCampaignOptions
+  ) {
+    let savedCampaign: Campaign;
     if (editingId) {
-      await updateCampaignApi(editingId, input);
+      savedCampaign = await updateCampaignApi(editingId, input);
     } else {
-      const created = await createCampaignApi(input);
-      setSelectedCampaignId(created.id);
+      savedCampaign = await createCampaignApi(input);
+      setSelectedCampaignId(savedCampaign.id);
     }
+
+    const videosToImport = options?.newVideoMaterials ?? [];
+    let importedVideosCount = 0;
+    for (const vid of videosToImport) {
+      try {
+        await importSourceVideoApi({
+          campaignId: savedCampaign.id,
+          fileName: vid.fileName,
+          filePath: vid.filePath || vid.fileName,
+        });
+        importedVideosCount += 1;
+      } catch {
+        // Skip failed file probe without blocking campaign creation
+      }
+    }
+
     await loadWorkspaceData();
+
+    if (importedVideosCount > 0) {
+      setSyncNotice(
+        `Saved "${savedCampaign.name}" and imported ${importedVideosCount} video file(s) straight into Clip Studio.`
+      );
+    }
+
+    if (options?.openClipStudio) {
+      setActiveSection('clip-studio');
+    }
   }
 
   async function handleDeleteCampaign(id: string) {
@@ -188,6 +223,24 @@ export default function App() {
     }
   }
 
+  function handleAssistantNavigate(target: AssistantUiTarget) {
+    if (target === 'new-campaign') {
+      setActiveSection('campaigns');
+      setAssistantOpen(false);
+      handleOpenCreate();
+      return;
+    }
+    if (target === 'local-settings') {
+      setSettingsOpen(true);
+      return;
+    }
+    if (target === 'help') {
+      setHelpOpen(true);
+      return;
+    }
+    setActiveSection(target);
+  }
+
   const pageHeading =
     activeSection === 'campaigns'
       ? 'Campaigns & Dashboard'
@@ -202,6 +255,7 @@ export default function App() {
       <Sidebar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
+        onOpenAssistant={() => setAssistantOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenUpdates={() => setUpdatesOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
@@ -227,14 +281,25 @@ export default function App() {
             </h1>
           </div>
 
-          <button
-            type="button"
-            onClick={handleOpenCreate}
-            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="h-4 w-4" />
-            <span>New Campaign</span>
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAssistantOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#131A26] px-3 py-2 text-xs sm:text-sm font-medium text-slate-200 hover:border-blue-500/60 hover:text-white transition-colors whitespace-nowrap"
+            >
+              <Bot className="h-4 w-4 text-blue-400" />
+              <span>AI Assistant</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleOpenCreate}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-xs sm:text-sm font-medium text-white hover:bg-blue-500 transition-colors whitespace-nowrap"
+            >
+              <Plus className="h-4 w-4" />
+              <span>New Campaign</span>
+            </button>
+          </div>
         </header>
 
         {/* Main Content Viewport */}
@@ -357,6 +422,16 @@ export default function App() {
       <UpdatesModal open={updatesOpen} onClose={() => setUpdatesOpen(false)} />
       <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
       <BugReportModal open={bugReportOpen} onClose={() => setBugReportOpen(false)} />
+
+      {/* Scoped In-App AI Assistant Drawer */}
+      <AppAssistantDrawer
+        open={assistantOpen}
+        onClose={() => setAssistantOpen(false)}
+        activeSection={activeSection}
+        selectedCampaignId={selectedCampaignId}
+        onNavigate={handleAssistantNavigate}
+        onWorkspaceMutated={loadWorkspaceData}
+      />
     </div>
   );
 }

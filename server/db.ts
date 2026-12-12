@@ -3,6 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   Campaign,
   CampaignInput,
+  CampaignMaterial,
+  CampaignMaterialType,
   CampaignRule,
   CampaignStatus,
   CaptionStyle,
@@ -80,6 +82,18 @@ export function getDb(): DatabaseSync {
       rule_text TEXT NOT NULL,
       is_required INTEGER NOT NULL DEFAULT 1,
       sort_order INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS campaign_materials (
+      id TEXT PRIMARY KEY,
+      campaign_id TEXT NOT NULL,
+      file_name TEXT NOT NULL,
+      file_path TEXT NOT NULL DEFAULT '',
+      material_type TEXT NOT NULL CHECK (material_type IN ('brief', 'video', 'asset')),
+      file_size INTEGER NOT NULL DEFAULT 0,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
       FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE
     );
 
@@ -220,6 +234,17 @@ interface RawRuleRow {
   sort_order: number;
 }
 
+interface RawMaterialRow {
+  id: string;
+  campaign_id: string;
+  file_name: string;
+  file_path: string;
+  material_type: CampaignMaterialType;
+  file_size: number;
+  notes: string;
+  created_at: string;
+}
+
 interface CampaignMetricsRow {
   campaign_id: string;
   clips_in_progress: number;
@@ -253,6 +278,10 @@ export function listCampaigns(): Campaign[] {
   const ruleRows = db
     .prepare('SELECT * FROM campaign_rules ORDER BY sort_order ASC, id ASC')
     .all() as unknown as RawRuleRow[];
+
+  const materialRows = db
+    .prepare('SELECT * FROM campaign_materials ORDER BY created_at ASC, id ASC')
+    .all() as unknown as RawMaterialRow[];
 
   const clipMetrics = db
     .prepare(`
@@ -290,6 +319,22 @@ export function listCampaigns(): Campaign[] {
     rulesByCampaign.set(r.campaign_id, list);
   }
 
+  const materialsByCampaign = new Map<string, CampaignMaterial[]>();
+  for (const m of materialRows) {
+    const list = materialsByCampaign.get(m.campaign_id) ?? [];
+    list.push({
+      id: m.id,
+      campaignId: m.campaign_id,
+      fileName: m.file_name,
+      filePath: m.file_path,
+      materialType: m.material_type === 'video' || m.material_type === 'brief' ? m.material_type : 'asset',
+      fileSize: Number(m.file_size ?? 0),
+      notes: m.notes,
+      createdAt: m.created_at,
+    });
+    materialsByCampaign.set(m.campaign_id, list);
+  }
+
   const clipMap = new Map<string, CampaignMetricsRow>();
   for (const c of clipMetrics) {
     clipMap.set(c.campaign_id, c);
@@ -314,6 +359,7 @@ export function listCampaigns(): Campaign[] {
       sourceFootageLink: row.source_footage_link,
       status: row.status,
       rules: rulesByCampaign.get(row.id) ?? [],
+      materials: materialsByCampaign.get(row.id) ?? [],
       clipsInProgressCount: Number(clips?.clips_in_progress ?? 0),
       totalClipsCount: Number(clips?.total_clips ?? 0),
       totalViews: Number(subs?.total_views ?? 0),
@@ -393,7 +439,7 @@ export function validateCampaignInput(payload: unknown): { ok: true; data: Campa
   }
 
   const link = typeof p.link === 'string' ? p.link.trim() : '';
-  if (!link || !isValidHttpUrl(link)) {
+  if (link && !isValidHttpUrl(link)) {
     return { ok: false, error: 'Campaign link must be a valid http:// or https:// URL.' };
   }
 
@@ -445,6 +491,31 @@ export function validateCampaignInput(payload: unknown): { ok: true; data: Campa
     })
     .filter((r): r is NonNullable<typeof r> => r !== null);
 
+  const rawMaterials = Array.isArray(p.materials) ? p.materials : [];
+  const materials = rawMaterials
+    .slice(0, 50)
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const m = item as Record<string, unknown>;
+      const fileName = typeof m.fileName === 'string' ? m.fileName.trim() : '';
+      if (!fileName) return null;
+      const rawType = m.materialType;
+      const materialType: CampaignMaterialType =
+        rawType === 'video' || rawType === 'brief' ? rawType : 'asset';
+      const filePath = typeof m.filePath === 'string' ? m.filePath.trim().slice(0, 500) : '';
+      const fileSize = Number.isFinite(Number(m.fileSize)) ? Math.max(0, Math.round(Number(m.fileSize))) : 0;
+      const notes = typeof m.notes === 'string' ? m.notes.trim().slice(0, 240) : '';
+      return {
+        id: typeof m.id === 'string' ? m.id : undefined,
+        fileName: fileName.slice(0, 180),
+        filePath,
+        materialType,
+        fileSize,
+        notes,
+      };
+    })
+    .filter((m): m is NonNullable<typeof m> => m !== null);
+
   return {
     ok: true,
     data: {
@@ -457,6 +528,7 @@ export function validateCampaignInput(payload: unknown): { ok: true; data: Campa
       sourceFootageLink,
       status,
       rules,
+      materials,
     },
   };
 }
@@ -475,6 +547,10 @@ export function createCampaign(input: CampaignInput): Campaign {
   const insertRule = db.prepare(`
     INSERT INTO campaign_rules (id, campaign_id, rule_text, is_required, sort_order)
     VALUES (?, ?, ?, ?, ?)
+  `);
+  const insertMaterial = db.prepare(`
+    INSERT INTO campaign_materials (id, campaign_id, file_name, file_path, material_type, file_size, notes, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   db.exec('BEGIN');
@@ -502,6 +578,20 @@ export function createCampaign(input: CampaignInput): Campaign {
         index
       );
     });
+
+    (input.materials ?? []).forEach((mat) => {
+      insertMaterial.run(
+        `mat_${crypto.randomUUID().slice(0, 10)}`,
+        id,
+        mat.fileName,
+        mat.filePath || mat.fileName,
+        mat.materialType,
+        mat.fileSize ?? 0,
+        mat.notes ?? '',
+        now
+      );
+    });
+
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -541,6 +631,11 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
     INSERT INTO campaign_rules (id, campaign_id, rule_text, is_required, sort_order)
     VALUES (?, ?, ?, ?, ?)
   `);
+  const deleteMaterialsStmt = db.prepare('DELETE FROM campaign_materials WHERE campaign_id = ?');
+  const insertMaterialStmt = db.prepare(`
+    INSERT INTO campaign_materials (id, campaign_id, file_name, file_path, material_type, file_size, notes, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
 
   db.exec('BEGIN');
   try {
@@ -568,6 +663,24 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
         index
       );
     });
+
+    if (input.materials !== undefined) {
+      deleteMaterialsStmt.run(id);
+      input.materials.forEach((mat) => {
+        const matId = mat.id && mat.id.startsWith('mat_') ? mat.id : `mat_${crypto.randomUUID().slice(0, 10)}`;
+        insertMaterialStmt.run(
+          matId,
+          id,
+          mat.fileName,
+          mat.filePath || mat.fileName,
+          mat.materialType,
+          mat.fileSize ?? 0,
+          mat.notes ?? '',
+          now
+        );
+      });
+    }
+
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -1630,6 +1743,7 @@ export function exportWorkspaceBackup(): WorkspaceBackupData {
     tables: {
       campaigns: db.prepare('SELECT * FROM campaigns ORDER BY created_at ASC').all() as Record<string, unknown>[],
       campaign_rules: db.prepare('SELECT * FROM campaign_rules ORDER BY sort_order ASC').all() as Record<string, unknown>[],
+      campaign_materials: db.prepare('SELECT * FROM campaign_materials ORDER BY created_at ASC').all() as Record<string, unknown>[],
       source_videos: db.prepare('SELECT * FROM source_videos ORDER BY created_at ASC').all() as Record<string, unknown>[],
       clips: db.prepare('SELECT * FROM clips ORDER BY created_at ASC').all() as Record<string, unknown>[],
       clip_rule_checks: db.prepare('SELECT * FROM clip_rule_checks').all() as Record<string, unknown>[],
@@ -1675,6 +1789,7 @@ export function restoreWorkspaceBackup(raw: unknown): {
       DELETE FROM clip_rule_checks;
       DELETE FROM clips;
       DELETE FROM source_videos;
+      DELETE FROM campaign_materials;
       DELETE FROM campaign_rules;
       DELETE FROM campaigns;
     `);
@@ -1705,6 +1820,25 @@ export function restoreWorkspaceBackup(raw: unknown): {
     `);
     for (const r of tables.campaign_rules) {
       insRule.run(String(r.id), String(r.campaign_id), String(r.rule_text), Number(r.is_required ?? 1), Number(r.sort_order ?? 0));
+    }
+
+    if (Array.isArray(tables.campaign_materials)) {
+      const insMat = db.prepare(`
+        INSERT INTO campaign_materials (id, campaign_id, file_name, file_path, material_type, file_size, notes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const m of tables.campaign_materials) {
+        insMat.run(
+          String(m.id),
+          String(m.campaign_id),
+          String(m.file_name ?? ''),
+          String(m.file_path ?? ''),
+          String(m.material_type ?? 'asset'),
+          Number(m.file_size ?? 0),
+          String(m.notes ?? ''),
+          String(m.created_at ?? new Date().toISOString())
+        );
+      }
     }
 
     const insVideo = db.prepare(`

@@ -2,7 +2,11 @@ import type {
   AiDraftHooksInput,
   AiDraftHooksResult,
   AppUpdateCheckResult,
+  AssistantChatInput,
+  AssistantChatResult,
   Campaign,
+  CampaignBriefParseInput,
+  CampaignBriefParseResult,
   CampaignInput,
   Clip,
   ClipCreateInput,
@@ -62,6 +66,18 @@ export function safeHttpHref(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function getLocalFilePath(file: File): string {
+  const w = window as unknown as {
+    whopClipperDesktop?: {
+      getPathForFile?: (f: File) => string;
+    };
+  };
+  const viaPreload = w.whopClipperDesktop?.getPathForFile?.(file);
+  if (viaPreload) return viaPreload;
+  const legacyPath = (file as File & { path?: string }).path;
+  return typeof legacyPath === 'string' && legacyPath.trim() ? legacyPath.trim() : file.name;
 }
 
 export async function fetchDashboard(): Promise<DashboardSummary> {
@@ -358,6 +374,15 @@ export async function inspectWhopUrlApi(url: string): Promise<WhopUrlInspectResu
   });
 }
 
+export async function parseCampaignBriefApi(
+  input: CampaignBriefParseInput
+): Promise<CampaignBriefParseResult> {
+  return requestJson<CampaignBriefParseResult>('/api/integrations/campaign/parse-brief', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
 export async function syncWhopApiCampaignsApi(): Promise<WhopApiSyncResult> {
   return requestJson<WhopApiSyncResult>('/api/integrations/whop/sync', {
     method: 'POST',
@@ -389,6 +414,13 @@ export async function fetchOllamaStatusApi(overrideUrl?: string): Promise<Ollama
 
 export async function generateAiDraftApi(input: AiDraftHooksInput): Promise<AiDraftHooksResult> {
   return requestJson<AiDraftHooksResult>('/api/ai/ollama/draft', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function sendAssistantChatApi(input: AssistantChatInput): Promise<AssistantChatResult> {
+  return requestJson<AssistantChatResult>('/api/ai/assistant/chat', {
     method: 'POST',
     body: JSON.stringify(input),
   });

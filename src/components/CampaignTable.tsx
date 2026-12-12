@@ -118,18 +118,50 @@ export function CampaignTable({
 
   if (totalCount === 0) {
     return (
-      <div className="border border-slate-800 rounded-lg bg-[#111827] px-6 py-16 text-center">
-        <FolderPlus className="mx-auto h-9 w-9 text-slate-500 mb-3" />
-        <h3 className="font-display text-base font-semibold text-slate-100">No campaigns tracked yet</h3>
-        <p className="mt-1.5 max-w-md mx-auto text-sm text-slate-400">
-          Add your first Whop clipping campaign to track its pay rate, budget, platform rules, and deadline locally.
-        </p>
+      <div className="border border-slate-800 rounded-lg bg-[#111827] px-6 py-12 text-center space-y-6">
+        <div>
+          <FolderPlus className="mx-auto h-9 w-9 text-slate-500 mb-3" />
+          <h3 className="font-display text-base font-semibold text-slate-100">
+            Start by importing your campaign brief &amp; materials
+          </h3>
+          <p className="mt-1.5 max-w-lg mx-auto text-sm text-slate-400">
+            Drop the campaign&apos;s rules file, video files, or copy-pasted text—Whop Clipper extracts the rules checklist and feeds your footage through transcription, 9:16 export, review queue, and payout tracking.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 max-w-4xl mx-auto text-left">
+          <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5">
+            <div className="text-xs font-semibold text-blue-400">1. Import Campaign</div>
+            <p className="mt-1 text-[11px] text-slate-400 leading-relaxed">
+              Drop your rules file (<span className="font-mono-tabular">.txt/.pdf</span>) or paste the Cliphouse brief to auto-fill pay rate, links, and checklist rules.
+            </p>
+          </div>
+          <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5">
+            <div className="text-xs font-semibold text-blue-400">2. Clip Studio</div>
+            <p className="mt-1 text-[11px] text-slate-400 leading-relaxed">
+              Transcribe VODs locally (<span className="font-mono-tabular">faster-whisper</span>), generate AI hooks, verify rules, and export <span className="font-mono-tabular">9:16</span> MP4s with captions.
+            </p>
+          </div>
+          <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5">
+            <div className="text-xs font-semibold text-blue-400">3. Publish Queue</div>
+            <p className="mt-1 text-[11px] text-slate-400 leading-relaxed">
+              Approve clips, copy AI-tailored captions &amp; hashtags, open the exported video folder, and save your live post link.
+            </p>
+          </div>
+          <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5">
+            <div className="text-xs font-semibold text-blue-400">4. Earnings Ledger</div>
+            <p className="mt-1 text-[11px] text-slate-400 leading-relaxed">
+              Track views, pending vs. approved payouts per campaign &amp; platform, and export CSV reports.
+            </p>
+          </div>
+        </div>
+
         <button
           type="button"
           onClick={onCreateNew}
-          className="mt-5 inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 transition-colors whitespace-nowrap"
+          className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 transition-colors whitespace-nowrap"
         >
-          Add First Campaign
+          Import or Add First Campaign
         </button>
       </div>
     );

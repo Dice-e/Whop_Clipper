@@ -3,7 +3,10 @@ import {
   Check,
   CheckCircle2,
   ExternalLink,
+  FileText,
+  FileVideo,
   Film,
+  Package,
   PauseCircle,
   Pencil,
   Trash2,
@@ -201,13 +204,13 @@ export function CampaignDetailDrawer({
                 Campaign Rules Checklist
               </h3>
               <span className="text-xs text-slate-500">
-                Ready for Stage 2 clip verification
+                Synced with Clip Studio verification
               </span>
             </div>
 
             {campaign.rules.length === 0 ? (
               <p className="text-sm text-slate-400 border border-dashed border-slate-800 rounded-md p-4">
-                No checklist rules added yet. Edit this campaign to add rules.
+                No checklist rules added yet. Edit this campaign to add or import rules.
               </p>
             ) : (
               <ul className="divide-y divide-slate-800/80 border border-slate-800 rounded-lg bg-[#0E131D]">
@@ -248,6 +251,39 @@ export function CampaignDetailDrawer({
               </ul>
             )}
           </div>
+
+          {/* Given Campaign Materials */}
+          {campaign.materials && campaign.materials.length > 0 && (
+            <div className="space-y-3 border-t border-slate-800/80 pt-5">
+              <h3 className="font-display text-sm font-semibold text-slate-100">
+                Given Campaign Materials ({campaign.materials.length})
+              </h3>
+              <ul className="divide-y divide-slate-800/80 border border-slate-800 rounded-lg bg-[#0E131D]">
+                {campaign.materials.map((mat) => (
+                  <li key={mat.id} className="flex items-center gap-3 px-4 py-2.5 text-xs">
+                    {mat.materialType === 'video' ? (
+                      <FileVideo className="h-4 w-4 text-blue-400 shrink-0" />
+                    ) : mat.materialType === 'brief' ? (
+                      <FileText className="h-4 w-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <Package className="h-4 w-4 text-amber-400 shrink-0" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium text-slate-200 truncate">{mat.fileName}</div>
+                      {mat.filePath && mat.filePath !== mat.fileName && (
+                        <div className="font-mono-tabular text-[11px] text-slate-500 truncate">
+                          {mat.filePath}
+                        </div>
+                      )}
+                    </div>
+                    <span className="text-[11px] uppercase tracking-wide text-slate-400 shrink-0">
+                      {mat.materialType}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
 
         {/* Footer Actions */}

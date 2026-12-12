@@ -1,4 +1,5 @@
 import {
+  Bot,
   Bug,
   Clapperboard,
   DollarSign,
@@ -15,6 +16,7 @@ export type NavSection = 'campaigns' | 'clip-studio' | 'publish-queue' | 'earnin
 interface SidebarProps {
   activeSection: NavSection;
   onSelectSection: (section: NavSection) => void;
+  onOpenAssistant: () => void;
   onOpenSettings: () => void;
   onOpenUpdates: () => void;
   onOpenHelp: () => void;
@@ -37,6 +39,7 @@ const NAV_ITEMS: Array<{
 export function Sidebar({
   activeSection,
   onSelectSection,
+  onOpenAssistant,
   onOpenSettings,
   onOpenUpdates,
   onOpenHelp,
@@ -89,6 +92,18 @@ export function Sidebar({
 
       {/* Bottom Utility & Settings Actions */}
       <div className="border-t border-slate-800/90 p-3 space-y-1">
+        <button
+          type="button"
+          onClick={() => {
+            onOpenAssistant();
+            onCloseMobile();
+          }}
+          className="flex w-full items-center gap-2.5 rounded-md border border-blue-500/30 bg-blue-500/10 px-3 py-2 text-xs font-medium text-blue-300 hover:bg-blue-500/20 hover:text-blue-200 transition-colors whitespace-nowrap"
+        >
+          <Bot className="h-3.5 w-3.5 text-blue-400 shrink-0" />
+          <span>AI Assistant</span>
+        </button>
+
         <button
           type="button"
           onClick={() => {

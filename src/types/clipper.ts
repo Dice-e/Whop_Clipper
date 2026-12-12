@@ -23,6 +23,28 @@ export interface CampaignRuleInput {
   isRequired: boolean;
 }
 
+export type CampaignMaterialType = 'brief' | 'video' | 'asset';
+
+export interface CampaignMaterial {
+  id: string;
+  campaignId: string;
+  fileName: string;
+  filePath: string;
+  materialType: CampaignMaterialType;
+  fileSize: number;
+  notes: string;
+  createdAt: string;
+}
+
+export interface CampaignMaterialInput {
+  id?: string;
+  fileName: string;
+  filePath: string;
+  materialType: CampaignMaterialType;
+  fileSize?: number;
+  notes?: string;
+}
+
 export interface Campaign {
   id: string;
   name: string;
@@ -34,6 +56,7 @@ export interface Campaign {
   sourceFootageLink: string;
   status: CampaignStatus;
   rules: CampaignRule[];
+  materials: CampaignMaterial[];
   clipsInProgressCount: number;
   totalClipsCount: number;
   totalViews: number;
@@ -53,6 +76,7 @@ export interface CampaignInput {
   sourceFootageLink: string;
   status: CampaignStatus;
   rules: CampaignRuleInput[];
+  materials?: CampaignMaterialInput[];
 }
 
 export interface DashboardSummary {
@@ -380,12 +404,32 @@ export interface WorkspaceBackupData {
   tables: {
     campaigns: Record<string, unknown>[];
     campaign_rules: Record<string, unknown>[];
+    campaign_materials?: Record<string, unknown>[];
     source_videos: Record<string, unknown>[];
     clips: Record<string, unknown>[];
     clip_rule_checks: Record<string, unknown>[];
     publish_queue_items: Record<string, unknown>[];
     submissions: Record<string, unknown>[];
   };
+}
+
+export interface CampaignBriefParseInput {
+  text?: string;
+  fileName?: string;
+  base64Pdf?: string;
+}
+
+export interface CampaignBriefParseResult {
+  name: string;
+  link: string;
+  payPer1kViews: number | null;
+  budget: number | null;
+  deadline: string;
+  sourceFootageLink: string;
+  allowedPlatforms: Platform[];
+  rules: CampaignRuleInput[];
+  usedAi: boolean;
+  notes: string;
 }
 
 export interface AppUpdateCheckResult {
@@ -449,3 +493,40 @@ export interface McpInstallResult {
   mcpServerPath: string;
   notes: string;
 }
+
+export type AssistantSectionTarget = 'campaigns' | 'clip-studio' | 'publish-queue' | 'earnings';
+
+export type AssistantUiTarget =
+  | AssistantSectionTarget
+  | 'new-campaign'
+  | 'local-settings'
+  | 'help';
+
+export interface AssistantChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AssistantActionLog {
+  tool: string;
+  label: string;
+  ok: boolean;
+}
+
+export interface AssistantChatInput {
+  message: string;
+  history?: AssistantChatMessage[];
+  activeSection?: AssistantSectionTarget;
+  selectedCampaignId?: string | null;
+}
+
+export interface AssistantChatResult {
+  reply: string;
+  blocked: boolean;
+  usedAi: boolean;
+  modelUsed: string;
+  mutatedWorkspace: boolean;
+  navigateTo: AssistantUiTarget | null;
+  actions: AssistantActionLog[];
+}
+

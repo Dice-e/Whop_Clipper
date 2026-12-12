@@ -41,6 +41,8 @@ import {
   updateSubmission,
   validateCampaignInput,
 } from './server/db.ts';
+import { runScopedAppAssistant } from './server/integrations/appAssistant.ts';
+import { parseCampaignBrief } from './server/integrations/campaignParser.ts';
 import { getMcpConnectionInfo, installMcpClientConfig } from './server/integrations/mcpInstaller.ts';
 import { checkOllamaStatus, generateClipHooksAndCaption } from './server/integrations/ollamaAi.ts';
 import { inspectWhopCampaignUrl, syncWhopApiCampaigns } from './server/integrations/whopApi.ts';
@@ -48,6 +50,8 @@ import { getMediaServices } from './server/media/index.ts';
 import { getPublicLocalSettings, updateLocalSettings } from './server/settings.ts';
 import {
   ALL_PLATFORMS,
+  type AssistantChatMessage,
+  type AssistantSectionTarget,
   type CaptionStyle,
   type ClipStatus,
   type CropFocus,
@@ -63,7 +67,7 @@ dotenv.config();
 
 export function createApp() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   // Initialize local SQLite database
   getDb();
@@ -804,6 +808,20 @@ export function createApp() {
     }
   });
 
+  app.post('/api/integrations/campaign/parse-brief', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { text?: unknown; fileName?: unknown; base64Pdf?: unknown };
+      const result = await parseCampaignBrief({
+        text: typeof body.text === 'string' ? body.text : undefined,
+        fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+        base64Pdf: typeof body.base64Pdf === 'string' ? body.base64Pdf : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to parse campaign brief.' });
+    }
+  });
+
   app.post('/api/integrations/whop/sync', async (_req, res) => {
     try {
       const result = await syncWhopApiCampaigns();
@@ -846,6 +864,48 @@ export function createApp() {
       res.json(draft);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to draft with local Ollama AI.' });
+    }
+  });
+
+  app.post('/api/ai/assistant/chat', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const message = typeof body.message === 'string' ? body.message : '';
+      if (!message.trim()) {
+        res.status(400).json({ error: 'Enter a question or instruction for the Whop Clipper Assistant.' });
+        return;
+      }
+
+      const rawSection = typeof body.activeSection === 'string' ? body.activeSection : 'campaigns';
+      const activeSection: AssistantSectionTarget =
+        rawSection === 'clip-studio' ||
+        rawSection === 'publish-queue' ||
+        rawSection === 'earnings'
+          ? rawSection
+          : 'campaigns';
+
+      const history = Array.isArray(body.history)
+        ? body.history.filter(
+            (m): m is AssistantChatMessage =>
+              Boolean(m) &&
+              typeof m === 'object' &&
+              ((m as AssistantChatMessage).role === 'user' || (m as AssistantChatMessage).role === 'assistant') &&
+              typeof (m as AssistantChatMessage).content === 'string'
+          )
+        : [];
+
+      const result = await runScopedAppAssistant({
+        message,
+        history,
+        activeSection,
+        selectedCampaignId: typeof body.selectedCampaignId === 'string' ? body.selectedCampaignId : null,
+      });
+
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to run Whop Clipper Assistant.',
+      });
     }
   });
 

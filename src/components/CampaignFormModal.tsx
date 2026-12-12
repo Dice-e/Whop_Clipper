@@ -1,20 +1,85 @@
-import { ArrowDown, ArrowUp, Plus, Sparkles, Trash2, X } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
-import { inspectWhopUrlApi } from '../api/client';
+import {
+  ArrowDown,
+  ArrowUp,
+  FileText,
+  FileVideo,
+  Package,
+  Plus,
+  Scissors,
+  Sparkles,
+  Trash2,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { type ChangeEvent, type DragEvent, type FormEvent, useEffect, useRef, useState } from 'react';
+import { getLocalFilePath, inspectWhopUrlApi, parseCampaignBriefApi } from '../api/client';
 import type {
   Campaign,
   CampaignInput,
+  CampaignMaterialInput,
+  CampaignMaterialType,
   CampaignRuleInput,
   CampaignStatus,
   Platform,
 } from '../types/clipper';
 import { ALL_PLATFORMS } from '../types/clipper';
 
+export interface SaveCampaignOptions {
+  openClipStudio?: boolean;
+  newVideoMaterials?: CampaignMaterialInput[];
+}
+
 interface CampaignFormModalProps {
   open: boolean;
   editingCampaign: Campaign | null;
   onClose: () => void;
-  onSubmit: (input: CampaignInput, editingId?: string) => Promise<void>;
+  onSubmit: (
+    input: CampaignInput,
+    editingId?: string,
+    options?: SaveCampaignOptions
+  ) => Promise<void>;
+}
+
+const BRIEF_EXTENSIONS = new Set(['.txt', '.md', '.markdown', '.json', '.csv', '.html', '.htm', '.pdf']);
+const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
+
+function getFileExtension(fileName: string): string {
+  const dot = fileName.lastIndexOf('.');
+  return dot >= 0 ? fileName.slice(dot).toLowerCase() : '';
+}
+
+function classifyMaterial(file: File): CampaignMaterialType {
+  const ext = getFileExtension(file.name);
+  if (VIDEO_EXTENSIONS.has(ext) || file.type.startsWith('video/')) return 'video';
+  if (BRIEF_EXTENSIONS.has(ext) || file.type === 'application/pdf' || file.type.startsWith('text/')) {
+    return 'brief';
+  }
+  return 'asset';
+}
+
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function getDefaultDeadline(): string {
+  return new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 export function CampaignFormModal({
@@ -32,17 +97,25 @@ export function CampaignFormModal({
   const [sourceFootageLink, setSourceFootageLink] = useState('');
   const [status, setStatus] = useState<CampaignStatus>('active');
   const [rules, setRules] = useState<CampaignRuleInput[]>([]);
+  const [materials, setMaterials] = useState<CampaignMaterialInput[]>([]);
   const [newRuleText, setNewRuleText] = useState('');
   const [newRuleRequired, setNewRuleRequired] = useState(true);
+  const [briefPasteText, setBriefPasteText] = useState('');
+  const [parsingBrief, setParsingBrief] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [inspectNotice, setInspectNotice] = useState<string | null>(null);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
   const [inspectingUrl, setInspectingUrl] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const filePickerRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setError(null);
     setInspectNotice(null);
+    setImportNotice(null);
+    setBriefPasteText('');
     setNewRuleText('');
     setNewRuleRequired(true);
 
@@ -62,6 +135,16 @@ export function CampaignFormModal({
           isRequired: r.isRequired,
         }))
       );
+      setMaterials(
+        (editingCampaign.materials ?? []).map((m) => ({
+          id: m.id,
+          fileName: m.fileName,
+          filePath: m.filePath,
+          materialType: m.materialType,
+          fileSize: m.fileSize,
+          notes: m.notes,
+        }))
+      );
     } else {
       setName('');
       setLink('');
@@ -72,6 +155,7 @@ export function CampaignFormModal({
       setSourceFootageLink('');
       setStatus('active');
       setRules([]);
+      setMaterials([]);
     }
   }, [open, editingCampaign]);
 
@@ -85,6 +169,143 @@ export function CampaignFormModal({
   }, [open, onClose]);
 
   if (!open) return null;
+
+  function applyParsedBrief(parsed: Awaited<ReturnType<typeof parseCampaignBriefApi>>) {
+    if (parsed.name && !name.trim()) setName(parsed.name);
+    else if (parsed.name && !editingCampaign) setName(parsed.name);
+
+    if (parsed.link) setLink(parsed.link);
+    if (parsed.payPer1kViews !== null) setPayPer1kViews(String(parsed.payPer1kViews));
+    if (parsed.budget !== null) setBudget(String(parsed.budget));
+    if (parsed.deadline) setDeadline(parsed.deadline);
+    if (parsed.sourceFootageLink) setSourceFootageLink(parsed.sourceFootageLink);
+    if (parsed.allowedPlatforms.length > 0) setAllowedPlatforms(parsed.allowedPlatforms);
+
+    if (parsed.rules.length > 0) {
+      setRules((prev) => {
+        const existingLower = new Set(prev.map((r) => r.ruleText.toLowerCase()));
+        const additions = parsed.rules.filter((r) => !existingLower.has(r.ruleText.toLowerCase()));
+        return [...prev, ...additions];
+      });
+    }
+
+    setImportNotice(parsed.notes);
+  }
+
+  async function processDroppedFiles(fileList: FileList | File[]) {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    setError(null);
+    setImportNotice(null);
+    setParsingBrief(true);
+
+    let extractedBriefCount = 0;
+    let addedVideoCount = 0;
+    let addedAssetCount = 0;
+
+    try {
+      const nextMaterials: CampaignMaterialInput[] = [];
+
+      for (const file of files) {
+        const materialType = classifyMaterial(file);
+        const resolvedPath = getLocalFilePath(file);
+        const ext = getFileExtension(file.name);
+
+        nextMaterials.push({
+          fileName: file.name,
+          filePath: resolvedPath,
+          materialType,
+          fileSize: file.size,
+          notes:
+            materialType === 'video'
+              ? 'Video footage (auto-imports into Clip Studio)'
+              : materialType === 'brief'
+                ? 'Campaign rules / brief'
+                : 'Campaign asset',
+        });
+
+        if (materialType === 'video') {
+          addedVideoCount += 1;
+        } else if (materialType === 'asset') {
+          addedAssetCount += 1;
+        } else {
+          extractedBriefCount += 1;
+          if (ext === '.pdf' || file.type === 'application/pdf') {
+            const base64Pdf = await readFileAsBase64(file);
+            const parsed = await parseCampaignBriefApi({
+              fileName: file.name,
+              base64Pdf,
+            });
+            applyParsedBrief(parsed);
+          } else {
+            const rawText = await file.text();
+            setBriefPasteText((prev) => (prev ? `${prev}\n\n${rawText}` : rawText).slice(0, 12000));
+            const parsed = await parseCampaignBriefApi({
+              fileName: file.name,
+              text: rawText,
+            });
+            applyParsedBrief(parsed);
+          }
+        }
+      }
+
+      setMaterials((prev) => {
+        const seen = new Set(prev.map((m) => `${m.fileName}|${m.filePath}`));
+        const uniqueNew = nextMaterials.filter((m) => !seen.has(`${m.fileName}|${m.filePath}`));
+        return [...prev, ...uniqueNew];
+      });
+
+      const summaryParts: string[] = [];
+      if (extractedBriefCount > 0) summaryParts.push(`parsed ${extractedBriefCount} brief/rules file(s)`);
+      if (addedVideoCount > 0) summaryParts.push(`attached ${addedVideoCount} video(s) for Clip Studio`);
+      if (addedAssetCount > 0) summaryParts.push(`attached ${addedAssetCount} brand/asset file(s)`);
+      if (summaryParts.length > 0 && extractedBriefCount === 0) {
+        setImportNotice(`Attached campaign materials: ${summaryParts.join(', ')}.`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to process dropped campaign file.');
+    } finally {
+      setParsingBrief(false);
+      if (filePickerRef.current) filePickerRef.current.value = '';
+    }
+  }
+
+  async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
+    if (e.target.files) {
+      await processDroppedFiles(e.target.files);
+    }
+  }
+
+  async function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setDragOver(false);
+    if (e.dataTransfer?.files?.length) {
+      await processDroppedFiles(e.dataTransfer.files);
+    }
+  }
+
+  async function handleParsePastedBrief() {
+    if (!briefPasteText.trim()) {
+      setError('Paste the copied campaign rules/description or drop a rules file first.');
+      return;
+    }
+    setError(null);
+    setImportNotice(null);
+    setParsingBrief(true);
+    try {
+      const parsed = await parseCampaignBriefApi({ text: briefPasteText });
+      applyParsedBrief(parsed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to parse campaign brief.');
+    } finally {
+      setParsingBrief(false);
+    }
+  }
+
+  function removeMaterial(index: number) {
+    setMaterials((prev) => prev.filter((_, i) => i !== index));
+  }
 
   function togglePlatform(plat: Platform) {
     setAllowedPlatforms((prev) =>
@@ -149,21 +370,20 @@ export function CampaignFormModal({
     }
   }
 
-  async function handleFormSubmit(e: FormEvent) {
-    e.preventDefault();
+  async function saveCampaignFlow(openClipStudio: boolean) {
     setError(null);
 
     if (!name.trim()) {
-      setError('Please enter a campaign name.');
-      return;
-    }
-    if (allowedPlatforms.length === 0) {
-      setError('Select at least one allowed platform.');
+      setError('Please enter a campaign name (or drop a campaign brief/rules file above).');
       return;
     }
 
-    const parsedPay = Number(payPer1kViews);
-    const parsedBudget = Number(budget);
+    const finalPlatforms =
+      allowedPlatforms.length > 0 ? allowedPlatforms : (['TikTok', 'YouTube Shorts'] as Platform[]);
+    const parsedPay = payPer1kViews.trim() === '' ? 0 : Number(payPer1kViews);
+    const parsedBudget = budget.trim() === '' ? 0 : Number(budget);
+    const finalDeadline = deadline.trim() || getDefaultDeadline();
+
     if (!Number.isFinite(parsedPay) || parsedPay < 0) {
       setError('Pay per 1,000 views must be a valid non-negative number.');
       return;
@@ -173,6 +393,11 @@ export function CampaignFormModal({
       return;
     }
 
+    const existingIds = new Set((editingCampaign?.materials ?? []).map((m) => m.id));
+    const newVideoMaterials = materials.filter(
+      (m) => m.materialType === 'video' && (!m.id || !existingIds.has(m.id))
+    );
+
     setSubmitting(true);
     try {
       await onSubmit(
@@ -181,13 +406,15 @@ export function CampaignFormModal({
           link: link.trim(),
           payPer1kViews: parsedPay,
           budget: parsedBudget,
-          allowedPlatforms,
-          deadline,
+          allowedPlatforms: finalPlatforms,
+          deadline: finalDeadline,
           sourceFootageLink: sourceFootageLink.trim(),
           status,
           rules,
+          materials,
         },
-        editingCampaign?.id
+        editingCampaign?.id,
+        { openClipStudio, newVideoMaterials }
       );
       onClose();
     } catch (err) {
@@ -195,6 +422,11 @@ export function CampaignFormModal({
     } finally {
       setSubmitting(false);
     }
+  }
+
+  async function handleFormSubmit(e: FormEvent) {
+    e.preventDefault();
+    await saveCampaignFlow(false);
   }
 
   return (
@@ -233,6 +465,124 @@ export function CampaignFormModal({
             </div>
           )}
 
+          {/* Quick Import: Campaign Rules Files & Given Materials */}
+          <section className="rounded-lg border border-blue-500/30 bg-[#0B0F17] p-4 space-y-3">
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-300">
+                  <Wand2 className="h-3.5 w-3.5" />
+                  <span>Quick Import: Campaign Rules & Given Materials</span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  Drop rules files (<span className="font-mono-tabular">.txt, .md, .pdf, .json</span>), creator footage (<span className="font-mono-tabular">.mp4, .mov</span>), or logos — or paste the campaign page text below to auto-fill everything.
+                </p>
+              </div>
+              <input
+                ref={filePickerRef}
+                type="file"
+                multiple
+                onChange={handleFileSelect}
+                className="hidden"
+                id="campaign-files-input"
+              />
+              <label
+                htmlFor="campaign-files-input"
+                className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-600/20 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-600/30 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>{parsingBrief ? 'Reading...' : 'Choose Campaign Files'}</span>
+              </label>
+            </div>
+
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={handleDrop}
+              className={`rounded-md border border-dashed px-3 py-2.5 text-center text-xs transition-colors ${
+                dragOver
+                  ? 'border-blue-400 bg-blue-500/15 text-blue-200'
+                  : 'border-slate-700 bg-[#111827]/70 text-slate-400'
+              }`}
+            >
+              Drag &amp; drop rules sheets, VOD videos, watermarks, or campaign materials here
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="camp-brief-paste" className="text-[11px] font-medium text-slate-400">
+                  Or paste copied rules / campaign details (from Whop, Discord, Notion):
+                </label>
+                <button
+                  type="button"
+                  disabled={parsingBrief || !briefPasteText.trim()}
+                  onClick={handleParsePastedBrief}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45 transition-colors whitespace-nowrap"
+                >
+                  <Sparkles className="h-3 w-3 text-blue-400" />
+                  <span>{parsingBrief ? 'Extracting...' : 'Auto-Extract Rules & Details'}</span>
+                </button>
+              </div>
+              <textarea
+                id="camp-brief-paste"
+                rows={3}
+                value={briefPasteText}
+                onChange={(e) => setBriefPasteText(e.target.value)}
+                placeholder="Paste the Cliphouse campaign text here (rate, prize pool, Google Drive link, rules) and click Auto-Extract..."
+                className="w-full rounded-md border border-slate-700 bg-[#111827] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+            </div>
+
+            {importNotice && (
+              <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                {importNotice}
+              </div>
+            )}
+
+            {materials.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                <div className="text-[11px] font-medium text-slate-300">
+                  Attached Campaign Files &amp; Materials ({materials.length})
+                </div>
+                <ul className="divide-y divide-slate-800 rounded-md border border-slate-800 bg-[#111827]">
+                  {materials.map((mat, idx) => (
+                    <li
+                      key={`${mat.fileName}-${idx}`}
+                      className="flex items-center gap-2.5 px-3 py-2 text-xs"
+                    >
+                      {mat.materialType === 'video' ? (
+                        <FileVideo className="h-3.5 w-3.5 text-blue-400 shrink-0" />
+                      ) : mat.materialType === 'brief' ? (
+                        <FileText className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <Package className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-slate-200">{mat.fileName}</div>
+                        <div className="text-[11px] text-slate-500 truncate">
+                          {mat.materialType === 'video'
+                            ? 'Video — will auto-import to Clip Studio'
+                            : mat.notes || mat.materialType}
+                          {mat.fileSize ? ` · ${formatFileSize(mat.fileSize)}` : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeMaterial(idx)}
+                        aria-label={`Remove ${mat.fileName}`}
+                        className="rounded p-1 text-slate-500 hover:bg-red-500/15 hover:text-red-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </section>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="sm:col-span-2">
               <label htmlFor="camp-name" className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -244,7 +594,7 @@ export function CampaignFormModal({
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. Apex Founder Podcast — Viral Clips"
+                placeholder="e.g. Cliphouse — Viral Shorts Campaign"
                 className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
             </div>
@@ -252,7 +602,7 @@ export function CampaignFormModal({
             <div className="sm:col-span-2">
               <div className="flex items-center justify-between mb-1.5 gap-2">
                 <label htmlFor="camp-link" className="block text-xs font-medium text-slate-300">
-                  Whop Campaign Link
+                  Whop Campaign Link (Optional)
                 </label>
                 <button
                   type="button"
@@ -267,7 +617,6 @@ export function CampaignFormModal({
               <input
                 id="camp-link"
                 type="url"
-                required
                 value={link}
                 onChange={(e) => setLink(e.target.value)}
                 placeholder="https://whop.com/discover/..."
@@ -287,10 +636,10 @@ export function CampaignFormModal({
                 type="number"
                 step="0.01"
                 min="0"
-                required
                 value={payPer1kViews}
                 onChange={(e) => setPayPer1kViews(e.target.value)}
-                className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono-tabular text-sm text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                placeholder="0.00"
+                className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono-tabular text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
             </div>
 
@@ -303,10 +652,10 @@ export function CampaignFormModal({
                 type="number"
                 step="1"
                 min="0"
-                required
                 value={budget}
                 onChange={(e) => setBudget(e.target.value)}
-                className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono-tabular text-sm text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                placeholder="0"
+                className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono-tabular text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
             </div>
 
@@ -317,7 +666,6 @@ export function CampaignFormModal({
               <input
                 id="camp-deadline"
                 type="date"
-                required
                 value={deadline}
                 onChange={(e) => setDeadline(e.target.value)}
                 className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono-tabular text-sm text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
@@ -357,7 +705,7 @@ export function CampaignFormModal({
             {/* Allowed Platforms */}
             <div className="sm:col-span-2">
               <span className="block text-xs font-medium text-slate-300 mb-2">
-                Allowed Platforms
+                Allowed Platforms (defaults to TikTok &amp; YouTube Shorts if none selected)
               </span>
               <div className="flex flex-wrap gap-2">
                 {ALL_PLATFORMS.map((plat) => {
@@ -383,12 +731,12 @@ export function CampaignFormModal({
 
           {/* Checklist Rules Builder */}
           <div className="border-t border-slate-800 pt-5 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <span className="text-xs font-medium text-slate-300">
                 Rules Checklist ({rules.length})
               </span>
               <span className="text-xs text-slate-500">
-                Each rule becomes a checkable item in Stage 2 Clip Studio
+                Each rule becomes a checkable item in Clip Studio
               </span>
             </div>
 
@@ -481,7 +829,7 @@ export function CampaignFormModal({
           </div>
 
           {/* Submit Footer */}
-          <div className="flex items-center justify-end gap-3 border-t border-slate-800 pt-4">
+          <div className="flex items-center justify-end gap-2.5 border-t border-slate-800 pt-4 flex-wrap">
             <button
               type="button"
               onClick={onClose}
@@ -492,7 +840,7 @@ export function CampaignFormModal({
             <button
               type="submit"
               disabled={submitting}
-              className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors"
+              className="rounded-md border border-slate-700 bg-slate-800 px-4 py-2 text-sm font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-50 transition-colors"
             >
               {submitting
                 ? 'Saving...'
@@ -500,9 +848,21 @@ export function CampaignFormModal({
                   ? 'Save Changes'
                   : 'Create Campaign'}
             </button>
+            {!editingCampaign && (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => saveCampaignFlow(true)}
+                className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors"
+              >
+                <Scissors className="h-4 w-4" />
+                <span>Save &amp; Open Clip Studio</span>
+              </button>
+            )}
           </div>
         </form>
       </div>
     </div>
   );
 }
+
