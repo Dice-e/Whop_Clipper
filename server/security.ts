@@ -178,6 +178,10 @@ export function isValidOverlayImageExtension(rawPath: string): boolean {
   return ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp';
 }
 
+export function isLoopbackHostHeader(host?: string): boolean {
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test((host || '').trim());
+}
+
 export function isLoopbackRemoteAddress(remoteAddress?: string): boolean {
   if (!remoteAddress) return false;
   const normalized = remoteAddress.trim().toLowerCase().replace(/^::ffff:/, '');

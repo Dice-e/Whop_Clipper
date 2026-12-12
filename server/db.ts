@@ -636,7 +636,11 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
     WHERE id = ?
   `);
 
-  const deleteRulesStmt = db.prepare('DELETE FROM campaign_rules WHERE campaign_id = ?');
+  const listRulesStmt = db.prepare('SELECT id, rule_text FROM campaign_rules WHERE campaign_id = ?');
+  const deleteRuleStmt = db.prepare('DELETE FROM campaign_rules WHERE id = ?');
+  const updateRuleStmt = db.prepare(
+    'UPDATE campaign_rules SET rule_text = ?, is_required = ?, sort_order = ? WHERE id = ?'
+  );
   const insertRuleStmt = db.prepare(`
     INSERT INTO campaign_rules (id, campaign_id, rule_text, is_required, sort_order)
     VALUES (?, ?, ?, ?, ?)
@@ -662,17 +666,31 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
       id
     );
 
-    deleteRulesStmt.run(id);
+    // Keep existing rule rows: deleting one cascades to every clip's checklist tick.
+    const unused = new Map(
+      (listRulesStmt.all(id) as unknown as Array<{ id: string; rule_text: string }>).map((r) => [r.id, r.rule_text])
+    );
+    // Match by id first, then by identical text (imports send no ids).
+    const keptIds = input.rules.map((rule) => (rule.id && unused.delete(rule.id) ? rule.id : null));
     input.rules.forEach((rule, index) => {
-      const ruleId = rule.id && rule.id.startsWith('rule_') ? rule.id : `rule_${crypto.randomUUID().slice(0, 10)}`;
-      insertRuleStmt.run(
-        ruleId,
-        id,
-        rule.ruleText,
-        rule.isRequired ? 1 : 0,
-        index
-      );
+      let ruleId = keptIds[index];
+      if (!ruleId) {
+        ruleId = [...unused].find(([, text]) => text === rule.ruleText)?.[0] ?? null;
+        if (ruleId) unused.delete(ruleId);
+      }
+      if (ruleId) {
+        updateRuleStmt.run(rule.ruleText, rule.isRequired ? 1 : 0, index, ruleId);
+      } else {
+        insertRuleStmt.run(
+          `rule_${crypto.randomUUID().slice(0, 10)}`,
+          id,
+          rule.ruleText,
+          rule.isRequired ? 1 : 0,
+          index
+        );
+      }
     });
+    for (const staleId of unused.keys()) deleteRuleStmt.run(staleId);
 
     if (input.materials !== undefined) {
       deleteMaterialsStmt.run(id);

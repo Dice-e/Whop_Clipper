@@ -14,6 +14,13 @@ import type {
 } from '../../src/types/clipper.ts';
 import { assertSafePublicMediaUrl } from '../security.ts';
 import { readRawLocalSettings } from '../settings.ts';
+import {
+  parseKeepRanges,
+  remapWords,
+  selectExpression,
+  timeTranscriptWords,
+  type KeepRange,
+} from './timing.ts';
 import type {
   ExportVerticalClipOptions,
   ExportVerticalClipResult,
@@ -34,23 +41,34 @@ function formatSrtTimestamp(seconds: number): string {
   return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
 }
 
-function buildSrtFromTranscript(transcript: string, durationSeconds: number): string {
-  const words = transcript.trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return '';
-
-  const chunkSize = 5;
-  const chunks: string[] = [];
-  for (let i = 0; i < words.length; i += chunkSize) {
-    chunks.push(words.slice(i, i + chunkSize).join(' '));
+function chunkWords(words: TranscriptWordTiming[], size: number) {
+  const chunks: TranscriptWordTiming[][] = [];
+  let current: TranscriptWordTiming[] = [];
+  for (const word of words) {
+    const previous = current[current.length - 1];
+    // Start a new caption when it is full or the speaker pauses.
+    if (current.length === size || (previous && word.start - previous.end > 0.6)) {
+      chunks.push(current);
+      current = [];
+    }
+    current.push(word);
   }
+  if (current.length) chunks.push(current);
 
-  const slotDuration = Math.max(0.8, durationSeconds / chunks.length);
-  return chunks
-    .map((line, index) => {
-      const start = index * slotDuration;
-      const end = Math.min(durationSeconds, (index + 1) * slotDuration);
-      return `${index + 1}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(end)}\n${line}\n`;
-    })
+  return chunks.map((chunk, i) => {
+    const start = chunk[0].start;
+    const nextStart = chunks[i + 1]?.[0].start ?? Infinity;
+    const end = Math.max(start + 0.1, Math.min(nextStart, chunk[chunk.length - 1].end + 0.3));
+    return { words: chunk, start, end };
+  });
+}
+
+function buildSrt(words: TranscriptWordTiming[]): string {
+  return chunkWords(words, 5)
+    .map(
+      (c, i) =>
+        `${i + 1}\n${formatSrtTimestamp(c.start)} --> ${formatSrtTimestamp(c.end)}\n${c.words.map((w) => w.word).join(' ')}\n`
+    )
     .join('\n');
 }
 
@@ -67,17 +85,9 @@ function escapeAssText(text: string): string {
   return text.replace(/\\/g, '\\\\').replace(/\{/g, '(').replace(/\}/g, ')');
 }
 
-function buildWordHighlightAss(transcript: string, durationSeconds: number): string {
-  const words = transcript.trim().split(/\s+/).filter(Boolean);
+function buildWordHighlightAss(words: TranscriptWordTiming[]): string {
   if (words.length === 0) return '';
 
-  const chunkSize = 4;
-  const chunks: string[][] = [];
-  for (let i = 0; i < words.length; i += chunkSize) {
-    chunks.push(words.slice(i, i + chunkSize));
-  }
-
-  const slotDuration = Math.max(0.8, durationSeconds / chunks.length);
   const header = [
     '[Script Info]',
     'ScriptType: v4.00+',
@@ -92,15 +102,15 @@ function buildWordHighlightAss(transcript: string, durationSeconds: number): str
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
   ];
 
-  const events = chunks.map((chunkWords, idx) => {
-    const start = idx * slotDuration;
-    const end = Math.min(durationSeconds, (idx + 1) * slotDuration);
-    const totalCs = Math.max(10, Math.round((end - start) * 100));
-    const perWordCs = Math.max(5, Math.floor(totalCs / chunkWords.length));
-    const karaokeLine = chunkWords
-      .map((w) => `{\\kf${perWordCs}}${escapeAssText(w)}`)
+  const events = chunkWords(words, 4).map((c) => {
+    const karaokeLine = c.words
+      .map((w, i) => {
+        // Highlight each word until the next one begins.
+        const until = c.words[i + 1]?.start ?? c.end;
+        return `{\\kf${Math.max(1, Math.round((until - w.start) * 100))}}${escapeAssText(w.word)}`;
+      })
       .join(' ');
-    return `Dialogue: 0,${formatAssTimestamp(start)},${formatAssTimestamp(end)},WordHighlight,,0,0,0,,${karaokeLine}`;
+    return `Dialogue: 0,${formatAssTimestamp(c.start)},${formatAssTimestamp(c.end)},WordHighlight,,0,0,0,,${karaokeLine}`;
   });
 
   return [...header, ...events].join('\n');
@@ -267,7 +277,23 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     const outputPath = resolveInsideDir(settings.outputDir, options.outputFileName);
     const baseName = path.parse(options.outputFileName).name;
-    const duration = Math.max(1, options.endSeconds - options.startSeconds);
+    let duration = Math.max(1, options.endSeconds - options.startSeconds);
+
+    let words = timeTranscriptWords(
+      options.transcriptText,
+      options.words ?? [],
+      options.startSeconds,
+      options.endSeconds
+    );
+
+    // Silence trimming cuts video and audio together, then moves captions to match.
+    const trim = options.trimSilence
+      ? await this.findKeepRanges(settings.ffmpegPath, resolvedInput, options.startSeconds, options.endSeconds)
+      : null;
+    if (trim) {
+      words = remapWords(words, trim.keeps);
+      duration = trim.keeps.reduce((total, k) => total + k.end - k.start, 0);
+    }
 
     const tempFilesToCleanup: string[] = [];
     const postFilters: string[] = [];
@@ -291,7 +317,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     let hasSubtitles = false;
     if (options.captionsEnabled && options.transcriptText.trim().length > 0) {
       if (options.captionStyle === 'word-highlight') {
-        const assContent = buildWordHighlightAss(options.transcriptText, duration);
+        const assContent = buildWordHighlightAss(words);
         if (assContent) {
           const tempAssPath = resolveInsideDir(settings.outputDir, `${baseName}.ass`);
           fs.writeFileSync(tempAssPath, assContent, 'utf8');
@@ -300,7 +326,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
           hasSubtitles = true;
         }
       } else {
-        const srtContent = buildSrtFromTranscript(options.transcriptText, duration);
+        const srtContent = buildSrt(words);
         if (srtContent) {
           const tempSrtPath = resolveInsideDir(settings.outputDir, `${baseName}.srt`);
           fs.writeFileSync(tempSrtPath, srtContent, 'utf8');
@@ -331,48 +357,45 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     const isSplitScreen = options.layoutMode === 'split-screen';
     const postChain = postFilters.length > 0 ? `,${postFilters.join(',')}` : '';
+    const graphParts: string[] = [];
+    let videoIn = '[0:v]';
 
-    if (isSplitScreen || validOverlay) {
-      const graphParts: string[] = [];
+    if (trim) {
+      const keep = selectExpression(trim.keeps, trim.fps);
+      graphParts.push(
+        `[0:v]fps=${trim.fps},select='${keep}',setpts=N/${trim.fps}/TB[vtrim]`,
+        // One audio block per video frame, so both streams drop exactly the same spans.
+        `[0:a]aresample=48000,asetnsamples=n=${48000 / trim.fps}:p=0,aselect='${keep}',asetpts=N/SR/TB[aout]`
+      );
+      videoIn = '[vtrim]';
+    }
 
-      if (isSplitScreen) {
-        graphParts.push(
-          `[0:v]split=2[vtop][vbot]`,
-          `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 960)}[top]`,
-          `[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot]`,
-          `[top][bot]vstack=inputs=2${postChain}[vbase]`
-        );
-      } else {
-        graphParts.push(
-          `[0:v]scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)}${postChain}[vbase]`
-        );
-      }
-
-      if (validOverlay) {
-        graphParts.push(
-          `[1:v]scale=160:-1[logo]`,
-          `[vbase][logo]overlay=x=W-w-44:y=60[vout]`
-        );
-      }
-
-      const finalLabel = validOverlay ? '[vout]' : '[vbase]';
-      args.push('-filter_complex', graphParts.join(';'), '-map', finalLabel, '-map', '0:a?');
+    if (isSplitScreen) {
+      graphParts.push(
+        `${videoIn}split=2[vtop][vbot]`,
+        `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 960)}[top]`,
+        `[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot]`,
+        `[top][bot]vstack=inputs=2${postChain}[vbase]`
+      );
     } else {
-      const singleChain = [
-        'scale=1080:1920:force_original_aspect_ratio=increase',
-        getCropFilter(options.cropFocus, 1920),
-        ...postFilters,
-      ];
-      args.push('-vf', singleChain.join(','));
+      graphParts.push(
+        `${videoIn}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)}${postChain}[vbase]`
+      );
     }
 
-    args.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '20');
-
-    if (options.trimSilence) {
-      args.push('-af', 'silenceremove=stop_periods=-1:stop_duration=0.45:stop_threshold=-38dB');
+    if (validOverlay) {
+      graphParts.push(`[1:v]scale=160:-1[logo]`, `[vbase][logo]overlay=x=W-w-44:y=60[vout]`);
     }
 
-    args.push('-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', outputPath);
+    args.push(
+      '-filter_complex', graphParts.join(';'),
+      '-map', validOverlay ? '[vout]' : '[vbase]',
+      '-map', trim ? '[aout]' : '0:a?',
+      '-c:v', 'libx264', '-preset', 'fast', '-crf', '20',
+      '-c:a', 'aac', '-b:a', '160k',
+      '-movflags', '+faststart',
+      outputPath
+    );
 
     try {
       await execFileAsync(settings.ffmpegPath, args, { maxBuffer: 20 * 1024 * 1024 });
@@ -392,7 +415,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       wrappedHook ? 'hook banner' : '',
       hasSubtitles ? `${options.captionStyle} captions` : '',
       validOverlay ? 'logo overlay' : '',
-      options.trimSilence ? 'silence-trimmed' : '',
+      trim ? 'silence-trimmed' : '',
     ].filter(Boolean);
 
     return {
@@ -401,6 +424,41 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       durationSeconds: Math.round(duration * 100) / 100,
       notes: `Exported locally to 1080x1920 MP4 (${activeEffects.join(', ')}) via FFmpeg.`,
     };
+  }
+
+  /** Returns null when there is nothing to trim (no audio, no pauses, or all silent). */
+  private async findKeepRanges(
+    ffmpegPath: string,
+    input: string,
+    startSeconds: number,
+    endSeconds: number
+  ): Promise<{ keeps: KeepRange[]; fps: number } | null> {
+    const probe = await this.probeVideo(input);
+    const ffprobeBinary = ffmpegPath.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
+    const { stdout: audio } = await execFileAsync(ffprobeBinary, [
+      '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', input,
+    ]);
+    if (!audio.trim()) return null;
+
+    // Frame rates that divide 48 kHz audio into whole samples.
+    const fps = [24, 25, 30, 50, 60].reduce((best, rate) =>
+      Math.abs(rate - probe.fps) < Math.abs(best - probe.fps) ? rate : best
+    );
+    const { stderr } = await execFileAsync(
+      ffmpegPath,
+      [
+        '-hide_banner', '-nostats',
+        '-ss', String(startSeconds), '-to', String(endSeconds), '-i', input,
+        '-vn', '-af', 'silencedetect=noise=-38dB:d=0.45', '-f', 'null', '-',
+      ],
+      { maxBuffer: 20 * 1024 * 1024 }
+    );
+
+    const clipEnd = Math.min(endSeconds, probe.durationSeconds || endSeconds);
+    const duration = Math.max(1, clipEnd - startSeconds);
+    const keeps = parseKeepRanges(stderr, duration, fps);
+    const kept = keeps.reduce((total, k) => total + k.end - k.start, 0);
+    return kept >= 1 && kept < duration - 0.1 ? { keeps, fps } : null;
   }
 
   async downloadFootage(url: string): Promise<DownloadFootageResult> {

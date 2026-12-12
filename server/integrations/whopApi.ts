@@ -291,6 +291,7 @@ export async function syncWhopApiCampaigns(): Promise<WhopApiSyncResult> {
     const defaultDeadline = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     let importedCount = 0;
     let updatedCount = 0;
+    let missingRateCount = 0;
 
     for (const item of remoteItems) {
       const name = String(item.title || item.name || '').trim().slice(0, 120);
@@ -306,7 +307,7 @@ export async function syncWhopApiCampaigns(): Promise<WhopApiSyncResult> {
       );
       const payPer1kViews = Math.max(
         0,
-        Number(item.pay_per_1k_views ?? item.net_reward_amount ?? item.gross_reward_amount ?? 0) || 0
+        Number(item.pay_per_1k_views ?? 0) || 0
       );
 
       const rulesList = Array.isArray(item.rules)
@@ -331,11 +332,23 @@ export async function syncWhopApiCampaigns(): Promise<WhopApiSyncResult> {
         (c) => (link !== 'https://whop.com' && c.link === link) || c.name.toLowerCase() === name.toLowerCase()
       );
       if (match) {
-        updateCampaign(match.id, input);
+        // Keep local edits. Only take the values Whop actually reports.
+        updateCampaign(match.id, {
+          name: match.name,
+          link: match.link,
+          allowedPlatforms: match.allowedPlatforms,
+          deadline: match.deadline,
+          sourceFootageLink: match.sourceFootageLink,
+          rules: match.rules,
+          payPer1kViews: payPer1kViews || match.payPer1kViews,
+          budget: budget || match.budget,
+          status: item.status ? input.status : match.status,
+        });
         updatedCount += 1;
       } else {
         createCampaign(input);
         importedCount += 1;
+        if (!payPer1kViews) missingRateCount += 1;
       }
     }
 
@@ -344,7 +357,7 @@ export async function syncWhopApiCampaigns(): Promise<WhopApiSyncResult> {
       importedCount,
       updatedCount,
       accountLabel,
-      notes: `Synced ${importedCount} new and ${updatedCount} existing campaigns from Whop API (${accountLabel}).`,
+      notes: `Synced ${importedCount} new and ${updatedCount} existing campaigns from Whop API (${accountLabel}).${missingRateCount ? ` ${missingRateCount} new campaign(s) have no pay rate from Whop, so set it manually.` : ''}`,
     };
   } catch (err) {
     return {

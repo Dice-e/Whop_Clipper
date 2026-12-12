@@ -3,6 +3,7 @@ import type {
   CropFocus,
   DownloadFootageResult,
   MediaProbeResult,
+  TranscriptWordTiming,
   TranscriptionPreviewResult,
   VideoLayoutMode,
   VideoZoomMode,
@@ -25,6 +26,8 @@ export interface ExportVerticalClipOptions {
   captionsEnabled: boolean;
   captionStyle: CaptionStyle;
   transcriptText: string;
+  /** Whisper word timings of the source video, in source seconds. */
+  words?: TranscriptWordTiming[];
   cropFocus?: CropFocus;
   trimSilence?: boolean;
   hookText?: string;

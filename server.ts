@@ -51,7 +51,7 @@ import {
 } from './server/integrations/ollamaAi.ts';
 import { inspectWhopCampaignUrl, syncWhopApiCampaigns } from './server/integrations/whopApi.ts';
 import { getMediaServices } from './server/media/index.ts';
-import { isLoopbackRemoteAddress, isValidOverlayImageExtension } from './server/security.ts';
+import { isLoopbackHostHeader, isLoopbackRemoteAddress, isValidOverlayImageExtension } from './server/security.ts';
 import { getPublicLocalSettings, updateLocalSettings } from './server/settings.ts';
 import {
   ALL_PLATFORMS,
@@ -73,8 +73,19 @@ const execFileAsync = promisify(execFile);
 
 dotenv.config();
 
-export function createApp() {
+export function createApp(options: { localOnly?: boolean } = {}) {
   const app = express();
+
+  // DNS rebinding guard: a hostile domain pointed at 127.0.0.1 still sends its own Host header.
+  if (options.localOnly) {
+    app.use((req, res, next) => {
+      if (!isLoopbackHostHeader(req.headers.host)) {
+        res.status(403).json({ error: 'Whop Clipper only answers requests addressed to localhost.' });
+        return;
+      }
+      next();
+    });
+  }
   app.use(express.json({ limit: '16mb' }));
 
   // Embedded desktop loopback guard: reject external LAN/WAN peers when running inside Electron
@@ -670,6 +681,9 @@ export function createApp() {
         captionsEnabled: clip.captionsEnabled,
         captionStyle: clip.captionStyle,
         transcriptText: clip.transcriptText,
+        words: clip.sourceVideoId
+          ? (getSourceVideoById(clip.sourceVideoId)?.segments.flatMap((s) => s.words ?? []) ?? [])
+          : [],
         cropFocus: clip.cropFocus,
         trimSilence: clip.trimSilence,
         hookText: clip.hookText,
@@ -1288,9 +1302,11 @@ export interface StartedServer {
 }
 
 export async function startServer(options: StartServerOptions = {}): Promise<StartedServer> {
-  const app = createApp();
   const requestedPort = options.port ?? Number(process.env.PORT || 3000);
-  const host = options.host ?? '0.0.0.0';
+  // Private by default. Hosted previews (AI Studio / Cloud Run) must listen on all interfaces.
+  const isHostedPreview = Boolean(process.env.K_SERVICE) || /^https?:\/\//.test(process.env.APP_URL || '');
+  const host = options.host ?? (process.env.HOST?.trim() || (isHostedPreview ? '0.0.0.0' : '127.0.0.1'));
+  const app = createApp({ localOnly: ['127.0.0.1', 'localhost', '::1'].includes(host) });
   const isProd = options.mode ? options.mode === 'production' : process.env.NODE_ENV === 'production';
 
   if (!isProd) {
