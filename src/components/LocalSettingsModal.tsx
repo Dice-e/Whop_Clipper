@@ -1,15 +1,32 @@
-import { CheckCircle2, Copy, Cpu, Download, Terminal, Upload, X } from 'lucide-react';
+import {
+  Bot,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  Download,
+  PlugZap,
+  RefreshCw,
+  Terminal,
+  Upload,
+  X,
+} from 'lucide-react';
 import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from 'react';
 import {
   fetchLocalSettings,
+  fetchMcpInfoApi,
+  fetchOllamaStatusApi,
   getWorkspaceBackupDownloadUrl,
+  installMcpClientApi,
   restoreWorkspaceBackupApi,
   testMediaAdaptersApi,
   updateLocalSettingsApi,
 } from '../api/client';
 import type {
   LocalSettingsPublic,
+  McpInfoResult,
+  McpInstallTarget,
   MediaProbeResult,
+  OllamaStatusResult,
   TranscriptionPreviewResult,
   WhisperDevice,
   WhisperModelSize,
@@ -22,6 +39,8 @@ interface LocalSettingsModalProps {
   onWorkspaceChanged?: () => Promise<void>;
 }
 
+type McpSnippetTab = 'claude-cursor' | 'hermes' | 'codex' | 'ollmcp';
+
 export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalSettingsModalProps) {
   const [settings, setSettings] = useState<LocalSettingsPublic | null>(null);
   const [ffmpegPath, setFfmpegPath] = useState('');
@@ -32,6 +51,19 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
   const [outputDir, setOutputDir] = useState('');
   const [newWhopApiKey, setNewWhopApiKey] = useState('');
   const [clearApiKey, setClearApiKey] = useState(false);
+
+  // Ollama local AI state
+  const [ollamaUrl, setOllamaUrl] = useState('http://127.0.0.1:11434');
+  const [ollamaModel, setOllamaModel] = useState('');
+  const [ollamaStatus, setOllamaStatus] = useState<OllamaStatusResult | null>(null);
+  const [detectingOllama, setDetectingOllama] = useState(false);
+
+  // MCP one-click connect state
+  const [mcpInfo, setMcpInfo] = useState<McpInfoResult | null>(null);
+  const [mcpTab, setMcpTab] = useState<McpSnippetTab>('claude-cursor');
+  const [installingTarget, setInstallingTarget] = useState<McpInstallTarget | null>(null);
+  const [mcpNotice, setMcpNotice] = useState<string | null>(null);
+  const [copiedMcp, setCopiedMcp] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -46,7 +78,6 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
 
   const [restoringBackup, setRestoringBackup] = useState(false);
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
-  const [copiedMcp, setCopiedMcp] = useState(false);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -56,12 +87,17 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
     setAdapterResult(null);
     setBackupNotice(null);
     setCopiedMcp(false);
+    setMcpNotice(null);
     setNewWhopApiKey('');
     setClearApiKey(false);
 
     setLoading(true);
-    fetchLocalSettings()
-      .then((data) => {
+    Promise.all([
+      fetchLocalSettings(),
+      fetchOllamaStatusApi().catch(() => null),
+      fetchMcpInfoApi().catch(() => null),
+    ])
+      .then(([data, aiStatus, mcpData]) => {
         setSettings(data);
         setFfmpegPath(data.ffmpegPath);
         setYtdlpPath(data.ytdlpPath);
@@ -69,6 +105,10 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
         setWhisperModel(data.whisperModel);
         setWhisperDevice(data.whisperDevice);
         setOutputDir(data.outputDir);
+        setOllamaUrl(data.ollamaUrl || 'http://127.0.0.1:11434');
+        setOllamaModel(data.ollamaModel || aiStatus?.selectedModel || '');
+        setOllamaStatus(aiStatus);
+        setMcpInfo(mcpData);
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : 'Failed to load local settings.');
@@ -101,8 +141,12 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
         whisperDevice,
         outputDir,
         whopApiKey: clearApiKey ? null : newWhopApiKey.trim() || undefined,
+        ollamaUrl,
+        ollamaModel,
       });
       setSettings(updated);
+      setOllamaUrl(updated.ollamaUrl);
+      setOllamaModel(updated.ollamaModel);
       setNewWhopApiKey('');
       setClearApiKey(false);
       setSavedNotice(true);
@@ -110,6 +154,45 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
       setError(err instanceof Error ? err.message : 'Failed to save local settings.');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleDetectOllama() {
+    setDetectingOllama(true);
+    setError(null);
+    try {
+      const status = await fetchOllamaStatusApi(ollamaUrl);
+      setOllamaStatus(status);
+      if (status.online && status.models.length > 0) {
+        const chosenModel =
+          ollamaModel && status.models.includes(ollamaModel)
+            ? ollamaModel
+            : status.models[0];
+        setOllamaModel(chosenModel);
+        const updated = await updateLocalSettingsApi({
+          ollamaUrl: status.baseUrl,
+          ollamaModel: chosenModel,
+        });
+        setSettings(updated);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to detect Ollama.');
+    } finally {
+      setDetectingOllama(false);
+    }
+  }
+
+  async function handleInstallMcp(target: McpInstallTarget) {
+    setInstallingTarget(target);
+    setError(null);
+    setMcpNotice(null);
+    try {
+      const result = await installMcpClientApi(target);
+      setMcpNotice(result.notes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to install MCP configuration.');
+    } finally {
+      setInstallingTarget(null);
     }
   }
 
@@ -148,14 +231,14 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
     }
   }
 
-  const mcpSnippet = JSON.stringify(
+  const fallbackSnippet = JSON.stringify(
     {
       mcpServers: {
         'whop-clipper': {
-          command: 'npm',
-          args: ['run', 'mcp', '--silent'],
+          command: 'node',
+          args: [mcpInfo?.mcpServerPath || 'dist-electron/mcp-server.cjs'],
           env: {
-            WHOP_CLIPPER_DATA_DIR: settings?.dataDir || '.data',
+            WHOP_CLIPPER_DATA_DIR: mcpInfo?.dataDir || settings?.dataDir || '.data',
           },
         },
       },
@@ -164,15 +247,30 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
     2
   );
 
+  const activeMcpSnippet =
+    mcpTab === 'claude-cursor'
+      ? mcpInfo?.claudeDesktopSnippet || fallbackSnippet
+      : mcpTab === 'hermes'
+        ? mcpInfo?.hermesSnippet || ''
+        : mcpTab === 'codex'
+          ? mcpInfo?.codexSnippet || ''
+          : mcpInfo?.ollmcpCommand || '';
+
   async function handleCopyMcpConfig() {
+    if (!activeMcpSnippet) return;
     try {
-      await navigator.clipboard.writeText(mcpSnippet);
+      await navigator.clipboard.writeText(activeMcpSnippet);
       setCopiedMcp(true);
       setTimeout(() => setCopiedMcp(false), 2000);
     } catch {
       setError('Could not copy MCP snippet to clipboard.');
     }
   }
+
+  const availableOllamaModels = ollamaStatus?.models ?? [];
+  const modelOptions = Array.from(
+    new Set([...(ollamaModel ? [ollamaModel] : []), ...availableOllamaModels])
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -370,6 +468,82 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
                 </div>
               </div>
 
+              {/* Local AI (Ollama) Setup */}
+              <div className="border-t border-slate-800 pt-4 space-y-3">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Bot className="h-4 w-4 text-blue-400 shrink-0" />
+                    <div>
+                      <h3 className="text-xs font-medium text-slate-200">
+                        Built-in Local AI (Ollama — $0, Runs Offline)
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Powers one-click viral hooks in Clip Studio and platform captions/hashtags in Publish Queue.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={detectingOllama}
+                    onClick={handleDetectOllama}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${detectingOllama ? 'animate-spin' : ''}`} />
+                    <span>{detectingOllama ? 'Detecting...' : 'Detect Ollama'}</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="set-ollama-url" className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Ollama Local URL
+                    </label>
+                    <input
+                      id="set-ollama-url"
+                      type="text"
+                      value={ollamaUrl}
+                      onChange={(e) => setOllamaUrl(e.target.value)}
+                      placeholder="http://127.0.0.1:11434"
+                      className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono-tabular text-xs text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="set-ollama-model" className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Default AI Model
+                    </label>
+                    <select
+                      id="set-ollama-model"
+                      value={ollamaModel}
+                      onChange={(e) => setOllamaModel(e.target.value)}
+                      className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                    >
+                      {modelOptions.length === 0 ? (
+                        <option value="">Auto-pick first installed model</option>
+                      ) : (
+                        modelOptions.map((modelName) => (
+                          <option key={modelName} value={modelName}>
+                            {modelName}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                </div>
+
+                {ollamaStatus && (
+                  <div
+                    className={`rounded-md border px-3 py-2 text-xs ${
+                      ollamaStatus.online && ollamaStatus.models.length > 0
+                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                        : 'border-slate-800 bg-[#0B0F17] text-slate-400'
+                    }`}
+                  >
+                    {ollamaStatus.notes}
+                  </div>
+                )}
+              </div>
+
               {/* FFmpeg & Whisper Boundary Verification */}
               <div className="border-t border-slate-800 pt-4 space-y-3">
                 <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -450,29 +624,117 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
                 )}
               </div>
 
-              {/* Local MCP Server Setup */}
-              <div className="border-t border-slate-800 pt-4 space-y-2.5">
-                <div className="flex items-center justify-between gap-3 flex-wrap">
-                  <div>
-                    <h3 className="text-xs font-medium text-slate-200">
-                      Local MCP Server (Claude Desktop / Cursor)
-                    </h3>
-                    <p className="text-[11px] text-slate-500">
-                      Connect desktop AI assistants directly to your local SQLite campaigns, clips, queue, and earnings tools.
-                    </p>
+              {/* Easy AI Assistant Connect (One-Click MCP) */}
+              <div className="border-t border-slate-800 pt-4 space-y-3">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <PlugZap className="h-4 w-4 text-blue-400 shrink-0" />
+                    <div>
+                      <h3 className="text-xs font-medium text-slate-200">
+                        One-Click AI Assistant Connect (Local MCP)
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Let Claude Desktop, Cursor, Hermes Agent, or Codex manage your campaigns, clips, queue, and earnings.
+                      </p>
+                    </div>
                   </div>
+                </div>
+
+                {/* One-click buttons for Claude Desktop and Cursor */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <button
                     type="button"
-                    onClick={handleCopyMcpConfig}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors whitespace-nowrap"
+                    disabled={installingTarget !== null}
+                    onClick={() => handleInstallMcp('claude-desktop')}
+                    className="inline-flex items-center justify-center gap-2 rounded-md border border-blue-500/40 bg-blue-600/15 px-3 py-2 text-xs font-medium text-blue-300 hover:bg-blue-600/25 disabled:opacity-50 transition-colors"
                   >
-                    <Copy className="h-3.5 w-3.5" />
-                    <span>{copiedMcp ? 'Copied Snippet' : 'Copy MCP Config'}</span>
+                    <PlugZap className="h-3.5 w-3.5" />
+                    <span>
+                      {installingTarget === 'claude-desktop'
+                        ? 'Connecting Claude Desktop...'
+                        : '1-Click Connect Claude Desktop'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={installingTarget !== null}
+                    onClick={() => handleInstallMcp('cursor')}
+                    className="inline-flex items-center justify-center gap-2 rounded-md border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50 transition-colors"
+                  >
+                    <PlugZap className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>
+                      {installingTarget === 'cursor'
+                        ? 'Connecting Cursor...'
+                        : '1-Click Connect Cursor'}
+                    </span>
                   </button>
                 </div>
-                <pre className="rounded-md border border-slate-800 bg-[#0B0F17] p-3 font-mono-tabular text-[11px] text-slate-300 overflow-x-auto leading-relaxed">
-                  {mcpSnippet}
-                </pre>
+
+                {mcpNotice && (
+                  <div className="flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>{mcpNotice}</span>
+                  </div>
+                )}
+
+                {/* Tabbed pre-filled config snippets with real resolved paths */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div
+                      role="group"
+                      aria-label="MCP client snippet"
+                      className="flex items-center gap-1 rounded-md border border-slate-800 bg-[#0B0F17] p-1"
+                    >
+                      {(
+                        [
+                          { id: 'claude-cursor', label: 'Claude / Cursor' },
+                          { id: 'hermes', label: 'Hermes' },
+                          { id: 'codex', label: 'Codex' },
+                          { id: 'ollmcp', label: 'ollmcp' },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => {
+                            setMcpTab(tab.id);
+                            setCopiedMcp(false);
+                          }}
+                          className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            mcpTab === tab.id
+                              ? 'bg-blue-600 text-white'
+                              : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleCopyMcpConfig}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors whitespace-nowrap"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>{copiedMcp ? 'Copied Snippet' : 'Copy Config'}</span>
+                    </button>
+                  </div>
+
+                  <pre className="rounded-md border border-slate-800 bg-[#0B0F17] p-3 font-mono-tabular text-[11px] text-slate-300 overflow-x-auto leading-relaxed">
+                    {activeMcpSnippet}
+                  </pre>
+
+                  {mcpInfo && (
+                    <div className="text-[11px] text-slate-500 flex items-center justify-between gap-3 flex-wrap">
+                      <span>
+                        Requires Node.js 22+ installed on this PC. Server file:{' '}
+                        <code className="text-slate-400">{mcpInfo.mcpServerPath}</code>
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           )}
@@ -498,3 +760,4 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
     </div>
   );
 }
+

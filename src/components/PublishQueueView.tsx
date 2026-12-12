@@ -11,6 +11,7 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
@@ -19,6 +20,7 @@ import {
   deletePublishQueueItemApi,
   fetchClips,
   fetchPublishQueueApi,
+  generateAiDraftApi,
   markPublishQueuePostedApi,
   openPublishQueueFolderApi,
   safeHttpHref,
@@ -80,6 +82,8 @@ export function PublishQueueView({
   const [copiedFolderPath, setCopiedFolderPath] = useState(false);
   const [folderResult, setFolderResult] = useState<OpenFolderResult | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [draftingAi, setDraftingAi] = useState(false);
+  const [aiHookOptions, setAiHookOptions] = useState<string[]>([]);
 
   // Add-to-queue modal
   const [queueModalOpen, setQueueModalOpen] = useState(false);
@@ -142,6 +146,7 @@ export function PublishQueueView({
     setCopiedCaption(false);
     setCopiedFolderPath(false);
     setConfirmDeleteId(null);
+    setAiHookOptions([]);
   }, [activeItem?.id]);
 
   const counts = useMemo(() => {
@@ -324,6 +329,33 @@ export function PublishQueueView({
       await onWorkspaceChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to remove queue item.');
+    }
+  }
+
+  async function handleDraftPostWithAi() {
+    if (!activeItem) return;
+    setDraftingAi(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const campaign = campaigns.find((c) => c.id === activeItem.campaignId);
+      const sourceClip = clips.find((c) => c.id === activeItem.clipId);
+      const result = await generateAiDraftApi({
+        transcript: sourceClip?.transcriptText || draftCaption || activeItem.caption,
+        clipTitle: draftTitle || activeItem.clipTitle,
+        campaignName: activeItem.campaignName,
+        campaignRules: campaign?.rules.map((r) => r.ruleText) ?? [],
+        platform: draftPlatform,
+      });
+
+      if (result.caption) setDraftCaption(result.caption);
+      if (result.hashtags) setDraftHashtags(result.hashtags);
+      setAiHookOptions(result.hooks);
+      setNotice(`${result.notes} Click Save Post Details to store changes.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to draft caption with local Ollama AI.');
+    } finally {
+      setDraftingAi(false);
     }
   }
 
@@ -646,9 +678,22 @@ export function PublishQueueView({
                     </div>
 
                     <div>
-                      <label htmlFor="pub-caption" className="block text-xs font-medium text-slate-300 mb-1.5">
-                        Post Caption
-                      </label>
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label htmlFor="pub-caption" className="text-xs font-medium text-slate-300">
+                          Post Caption
+                        </label>
+                        {activeItem.reviewStatus !== 'posted' && (
+                          <button
+                            type="button"
+                            disabled={draftingAi}
+                            onClick={handleDraftPostWithAi}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-slate-700 disabled:opacity-50 transition-colors"
+                          >
+                            <Wand2 className="h-3 w-3" />
+                            <span>{draftingAi ? 'Drafting...' : 'Draft Caption & Tags (AI)'}</span>
+                          </button>
+                        )}
+                      </div>
                       <textarea
                         id="pub-caption"
                         rows={3}
@@ -658,6 +703,25 @@ export function PublishQueueView({
                         placeholder="Write the post description or hook..."
                         className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 leading-relaxed disabled:opacity-60 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
+                      {aiHookOptions.length > 0 && activeItem.reviewStatus !== 'posted' && (
+                        <div className="mt-2 rounded-md border border-slate-800 bg-[#0B0F17] p-2.5 space-y-1.5">
+                          <div className="text-[11px] text-slate-400">
+                            AI hook ideas for Post Title (click to apply):
+                          </div>
+                          <div className="flex flex-col gap-1">
+                            {aiHookOptions.map((hook, idx) => (
+                              <button
+                                key={`${idx}-${hook}`}
+                                type="button"
+                                onClick={() => setDraftTitle(hook)}
+                                className="rounded border border-slate-700/80 bg-[#111827] px-2.5 py-1 text-left text-xs text-slate-200 hover:border-blue-500/60 hover:bg-slate-800 transition-colors"
+                              >
+                                {hook}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     <div>

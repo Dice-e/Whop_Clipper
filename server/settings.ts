@@ -15,10 +15,38 @@ interface StoredLocalSettings {
   whisperDevice: WhisperDevice;
   outputDir: string;
   whopApiKey?: string;
+  ollamaUrl: string;
+  ollamaModel: string;
 }
 
 const VALID_MODELS: WhisperModelSize[] = ['tiny', 'base', 'small', 'medium', 'large-v3'];
 const VALID_DEVICES: WhisperDevice[] = ['auto', 'cuda', 'cpu'];
+const DEFAULT_OLLAMA_URL = 'http://127.0.0.1:11434';
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+export function validateLoopbackOllamaUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return DEFAULT_OLLAMA_URL;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Ollama URL must be a valid local URL such as http://127.0.0.1:11434.');
+  }
+
+  if (parsed.protocol !== 'http:') {
+    throw new Error('Ollama URL must use http:// on a local loopback address.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Ollama URL cannot include embedded credentials.');
+  }
+  if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error('For local safety, Ollama URL must point to localhost or 127.0.0.1.');
+  }
+
+  return `${parsed.protocol}//${parsed.host}`;
+}
 
 function getDefaultStoredSettings(): StoredLocalSettings {
   return {
@@ -29,6 +57,8 @@ function getDefaultStoredSettings(): StoredLocalSettings {
     whisperDevice: 'auto',
     outputDir: getDefaultOutputDir(),
     whopApiKey: '',
+    ollamaUrl: DEFAULT_OLLAMA_URL,
+    ollamaModel: '',
   };
 }
 
@@ -44,6 +74,15 @@ export function readRawLocalSettings(): StoredLocalSettings {
   try {
     const raw = fs.readFileSync(settingsPath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoredLocalSettings>;
+    let safeOllamaUrl = defaults.ollamaUrl;
+    if (typeof parsed.ollamaUrl === 'string' && parsed.ollamaUrl.trim()) {
+      try {
+        safeOllamaUrl = validateLoopbackOllamaUrl(parsed.ollamaUrl);
+      } catch {
+        safeOllamaUrl = defaults.ollamaUrl;
+      }
+    }
+
     return {
       ffmpegPath: typeof parsed.ffmpegPath === 'string' && parsed.ffmpegPath.trim() ? parsed.ffmpegPath.trim() : defaults.ffmpegPath,
       ytdlpPath: typeof parsed.ytdlpPath === 'string' && parsed.ytdlpPath.trim() ? parsed.ytdlpPath.trim() : defaults.ytdlpPath,
@@ -56,6 +95,8 @@ export function readRawLocalSettings(): StoredLocalSettings {
         parsed.whisperDevice && VALID_DEVICES.includes(parsed.whisperDevice) ? parsed.whisperDevice : defaults.whisperDevice,
       outputDir: typeof parsed.outputDir === 'string' && parsed.outputDir.trim() ? parsed.outputDir.trim() : defaults.outputDir,
       whopApiKey: typeof parsed.whopApiKey === 'string' ? parsed.whopApiKey : '',
+      ollamaUrl: safeOllamaUrl,
+      ollamaModel: typeof parsed.ollamaModel === 'string' ? parsed.ollamaModel.trim() : '',
     };
   } catch {
     return defaults;
@@ -92,11 +133,16 @@ export function getPublicLocalSettings(): LocalSettingsPublic {
     outputDir: stored.outputDir,
     hasWhopApiKey: hasKey,
     whopApiKeyPreview: maskKey(stored.whopApiKey),
+    ollamaUrl: stored.ollamaUrl,
+    ollamaModel: stored.ollamaModel,
   };
 }
 
 export function updateLocalSettings(patch: LocalSettingsUpdate): LocalSettingsPublic {
   const current = readRawLocalSettings();
+  const nextOllamaUrl =
+    typeof patch.ollamaUrl === 'string' ? validateLoopbackOllamaUrl(patch.ollamaUrl) : current.ollamaUrl;
+
   const next: StoredLocalSettings = {
     ffmpegPath:
       typeof patch.ffmpegPath === 'string' && patch.ffmpegPath.trim().length > 0
@@ -128,6 +174,9 @@ export function updateLocalSettings(patch: LocalSettingsUpdate): LocalSettingsPu
         : typeof patch.whopApiKey === 'string' && patch.whopApiKey.trim().length > 0
           ? patch.whopApiKey.trim()
           : current.whopApiKey,
+    ollamaUrl: nextOllamaUrl,
+    ollamaModel:
+      typeof patch.ollamaModel === 'string' ? patch.ollamaModel.trim() : current.ollamaModel,
   };
 
   fs.writeFileSync(getSettingsPath(), JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });

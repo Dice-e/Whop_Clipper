@@ -15,6 +15,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wand2,
 } from 'lucide-react';
 import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -26,6 +27,7 @@ import {
   fetchClips,
   fetchLocalSettings,
   fetchSourceVideos,
+  generateAiDraftApi,
   getVideoStreamUrl,
   importSourceVideoApi,
   toggleClipRuleApi,
@@ -149,6 +151,9 @@ export function ClipStudioView({
   const [savingClip, setSavingClip] = useState(false);
   const [exportingClip, setExportingClip] = useState(false);
   const [confirmDeleteClipId, setConfirmDeleteClipId] = useState<string | null>(null);
+  const [draftingHooks, setDraftingHooks] = useState(false);
+  const [hookSuggestions, setHookSuggestions] = useState<string[]>([]);
+  const [hookModelNote, setHookModelNote] = useState<string | null>(null);
 
   // 9:16 Video monitor playback state
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -215,6 +220,8 @@ export function ClipStudioView({
     setPlayheadSeconds(activeClip.startSeconds);
     setIsPlaying(false);
     setConfirmDeleteClipId(null);
+    setHookSuggestions([]);
+    setHookModelNote(null);
 
     if (videoRef.current) {
       videoRef.current.pause();
@@ -484,6 +491,31 @@ export function ClipStudioView({
       await onWorkspaceChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete clip.');
+    }
+  }
+
+  async function handleDraftHooksWithAi() {
+    if (!activeClip) return;
+    setDraftingHooks(true);
+    setError(null);
+    setHookModelNote(null);
+    try {
+      const result = await generateAiDraftApi({
+        transcript: draftTranscript,
+        clipTitle: draftTitle,
+        campaignName: activeClip.campaignName,
+        campaignRules: activeClip.ruleChecklist.map((r) => r.ruleText),
+      });
+      setHookSuggestions(result.hooks);
+      setHookModelNote(
+        result.hooks.length > 0
+          ? `${result.notes} Click a hook below to apply it.`
+          : result.notes
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to draft hooks with local Ollama AI.');
+    } finally {
+      setDraftingHooks(false);
     }
   }
 
@@ -1049,9 +1081,20 @@ export function ClipStudioView({
                   {/* Trimmer + Title + Captions */}
                   <div className="md:col-span-7 space-y-4">
                     <div>
-                      <label htmlFor="clip-title" className="block text-xs font-medium text-slate-300 mb-1.5">
-                        Clip Title
-                      </label>
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label htmlFor="clip-title" className="text-xs font-medium text-slate-300">
+                          Clip Title
+                        </label>
+                        <button
+                          type="button"
+                          disabled={draftingHooks}
+                          onClick={handleDraftHooksWithAi}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-slate-700 disabled:opacity-50 transition-colors"
+                        >
+                          <Wand2 className="h-3 w-3" />
+                          <span>{draftingHooks ? 'Drafting...' : 'Draft Viral Hooks (AI)'}</span>
+                        </button>
+                      </div>
                       <input
                         id="clip-title"
                         type="text"
@@ -1059,6 +1102,25 @@ export function ClipStudioView({
                         onChange={(e) => setDraftTitle(e.target.value)}
                         className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
+                      {hookSuggestions.length > 0 && (
+                        <div className="mt-2 rounded-md border border-slate-800 bg-[#0B0F17] p-2.5 space-y-1.5">
+                          <div className="text-[11px] text-slate-400">
+                            {hookModelNote || 'Suggested hooks (click to apply):'}
+                          </div>
+                          <div className="flex flex-col gap-1.5">
+                            {hookSuggestions.map((hook, idx) => (
+                              <button
+                                key={`${idx}-${hook}`}
+                                type="button"
+                                onClick={() => setDraftTitle(hook)}
+                                className="rounded border border-slate-700/80 bg-[#111827] px-2.5 py-1.5 text-left text-xs text-slate-200 hover:border-blue-500/60 hover:bg-slate-800 transition-colors"
+                              >
+                                {hook}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     {/* Start / End Time Inputs */}

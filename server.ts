@@ -41,6 +41,8 @@ import {
   updateSubmission,
   validateCampaignInput,
 } from './server/db.ts';
+import { getMcpConnectionInfo, installMcpClientConfig } from './server/integrations/mcpInstaller.ts';
+import { checkOllamaStatus, generateClipHooksAndCaption } from './server/integrations/ollamaAi.ts';
 import { inspectWhopCampaignUrl, syncWhopApiCampaigns } from './server/integrations/whopApi.ts';
 import { getMediaServices } from './server/media/index.ts';
 import { getPublicLocalSettings, updateLocalSettings } from './server/settings.ts';
@@ -50,6 +52,7 @@ import {
   type ClipStatus,
   type CropFocus,
   type LocalSettingsUpdate,
+  type McpInstallTarget,
   type Platform,
   type SubmissionStatus,
 } from './src/types/clipper.ts';
@@ -766,7 +769,7 @@ export function createApp() {
       const body = (req.body ?? {}) as LocalSettingsUpdate;
       res.json({ settings: updateLocalSettings(body) });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save local settings.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save local settings.' });
     }
   });
 
@@ -807,6 +810,64 @@ export function createApp() {
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Whop API sync failed.' });
+    }
+  });
+
+  app.get('/api/ai/ollama/status', async (req, res) => {
+    try {
+      const overrideUrl = typeof req.query.url === 'string' ? req.query.url.trim() : undefined;
+      const status = await checkOllamaStatus(overrideUrl);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Ollama URL.' });
+    }
+  });
+
+  app.post('/api/ai/ollama/draft', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawPlatform = typeof body.platform === 'string' ? body.platform : undefined;
+      const platform =
+        rawPlatform && ALL_PLATFORMS.includes(rawPlatform as Platform)
+          ? (rawPlatform as Platform)
+          : undefined;
+      const campaignRules = Array.isArray(body.campaignRules)
+        ? body.campaignRules.filter((r): r is string => typeof r === 'string')
+        : undefined;
+
+      const draft = await generateClipHooksAndCaption({
+        transcript: typeof body.transcript === 'string' ? body.transcript : '',
+        clipTitle: typeof body.clipTitle === 'string' ? body.clipTitle : undefined,
+        campaignName: typeof body.campaignName === 'string' ? body.campaignName : undefined,
+        campaignRules,
+        platform,
+        model: typeof body.model === 'string' ? body.model : undefined,
+      });
+      res.json(draft);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to draft with local Ollama AI.' });
+    }
+  });
+
+  app.get('/api/mcp/info', (_req, res) => {
+    try {
+      res.json(getMcpConnectionInfo());
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to inspect MCP server path.' });
+    }
+  });
+
+  app.post('/api/mcp/install', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { target?: unknown };
+      if (body.target !== 'claude-desktop' && body.target !== 'cursor') {
+        res.status(400).json({ error: 'Invalid MCP client target. Choose claude-desktop or cursor.' });
+        return;
+      }
+      const result = installMcpClientConfig(body.target as McpInstallTarget);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to install MCP config.' });
     }
   });
 

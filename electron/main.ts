@@ -39,6 +39,19 @@ function configurePersistentDataDir(): string {
     process.env.WHOP_CLIPPER_MEDIA_MODE = 'local';
   }
 
+  // Extract standalone MCP server bundle to %APPDATA%\Whop Clipper\mcp-server.cjs
+  // so Claude Desktop / Cursor / Codex / Hermes always have a stable path outside %TEMP%.
+  const bundledMcpPath = path.join(__dirname, 'mcp-server.cjs');
+  const extractedMcpPath = path.join(externalDataDir, 'mcp-server.cjs');
+  if (fs.existsSync(bundledMcpPath)) {
+    try {
+      fs.copyFileSync(bundledMcpPath, extractedMcpPath);
+      process.env.WHOP_CLIPPER_MCP_PATH = extractedMcpPath;
+    } catch {
+      process.env.WHOP_CLIPPER_MCP_PATH = bundledMcpPath;
+    }
+  }
+
   return externalDataDir;
 }
 

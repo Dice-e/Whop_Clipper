@@ -11,8 +11,9 @@ All data stays strictly local in a SQLite database—no login, no cloud database
 - **Campaigns & Dashboard:** Track active campaigns, remaining budgets, clips in progress, total views, and expected vs. received earnings. Add, edit, search, sort, and filter campaigns with checklist rules, prefill titles from `whop.com` links (`Prefill from URL`), or sync directly using an optional Whop API key saved in **Local Settings**.
 - **Clip Studio:** Import local videos or download source VODs directly from URLs via `yt-dlp`, transcribe speech with `faster-whisper` (RTX CUDA GPU with automatic CPU fallback and word-level timings), choose `left | center | right` `9:16` crop focus, optionally trim dead-air pauses, check off campaign rules, and export `1080x1920` MP4 clips with burned-in captions (`Bold Bottom`, `Center Highlight`, `Word-by-Word Highlight`, or `Minimal Clean`) via FFmpeg.
 - **Publish Queue:** Store post title, caption, hashtags, target platform (`TikTok`, `YouTube Shorts`, `Instagram Reels`, `X`), and planned date. Every clip requires manual review and approval before posting, with quick export-folder open, caption/hashtag copy, and live post link capture.
+- **Built-in Local AI (Ollama):** Detect your local Ollama installation with one click in **Local Settings**, then draft viral clip hook titles in **Clip Studio** and platform-tailored captions + hashtags in **Publish Queue** completely free and offline.
 - **Earnings Ledger & Backup:** Track views, submission status (`pending`, `approved`, `rejected`), and payouts per post, inspect breakdowns by campaign, platform, and month, export filtered CSV reports, and export/restore full JSON workspace backups.
-- **Portable Windows App & Local MCP Server:** Packaged with Electron (`electron-builder`) as a standalone portable `.exe` with persistent user data stored outside the app folder, plus a local stdio MCP server (`npm run mcp` or `dist-electron/mcp-server.cjs`) for desktop AI assistants.
+- **Portable Windows App & 1-Click MCP Connect:** Packaged with Electron (`electron-builder`) as a standalone portable `.exe` that extracts `%APPDATA%\Whop Clipper\mcp-server.cjs` automatically and includes 1-click connect buttons for **Claude Desktop** and **Cursor**, plus copyable configs for **Hermes Agent**, **Codex CLI**, and **`ollmcp`**.
 
 ---
 
@@ -85,38 +86,23 @@ yt-dlp --version
 
 ---
 
-## Local MCP Server (Claude Desktop, Cursor, Hermes Agent, Codex, Ollama Clients)
+## Connecting Local AI (Ollama) & External AI Assistants (MCP)
 
-Whop Clipper includes a local stdio Model Context Protocol (MCP) server (`mcp/server.ts` / `dist-electron/mcp-server.cjs`) exposing 8 workspace tools (`get_workspace_summary`, `list_campaigns`, `create_campaign`, `list_clips`, `list_publish_queue`, `get_earnings_ledger`, `log_submission_earnings`, `export_earnings_csv`) and the `whop-clipper://workspace/overview` resource directly over your local SQLite database.
+### Option A: Built-in $0 Local AI with Ollama
+1. Install Ollama on Windows:
+   ```powershell
+   winget install Ollama.Ollama
+   ollama pull llama3.2
+   ```
+2. Open Whop Clipper → **Local Settings** → click **Detect Ollama** → pick your model → click **Save Settings**.
+3. Use **Draft Viral Hooks (AI)** in **Clip Studio** and **Draft Caption & Tags (AI)** in **Publish Queue**.
 
-### Prerequisites for MCP
+### Option B: 1-Click MCP Connect (Claude Desktop, Cursor, Hermes Agent, Codex)
+Whop Clipper automatically extracts its standalone MCP server to `%APPDATA%\Whop Clipper\mcp-server.cjs` every time the `.exe` starts (requires Node.js 22+ installed):
 
-- **Node.js 22+** installed locally
-- Synced repo folder built once with `npm install && npm run build:electron` (to produce `dist-electron/mcp-server.cjs`)
-
-### Example Configs
-
-- **Hermes Agent (`~/.hermes/config.yaml`):**
-  ```yaml
-  mcp_servers:
-    whop_clipper:
-      command: "node"
-      args:
-        - "C:\\path\\to\\Whop_Clipper\\dist-electron\\mcp-server.cjs"
-      env:
-        WHOP_CLIPPER_DATA_DIR: "C:\\Users\\YOUR_NAME\\AppData\\Roaming\\Whop Clipper"
-      enabled: true
-  ```
-- **Codex CLI (`~/.codex/config.toml`):**
-  ```toml
-  [mcp_servers.whop-clipper]
-  command = "node"
-  args = ["C:\\path\\to\\Whop_Clipper\\dist-electron\\mcp-server.cjs"]
-
-  [mcp_servers.whop-clipper.env]
-  WHOP_CLIPPER_DATA_DIR = "C:\\Users\\YOUR_NAME\\AppData\\Roaming\\Whop Clipper"
-  ```
-- **Ollama:** Raw Ollama does not run an MCP client directly; use an Ollama-compatible MCP client such as **Hermes Agent** (with Ollama as provider), **`ollmcp`**, or **Goose** with the stdio command above.
+1. Open **Local Settings → One-Click AI Assistant Connect (Local MCP)**.
+2. Click **1-Click Connect Claude Desktop** or **1-Click Connect Cursor**, then restart Claude/Cursor once.
+3. For **Hermes Agent**, **Codex CLI**, or **`ollmcp`**, switch tabs in that panel and click **Copy Config** to get a pre-filled snippet with your exact paths.
 
 ---
 

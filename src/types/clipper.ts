@@ -80,6 +80,8 @@ export interface LocalSettingsPublic {
   outputDir: string;
   hasWhopApiKey: boolean;
   whopApiKeyPreview: string;
+  ollamaUrl: string;
+  ollamaModel: string;
 }
 
 export interface LocalSettingsUpdate {
@@ -90,6 +92,8 @@ export interface LocalSettingsUpdate {
   whisperDevice?: WhisperDevice;
   outputDir?: string;
   whopApiKey?: string | null;
+  ollamaUrl?: string;
+  ollamaModel?: string;
 }
 
 export interface MediaProbeResult {
@@ -397,3 +401,51 @@ export interface AppUpdateCheckResult {
   notes: string;
 }
 
+export interface OllamaStatusResult {
+  online: boolean;
+  baseUrl: string;
+  selectedModel: string;
+  models: string[];
+  notes: string;
+}
+
+export interface AiDraftHooksInput {
+  transcript: string;
+  clipTitle?: string;
+  campaignName?: string;
+  campaignRules?: string[];
+  platform?: Platform;
+  model?: string;
+}
+
+export interface AiDraftHooksResult {
+  hooks: string[];
+  caption: string;
+  hashtags: string;
+  modelUsed: string;
+  notes: string;
+}
+
+export type McpInstallTarget = 'claude-desktop' | 'cursor';
+
+export interface McpInfoResult {
+  mcpServerPath: string;
+  bundleExists: boolean;
+  useNodeBundle: boolean;
+  dataDir: string;
+  claudeDesktopConfigPath: string;
+  cursorConfigPath: string;
+  claudeDesktopSnippet: string;
+  cursorSnippet: string;
+  hermesSnippet: string;
+  codexSnippet: string;
+  ollmcpCommand: string;
+}
+
+export interface McpInstallResult {
+  ok: boolean;
+  target: McpInstallTarget;
+  configPath: string;
+  mcpServerPath: string;
+  notes: string;
+}

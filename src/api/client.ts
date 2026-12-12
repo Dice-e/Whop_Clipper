@@ -1,4 +1,7 @@
 import type {
+  AiDraftHooksInput,
+  AiDraftHooksResult,
+  AppUpdateCheckResult,
   Campaign,
   CampaignInput,
   Clip,
@@ -13,7 +16,11 @@ import type {
   EarningsSubmissionUpdateInput,
   LocalSettingsPublic,
   LocalSettingsUpdate,
+  McpInfoResult,
+  McpInstallResult,
+  McpInstallTarget,
   MediaProbeResult,
+  OllamaStatusResult,
   OpenFolderResult,
   Platform,
   PublishQueueCreateInput,
@@ -371,8 +378,29 @@ export async function restoreWorkspaceBackupApi(backup: WorkspaceBackupData): Pr
   });
 }
 
-export async function checkAppUpdatesApi(): Promise<import('../types/clipper').AppUpdateCheckResult> {
+export async function checkAppUpdatesApi(): Promise<AppUpdateCheckResult> {
   return requestJson('/api/app/check-updates');
 }
 
+export async function fetchOllamaStatusApi(overrideUrl?: string): Promise<OllamaStatusResult> {
+  const qs = overrideUrl && overrideUrl.trim() ? `?url=${encodeURIComponent(overrideUrl.trim())}` : '';
+  return requestJson<OllamaStatusResult>(`/api/ai/ollama/status${qs}`);
+}
 
+export async function generateAiDraftApi(input: AiDraftHooksInput): Promise<AiDraftHooksResult> {
+  return requestJson<AiDraftHooksResult>('/api/ai/ollama/draft', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function fetchMcpInfoApi(): Promise<McpInfoResult> {
+  return requestJson<McpInfoResult>('/api/mcp/info');
+}
+
+export async function installMcpClientApi(target: McpInstallTarget): Promise<McpInstallResult> {
+  return requestJson<McpInstallResult>('/api/mcp/install', {
+    method: 'POST',
+    body: JSON.stringify({ target }),
+  });
+}
