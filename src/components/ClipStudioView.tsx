@@ -33,6 +33,7 @@ import {
   fetchLocalSettings,
   fetchSourceVideos,
   generateAiDraftApi,
+  getLocalFilePath,
   getVideoStreamUrl,
   importSourceVideoApi,
   toggleClipRuleApi,
@@ -273,11 +274,17 @@ export function ClipStudioView({
     return null;
   }, [activeClip, activeVideo, videoBlobUrls, mediaMode]);
 
+  function stripSurroundingQuotes(value: string): string {
+    return value.trim().replace(/^["']+|["']+$/g, '').trim();
+  }
+
   function handleFilePicked(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0] ?? null;
+    const prevPickedPath = pickedFile ? getLocalFilePath(pickedFile) : '';
+    const currentInput = stripSurroundingQuotes(localPathInput);
     setPickedFile(file);
-    if (file && !localPathInput.trim()) {
-      setLocalPathInput(file.name);
+    if (file && (!currentInput || (prevPickedPath && currentInput === prevPickedPath))) {
+      setLocalPathInput(getLocalFilePath(file));
     }
   }
 
@@ -285,7 +292,9 @@ export function ClipStudioView({
     setError(null);
     setNotice(null);
 
-    if (!pickedFile && !localPathInput.trim()) {
+    const typedPath = stripSurroundingQuotes(localPathInput);
+
+    if (!pickedFile && !typedPath) {
       setError('Choose a local video file or enter a local file path to import.');
       return;
     }
@@ -305,8 +314,9 @@ export function ClipStudioView({
         height = meta.height;
       }
 
-      const fileName = pickedFile?.name || localPathInput.trim().split(/[/\\]/).pop() || 'video.mp4';
-      const filePath = localPathInput.trim() || fileName;
+      const resolvedPickedPath = pickedFile ? getLocalFilePath(pickedFile) : '';
+      const fileName = pickedFile?.name || typedPath.split(/[/\\]/).pop() || 'video.mp4';
+      const filePath = typedPath || resolvedPickedPath || fileName;
 
       const { video, probe } = await importSourceVideoApi({
         campaignId: selectedCampaignId || null,
