@@ -1,0 +1,670 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import type {
+  AutoEditResult,
+  Campaign,
+  Clip,
+  CropFocus,
+  ResolvedVideoType,
+  SourceVideo,
+  TranscriptSegmentSuggestion,
+} from '../../src/types/clipper.ts';
+import {
+  createClip,
+  getCampaignById,
+  getClipById,
+  getSourceVideoById,
+  updateClip,
+} from '../db.ts';
+import { extractSampleFrames, inspectLocalMediaFile } from '../media/localCliAdapter.ts';
+import { getPublicLocalSettings } from '../settings.ts';
+import {
+  callOllamaChatJson,
+  checkOllamaStatus,
+  checkOllamaVisionSupport,
+} from './ollamaAi.ts';
+
+const COMMON_STOPWORDS = new Set([
+  'about', 'after', 'again', 'always', 'before', 'brand', 'caption', 'check', 'clip', 'clips',
+  'content', 'create', 'credit', 'campaign', 'every', 'first', 'follow', 'footage', 'from',
+  'have', 'include', 'into', 'keep', 'link', 'make', 'minimum', 'maximum', 'must', 'never',
+  'only', 'other', 'over', 'payout', 'per', 'platform', 'post', 'posts', 'product', 'rules',
+  'seconds', 'short', 'shorts', 'should', 'show', 'showing', 'start', 'still', 'tag', 'that',
+  'their', 'them', 'then', 'there', 'these', 'they', 'this', 'those', 'through', 'tiktok',
+  'instagram', 'youtube', 'reels', 'under', 'use', 'using', 'video', 'videos', 'views',
+  'what', 'when', 'where', 'which', 'while', 'with', 'without', 'your', 'christmas',
+]);
+
+export function parseCampaignLengthBounds(rules: string[]): {
+  minSeconds: number;
+  maxSeconds: number;
+} {
+  let minSeconds = 10;
+  let maxSeconds = 60;
+  const text = rules.join('\n');
+
+  const rangeMatch =
+    /\b(\d{1,3})\s*(?:-|–|—|to)\s*(\d{1,3})\s*(?:s|sec|secs|second|seconds)\b/i.exec(text) ||
+    /\bbetween\s+(\d{1,3})\s+and\s+(\d{1,3})\s*(?:s|sec|secs|second|seconds)\b/i.exec(text);
+  if (rangeMatch) {
+    const a = Number(rangeMatch[1]);
+    const b = Number(rangeMatch[2]);
+    if (Number.isFinite(a) && Number.isFinite(b) && a >= 3 && b > a && b <= 180) {
+      return { minSeconds: a, maxSeconds: b };
+    }
+  }
+
+  const minMatch =
+    /\b(?:at\s+least|min(?:imum)?(?:\s+of)?)\s+(\d{1,3})\s*(?:s|sec|secs|second|seconds)\b/i.exec(text) ||
+    /\b(\d{1,3})\s*\+\s*(?:s|sec|secs|second|seconds)\b/i.exec(text);
+  if (minMatch) {
+    const v = Number(minMatch[1]);
+    if (Number.isFinite(v) && v >= 3 && v <= 90) {
+      minSeconds = v;
+    }
+  }
+
+  const maxMatch =
+    /\b(?:under|max(?:imum)?(?:\s+of)?|up\s+to|no\s+more\s+than)\s+(\d{1,3})\s*(?:s|sec|secs|second|seconds)\b/i.exec(
+      text
+    );
+  if (maxMatch) {
+    const v = Number(maxMatch[1]);
+    if (Number.isFinite(v) && v > minSeconds && v <= 180) {
+      maxSeconds = v;
+    }
+  }
+
+  return {
+    minSeconds,
+    maxSeconds: Math.max(minSeconds + 5, maxSeconds),
+  };
+}
+
+export function extractCampaignGlossary(campaign: Campaign | null): string[] {
+  if (!campaign) return [];
+  const terms = new Map<string, string>();
+  const addTerm = (raw: string) => {
+    const clean = raw.replace(/^["'`.,!?;:()[\]]+|["'`.,!?;:()[\]]+$/g, '').trim();
+    if (clean.length < 3 || clean.length > 40) return;
+    if (/^\d+$/.test(clean)) return;
+    const lower = clean.toLowerCase();
+    if (COMMON_STOPWORDS.has(lower)) return;
+    if (!terms.has(lower)) {
+      terms.set(lower, clean);
+    }
+  };
+
+  // Extract explicit @handles and #hashtags first
+  const fullPool = [campaign.name, ...campaign.rules.map((r) => r.ruleText)].join(' ');
+  for (const m of fullPool.matchAll(/[@#][A-Za-z0-9_]{2,32}/g)) {
+    addTerm(m[0]);
+  }
+  // Extract quoted phrases
+  for (const m of fullPool.matchAll(/["']([^"']{3,32})["']/g)) {
+    addTerm(m[1]);
+  }
+  // Extract capitalized / branded tokens from campaign name and rules
+  for (const word of fullPool.split(/\s+/)) {
+    const cleaned = word.replace(/^[^A-Za-z0-9@#]+|[^A-Za-z0-9_]+$/g, '');
+    if (!cleaned) continue;
+    if (/[A-Z]/.test(cleaned) || cleaned.startsWith('@') || cleaned.startsWith('#')) {
+      addTerm(cleaned);
+    }
+  }
+  // Also include multi-character words in campaign name specifically
+  for (const word of campaign.name.split(/[^A-Za-z0-9@#-]+/)) {
+    addTerm(word);
+  }
+
+  return [...terms.values()].slice(0, 24);
+}
+
+function levenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = Array.from({ length: n + 1 }, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    const curr = [i];
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost);
+    }
+    prev = curr;
+  }
+  return prev[n];
+}
+
+function normalizeLetters(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Deterministically corrects likely Whisper misspellings of campaign brand/product names
+ * while preserving exact surrounding tokens so LCS word timings stay intact.
+ */
+export function correctTranscriptBrandNames(transcript: string, glossary: string[]): string {
+  const trimmed = transcript.trim();
+  if (!trimmed || glossary.length === 0) return transcript;
+
+  const singleTerms = glossary
+    .map((term) => ({
+      canonical: term,
+      norm: normalizeLetters(term.replace(/^[@#]/, '')),
+    }))
+    .filter((t) => t.norm.length >= 4 && !COMMON_STOPWORDS.has(t.norm));
+
+  if (singleTerms.length === 0) return transcript;
+
+  const tokens = trimmed.split(/\s+/);
+  const out: string[] = [];
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    const matchPunct = /^([^A-Za-z0-9@#]*)([A-Za-z0-9@#'.-]+)([^A-Za-z0-9]*)$/.exec(token);
+    if (!matchPunct) {
+      out.push(token);
+      continue;
+    }
+    const [, prefix, core, suffix] = matchPunct;
+    const coreNorm = normalizeLetters(core);
+
+    // Check 2-word split mishearings (e.g. "pop darts" or "pop darks" -> "Popdarts")
+    if (i + 1 < tokens.length) {
+      const nextToken = tokens[i + 1];
+      const nextMatch = /^([^A-Za-z0-9@#]*)([A-Za-z0-9@#'.-]+)([^A-Za-z0-9]*)$/.exec(nextToken);
+      if (nextMatch) {
+        const pairNorm = coreNorm + normalizeLetters(nextMatch[2]);
+        const pairHit = singleTerms.find((t) => {
+          if (Math.abs(t.norm.length - pairNorm.length) > 2) return false;
+          const dist = levenshtein(pairNorm, t.norm);
+          return dist <= (t.norm.length >= 7 ? 2 : 1);
+        });
+        if (pairHit) {
+          out.push(`${prefix}${pairHit.canonical}${nextMatch[3]}`);
+          i += 1;
+          continue;
+        }
+      }
+    }
+
+    if (coreNorm.length < 4 || COMMON_STOPWORDS.has(coreNorm)) {
+      out.push(token);
+      continue;
+    }
+
+    let best: { canonical: string; dist: number } | null = null;
+    for (const term of singleTerms) {
+      if (coreNorm === term.norm) {
+        if (core !== term.canonical && !term.canonical.startsWith('@') && !term.canonical.startsWith('#')) {
+          best = { canonical: term.canonical, dist: 0 };
+        } else {
+          best = null;
+        }
+        break;
+      }
+      if (Math.abs(coreNorm.length - term.norm.length) > 2) continue;
+      if (coreNorm[0] !== term.norm[0]) continue;
+      const dist = levenshtein(coreNorm, term.norm);
+      const maxDist = term.norm.length >= 7 ? 2 : 1;
+      if (dist <= maxDist && (!best || dist < best.dist)) {
+        best = { canonical: term.canonical, dist };
+      }
+    }
+
+    if (best) {
+      const cleanCanonical = best.canonical.replace(/^[@#]/, '');
+      out.push(`${prefix}${cleanCanonical}${suffix}`);
+    } else {
+      out.push(token);
+    }
+  }
+
+  return out.join(' ');
+}
+
+function collectTranscriptForWindow(
+  segments: TranscriptSegmentSuggestion[],
+  startSeconds: number,
+  endSeconds: number
+): string {
+  if (segments.length === 0) return '';
+  const allWords = segments.flatMap((s) => s.words ?? []);
+  if (allWords.length > 0) {
+    const inside = allWords.filter((w) => w.end >= startSeconds && w.start <= endSeconds);
+    if (inside.length > 0) {
+      return inside.map((w) => w.word.trim()).join(' ').trim();
+    }
+  }
+  return segments
+    .filter((s) => s.endSeconds >= startSeconds && s.startSeconds <= endSeconds)
+    .map((s) => s.transcript.trim())
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+}
+
+function wordsOverlapRatio(originalText: string, editedText: string): number {
+  const a = originalText
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => w.replace(/[^\p{L}\p{N}]/gu, ''))
+    .filter(Boolean);
+  const b = editedText
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => w.replace(/[^\p{L}\p{N}]/gu, ''))
+    .filter(Boolean);
+  if (a.length === 0 || b.length === 0) return 1;
+  const bSet = new Set(b);
+  let hits = 0;
+  for (const tok of a) {
+    if (bSet.has(tok)) hits += 1;
+  }
+  return hits / Math.max(1, a.length);
+}
+
+function clampText(raw: string, maxChars: number): string {
+  const clean = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  const cut = clean.slice(0, maxChars);
+  const sp = cut.lastIndexOf(' ');
+  return (sp >= Math.floor(maxChars * 0.6) ? cut.slice(0, sp) : cut).trim();
+}
+
+function buildFallbackPostCaption(
+  campaign: Campaign | null,
+  hookText: string,
+  transcriptText: string
+): string {
+  const base = hookText || transcriptText.split(/[.!?]/)[0]?.trim() || campaign?.name || 'Check this moment out';
+  const tags: string[] = [];
+  for (const rule of campaign?.rules ?? []) {
+    for (const m of rule.ruleText.matchAll(/#[A-Za-z0-9_]+|@[A-Za-z0-9_]+/g)) {
+      if (!tags.includes(m[0])) tags.push(m[0]);
+    }
+  }
+  const suffix = tags.length > 0 ? ` ${tags.slice(0, 4).join(' ')}` : '';
+  return clampText(`${base}${suffix}`, 320);
+}
+
+async function runOllamaAutoEditSuggestion(params: {
+  sourcePath: string;
+  hasLocalFile: boolean;
+  isHdr: boolean;
+  startSeconds: number;
+  endSeconds: number;
+  sourceDuration: number;
+  minLen: number;
+  maxLen: number;
+  transcriptWindow: string;
+  currentHook: string;
+  campaign: Campaign | null;
+  glossary: string[];
+  videoType?: ResolvedVideoType;
+}): Promise<{
+  ok: boolean;
+  usedAi: boolean;
+  usedVision: boolean;
+  modelUsed: string;
+  errorNote: string;
+  startSeconds?: number;
+  endSeconds?: number;
+  hookText?: string;
+  cropFocus?: CropFocus;
+  postCaption?: string;
+  correctedTranscript?: string;
+  title?: string;
+}> {
+  const ollama = await checkOllamaStatus();
+  if (!ollama.online || !ollama.selectedModel) {
+    return {
+      ok: false,
+      usedAi: false,
+      usedVision: false,
+      modelUsed: '',
+      errorNote: ollama.notes || 'Ollama is offline.',
+    };
+  }
+
+  const model = ollama.selectedModel;
+  const hasVision = await checkOllamaVisionSupport(ollama.baseUrl, model);
+  let framesB64: string[] = [];
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whop-clipper-ae-'));
+
+  try {
+    if (hasVision && params.hasLocalFile) {
+      const span = Math.max(1, params.endSeconds - params.startSeconds);
+      const timestamps = Array.from({ length: 6 }, (_, idx) =>
+        Math.min(
+          Math.max(0.2, params.sourceDuration - 0.1),
+          params.startSeconds + ((idx + 0.5) / 6) * span
+        )
+      );
+      const files = await extractSampleFrames(
+        getPublicLocalSettings().ffmpegPath,
+        params.sourcePath,
+        timestamps,
+        tempDir,
+        params.isHdr,
+        432
+      );
+      framesB64 = files.map((f) => fs.readFileSync(f).toString('base64'));
+    }
+
+    const res = await callOllamaChatJson<{
+      startSeconds?: unknown;
+      endSeconds?: unknown;
+      hookText?: unknown;
+      cropFocus?: unknown;
+      postCaption?: unknown;
+      correctedTranscript?: unknown;
+      title?: unknown;
+    }>({
+      baseUrl: ollama.baseUrl,
+      model,
+      system: [
+        'You are a precise short-form video editor.',
+        `Tighten the clip to between ${params.minLen} and ${params.maxLen} seconds based on the action/speech.`,
+        'Follow campaign rules strictly for hook and postCaption.',
+        'For correctedTranscript: ONLY fix misheard names/brands from campaignWords; keep every other word intact so word timings match.',
+        'NEVER invent scores, results, quotes, or discounts.',
+        'Reply strictly in JSON: {"startSeconds":number,"endSeconds":number,"hookText":"<=60 chars","cropFocus":"left"|"center"|"right","postCaption":"social caption following rules","correctedTranscript":"transcript with fixed brand spelling","title":"short title"}.',
+      ].join(' '),
+      user: JSON.stringify({
+        videoType: params.videoType || 'other',
+        candidateStartSeconds: params.startSeconds,
+        candidateEndSeconds: params.endSeconds,
+        sourceDuration: params.sourceDuration,
+        requiredLengthSeconds: `${params.minLen}-${params.maxLen}`,
+        currentHook: params.currentHook,
+        campaignName: params.campaign?.name || '',
+        campaignRules: (params.campaign?.rules ?? []).map((r) => r.ruleText),
+        campaignWords: params.glossary,
+        transcript: params.transcriptWindow.slice(0, 1200),
+      }),
+      imagesBase64: framesB64.length > 0 ? framesB64 : undefined,
+      numCtx: 8192,
+      timeoutMs: 45000,
+    });
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        usedAi: true,
+        usedVision: framesB64.length > 0,
+        modelUsed: model,
+        errorNote: res.error,
+      };
+    }
+
+    const data = res.data;
+    const rawStart = Number(data.startSeconds);
+    const rawEnd = Number(data.endSeconds);
+    const hasValidBounds =
+      Number.isFinite(rawStart) &&
+      Number.isFinite(rawEnd) &&
+      rawEnd > rawStart + 2 &&
+      rawStart >= 0 &&
+      (params.sourceDuration <= 0 || rawEnd <= params.sourceDuration + 1);
+
+    let nextStart = params.startSeconds;
+    let nextEnd = params.endSeconds;
+    if (hasValidBounds) {
+      // Keep tightened cut reasonably close to the selected candidate window.
+      const windowFloor = Math.max(0, params.startSeconds - 8);
+      const windowCeil =
+        params.sourceDuration > 0 ? Math.min(params.sourceDuration, params.endSeconds + 8) : params.endSeconds + 8;
+      nextStart = Math.max(windowFloor, Math.min(rawStart, windowCeil - 4));
+      nextEnd = Math.min(windowCeil, Math.max(nextStart + params.minLen, rawEnd));
+      if (nextEnd - nextStart > params.maxLen) {
+        nextEnd = nextStart + params.maxLen;
+      }
+      if (nextEnd - nextStart < params.minLen && params.sourceDuration >= nextStart + params.minLen) {
+        nextEnd = Math.min(params.sourceDuration || nextStart + params.minLen, nextStart + params.minLen);
+      }
+    }
+
+    const rawCrop = typeof data.cropFocus === 'string' ? data.cropFocus.trim().toLowerCase() : '';
+    const cropFocus: CropFocus =
+      rawCrop === 'left' || rawCrop === 'right' || rawCrop === 'center' ? rawCrop : 'center';
+
+    const hookText =
+      typeof data.hookText === 'string' && data.hookText.trim()
+        ? clampText(data.hookText, 70)
+        : undefined;
+    const postCaption =
+      typeof data.postCaption === 'string' && data.postCaption.trim()
+        ? clampText(data.postCaption, 500)
+        : undefined;
+    const title =
+      typeof data.title === 'string' && data.title.trim() ? clampText(data.title, 100) : undefined;
+    const correctedTranscript =
+      typeof data.correctedTranscript === 'string' &&
+      data.correctedTranscript.trim() &&
+      (!params.transcriptWindow.trim() || wordsOverlapRatio(params.transcriptWindow, data.correctedTranscript) >= 0.45)
+        ? data.correctedTranscript.trim()
+        : undefined;
+
+    return {
+      ok: true,
+      usedAi: true,
+      usedVision: framesB64.length > 0,
+      modelUsed: model,
+      errorNote: '',
+      startSeconds: Math.round(nextStart * 10) / 10,
+      endSeconds: Math.round(nextEnd * 10) / 10,
+      hookText,
+      cropFocus,
+      postCaption,
+      correctedTranscript,
+      title,
+    };
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup errors
+    }
+  }
+}
+
+export async function autoEditFromCandidate(input: {
+  videoId: string;
+  campaignId: string;
+  startSeconds: number;
+  endSeconds: number;
+  hook?: string;
+  transcriptText?: string;
+  title?: string;
+  videoType?: ResolvedVideoType;
+}): Promise<AutoEditResult> {
+  const video: SourceVideo | null = getSourceVideoById(input.videoId);
+  if (!video) {
+    throw new Error('Source video not found.');
+  }
+  const campaign = getCampaignById(input.campaignId);
+  if (!campaign) {
+    throw new Error('Target campaign not found.');
+  }
+
+  const settings = getPublicLocalSettings();
+  const resolvedInput = video.filePath ? path.resolve(video.filePath) : '';
+  const hasLocalFile = Boolean(settings.mediaMode === 'local' && resolvedInput && fs.existsSync(resolvedInput));
+  const mediaInfo = hasLocalFile
+    ? await inspectLocalMediaFile(settings.ffmpegPath, resolvedInput).catch(() => ({
+        isHdr: false,
+        durationSeconds: video.durationSeconds,
+      }))
+    : { isHdr: false, durationSeconds: video.durationSeconds };
+
+  const sourceDuration = Math.max(10, mediaInfo.durationSeconds || video.durationSeconds || input.endSeconds);
+  const { minSeconds, maxSeconds } = parseCampaignLengthBounds(campaign.rules.map((r) => r.ruleText));
+  const glossary = extractCampaignGlossary(campaign);
+
+  const baseStart = Math.max(0, Number(input.startSeconds) || 0);
+  let baseEnd = Math.min(sourceDuration, Math.max(baseStart + 4, Number(input.endSeconds) || baseStart + 15));
+  if (baseEnd - baseStart < minSeconds) {
+    baseEnd = Math.min(sourceDuration, baseStart + minSeconds);
+  }
+  if (baseEnd - baseStart > maxSeconds) {
+    baseEnd = baseStart + maxSeconds;
+  }
+
+  const expandedWindowTranscript =
+    collectTranscriptForWindow(video.segments, Math.max(0, baseStart - 4), Math.min(sourceDuration, baseEnd + 4)) ||
+    input.transcriptText ||
+    '';
+
+  const ai = await runOllamaAutoEditSuggestion({
+    sourcePath: resolvedInput,
+    hasLocalFile,
+    isHdr: Boolean(mediaInfo.isHdr),
+    startSeconds: baseStart,
+    endSeconds: baseEnd,
+    sourceDuration,
+    minLen: minSeconds,
+    maxLen: maxSeconds,
+    transcriptWindow: expandedWindowTranscript,
+    currentHook: input.hook || '',
+    campaign,
+    glossary,
+    videoType: input.videoType,
+  });
+
+  const finalStart = ai.ok && ai.startSeconds !== undefined ? ai.startSeconds : Math.round(baseStart * 10) / 10;
+  const finalEnd = ai.ok && ai.endSeconds !== undefined ? ai.endSeconds : Math.round(baseEnd * 10) / 10;
+
+  const finalTranscriptRaw =
+    ai.ok && ai.correctedTranscript
+      ? ai.correctedTranscript
+      : collectTranscriptForWindow(video.segments, finalStart, finalEnd) || input.transcriptText || '';
+  const finalTranscript = correctTranscriptBrandNames(finalTranscriptRaw, glossary);
+  const finalHook = clampText((ai.ok && ai.hookText) || input.hook || '', 70);
+  const finalPostCaption =
+    (ai.ok && ai.postCaption) || buildFallbackPostCaption(campaign, finalHook, finalTranscript);
+  const finalTitle = clampText(
+    (ai.ok && ai.title) || input.title || finalHook || `${video.fileName.replace(/\.[^.]+$/, '')} — Draft`,
+    120
+  );
+  const finalCrop: CropFocus = ai.ok && ai.cropFocus ? ai.cropFocus : 'center';
+
+  const clip = createClip({
+    campaignId: campaign.id,
+    sourceVideoId: video.id,
+    title: finalTitle,
+    sourceFileName: video.fileName,
+    sourceFilePath: video.filePath,
+    sourceDuration,
+    startSeconds: finalStart,
+    endSeconds: finalEnd,
+    transcriptText: finalTranscript,
+    captionStyle: 'word-highlight',
+    captionsEnabled: true,
+    cropFocus: finalCrop,
+    trimSilence: false,
+    hookText: finalHook,
+    postCaption: finalPostCaption,
+    zoomMode: 'none',
+    layoutMode: 'single',
+  });
+
+  return {
+    clip,
+    usedAi: ai.usedAi && ai.ok,
+    usedVision: ai.usedVision && ai.ok,
+    modelUsed: ai.modelUsed,
+    keptExisting: !ai.ok,
+    notes: ai.ok
+      ? `Auto-Edited draft created with ${ai.modelUsed} (${finalStart.toFixed(1)}s–${finalEnd.toFixed(1)}s, crop: ${finalCrop}, zoom: none, silence trimming: off).`
+      : `Created draft using candidate timing & campaign rules (${ai.errorNote}).`,
+  };
+}
+
+export async function autoEditExistingClip(clipId: string): Promise<AutoEditResult> {
+  const existing: Clip | null = getClipById(clipId);
+  if (!existing) {
+    throw new Error('Clip not found.');
+  }
+  const campaign = getCampaignById(existing.campaignId);
+  const video = existing.sourceVideoId ? getSourceVideoById(existing.sourceVideoId) : null;
+
+  const settings = getPublicLocalSettings();
+  const resolvedInput = existing.sourceFilePath ? path.resolve(existing.sourceFilePath) : '';
+  const hasLocalFile = Boolean(settings.mediaMode === 'local' && resolvedInput && fs.existsSync(resolvedInput));
+  const mediaInfo = hasLocalFile
+    ? await inspectLocalMediaFile(settings.ffmpegPath, resolvedInput).catch(() => ({
+        isHdr: false,
+        durationSeconds: existing.sourceDuration,
+      }))
+    : { isHdr: false, durationSeconds: existing.sourceDuration };
+
+  const sourceDuration = Math.max(10, mediaInfo.durationSeconds || existing.sourceDuration || existing.endSeconds);
+  const { minSeconds, maxSeconds } = parseCampaignLengthBounds(
+    campaign?.rules.map((r) => r.ruleText) ?? []
+  );
+  const glossary = extractCampaignGlossary(campaign);
+
+  const ai = await runOllamaAutoEditSuggestion({
+    sourcePath: resolvedInput,
+    hasLocalFile,
+    isHdr: Boolean(mediaInfo.isHdr),
+    startSeconds: existing.startSeconds,
+    endSeconds: existing.endSeconds,
+    sourceDuration,
+    minLen: minSeconds,
+    maxLen: maxSeconds,
+    transcriptWindow: existing.transcriptText || (video ? collectTranscriptForWindow(video.segments, existing.startSeconds, existing.endSeconds) : ''),
+    currentHook: existing.hookText,
+    campaign,
+    glossary,
+  });
+
+  if (!ai.ok) {
+    return {
+      clip: existing,
+      usedAi: ai.usedAi,
+      usedVision: false,
+      modelUsed: ai.modelUsed,
+      keptExisting: true,
+      notes: `Kept current clip settings untouched: ${ai.errorNote}`,
+    };
+  }
+
+  const nextStart = ai.startSeconds ?? existing.startSeconds;
+  const nextEnd = ai.endSeconds ?? existing.endSeconds;
+  const baseTranscript =
+    ai.correctedTranscript ||
+    (video ? collectTranscriptForWindow(video.segments, nextStart, nextEnd) : '') ||
+    existing.transcriptText;
+  const nextTranscript = correctTranscriptBrandNames(baseTranscript, glossary);
+
+  const updated = updateClip(existing.id, {
+    title: ai.title || existing.title,
+    startSeconds: nextStart,
+    endSeconds: nextEnd,
+    transcriptText: nextTranscript,
+    hookText: ai.hookText || existing.hookText,
+    cropFocus: ai.cropFocus || existing.cropFocus,
+    postCaption: ai.postCaption || existing.postCaption,
+    zoomMode: 'none',
+    trimSilence: false,
+    layoutMode: 'single',
+  });
+
+  if (!updated) {
+    throw new Error('Failed to save Auto-Edit changes.');
+  }
+
+  return {
+    clip: updated,
+    usedAi: true,
+    usedVision: ai.usedVision,
+    modelUsed: ai.modelUsed,
+    keptExisting: false,
+    notes: `Auto-Edited with ${ai.modelUsed} (${updated.startSeconds.toFixed(1)}s–${updated.endSeconds.toFixed(1)}s, crop: ${updated.cropFocus}, single 9:16, zoom none, silence trimming off).`,
+  };
+}

@@ -54,6 +54,7 @@ export interface Campaign {
   allowedPlatforms: Platform[];
   deadline: string;
   sourceFootageLink: string;
+  requiredOverlayText: string;
   status: CampaignStatus;
   rules: CampaignRule[];
   materials: CampaignMaterial[];
@@ -74,6 +75,7 @@ export interface CampaignInput {
   allowedPlatforms: Platform[];
   deadline: string;
   sourceFootageLink: string;
+  requiredOverlayText?: string;
   status: CampaignStatus;
   rules: CampaignRuleInput[];
   materials?: CampaignMaterialInput[];
@@ -163,6 +165,7 @@ export type CaptionStyle = 'bold-bottom' | 'center-highlight' | 'word-highlight'
 export type CropFocus = 'left' | 'center' | 'right';
 export type VideoZoomMode = 'none' | 'slow-push' | 'punch-in';
 export type VideoLayoutMode = 'single' | 'split-screen';
+export type KeyMomentSlowMo = 1 | 0.75 | 0.5;
 
 export interface SourceVideo {
   id: string;
@@ -214,9 +217,16 @@ export interface Clip {
   cropFocus: CropFocus;
   trimSilence: boolean;
   hookText: string;
+  postCaption: string;
   zoomMode: VideoZoomMode;
   layoutMode: VideoLayoutMode;
   overlayAssetPath: string;
+  keyMomentStart: number | null;
+  keyMomentEnd: number | null;
+  keyMomentSlowMo: KeyMomentSlowMo;
+  keyMomentZoom: boolean;
+  zoomCenterX: number;
+  zoomCenterY: number;
   outputFilePath: string;
   adapterMode: 'mock' | 'local';
   exportNotes: string;
@@ -240,9 +250,16 @@ export interface ClipCreateInput {
   cropFocus?: CropFocus;
   trimSilence?: boolean;
   hookText?: string;
+  postCaption?: string;
   zoomMode?: VideoZoomMode;
   layoutMode?: VideoLayoutMode;
   overlayAssetPath?: string;
+  keyMomentStart?: number | null;
+  keyMomentEnd?: number | null;
+  keyMomentSlowMo?: KeyMomentSlowMo;
+  keyMomentZoom?: boolean;
+  zoomCenterX?: number;
+  zoomCenterY?: number;
 }
 
 export interface ClipUpdateInput {
@@ -255,9 +272,16 @@ export interface ClipUpdateInput {
   cropFocus?: CropFocus;
   trimSilence?: boolean;
   hookText?: string;
+  postCaption?: string;
   zoomMode?: VideoZoomMode;
   layoutMode?: VideoLayoutMode;
   overlayAssetPath?: string;
+  keyMomentStart?: number | null;
+  keyMomentEnd?: number | null;
+  keyMomentSlowMo?: KeyMomentSlowMo;
+  keyMomentZoom?: boolean;
+  zoomCenterX?: number;
+  zoomCenterY?: number;
   status?: ClipStatus;
 }
 
@@ -265,6 +289,82 @@ export interface AutoFindClipsResult {
   video: SourceVideo;
   clips: Clip[];
   usedAi: boolean;
+  notes: string;
+}
+
+export type VideoTypeOption = 'auto' | 'sports' | 'talking' | 'gaming' | 'other';
+export type ResolvedVideoType = 'sports' | 'talking' | 'gaming' | 'other';
+
+export interface AutoFindCandidate {
+  id: string;
+  startSeconds: number;
+  endSeconds: number;
+  score: number;
+  reason: string;
+  hook: string;
+  transcriptText: string;
+  loudnessDb: number | null;
+  source: 'loudness' | 'transcript' | 'sampled';
+}
+
+export interface AutoFindJobStatus {
+  jobId: string;
+  videoId: string;
+  status: 'running' | 'completed' | 'cancelled' | 'error';
+  phase: string;
+  videoTypeRequested: VideoTypeOption;
+  resolvedVideoType: ResolvedVideoType;
+  processed: number;
+  total: number;
+  etaSeconds: number | null;
+  candidates: AutoFindCandidate[];
+  usedAi: boolean;
+  usedVision: boolean;
+  modelUsed: string;
+  notes: string;
+  error: string | null;
+}
+
+export interface AutoEditResult {
+  clip: Clip;
+  usedAi: boolean;
+  usedVision: boolean;
+  modelUsed: string;
+  keptExisting: boolean;
+  notes: string;
+}
+
+export interface KeyMomentSuggestion {
+  startSeconds: number;
+  endSeconds: number;
+  zoomCenterX: number;
+  zoomCenterY: number;
+  slowMo: KeyMomentSlowMo;
+  zoom: boolean;
+  reason: string;
+  usedAi: boolean;
+  usedVision: boolean;
+  modelUsed: string;
+  notes: string;
+}
+
+export type FinalCheckWarningCode =
+  | 'subject_not_visible'
+  | 'text_covering_subject'
+  | 'required_text_missing'
+  | 'weak_opening';
+
+export interface FinalCheckWarning {
+  code: FinalCheckWarningCode;
+  message: string;
+  timestampSeconds?: number;
+}
+
+export interface FinalCheckResult {
+  checked: boolean;
+  usedVision: boolean;
+  modelUsed: string;
+  warnings: FinalCheckWarning[];
   notes: string;
 }
 

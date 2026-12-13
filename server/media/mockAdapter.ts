@@ -51,16 +51,28 @@ export class MockMediaProcessorAdapter implements MediaProcessorAdapter {
           ? ', punch-in zoom'
           : '';
     const hookLabel = options.hookText?.trim() ? ', top hook banner' : '';
+    const requiredTextLabel = options.requiredOverlayText?.trim() ? ', required campaign text' : '';
     const logoLabel = options.overlayAssetPath?.trim() ? ', logo overlay' : '';
     const silenceNote = options.trimSilence ? ', silence-trimmed' : '';
+    const hasKm =
+      options.keyMomentStart !== null &&
+      options.keyMomentStart !== undefined &&
+      options.keyMomentEnd !== null &&
+      options.keyMomentEnd !== undefined &&
+      options.keyMomentEnd > options.keyMomentStart;
+    const kmSlowLabel =
+      hasKm && options.keyMomentSlowMo && options.keyMomentSlowMo < 1
+        ? `, key-moment ${options.keyMomentSlowMo}x slow-mo`
+        : '';
+    const kmZoomLabel = hasKm && options.keyMomentZoom ? ', key-moment 1.3x zoom' : '';
 
     return {
       adapter: 'mock',
       outputPath,
       durationSeconds: duration,
       notes: options.captionsEnabled
-        ? `Preview export recorded (${options.captionStyle} captions, ${layoutLabel}${zoomLabel}${hookLabel}${logoLabel}${silenceNote}). Run locally on Windows for real FFmpeg encoding.`
-        : `Preview export recorded (${layoutLabel}${zoomLabel}${hookLabel}${logoLabel}${silenceNote}, no captions). Run locally on Windows for real FFmpeg encoding.`,
+        ? `Preview export recorded (${options.captionStyle} captions, ${layoutLabel}${zoomLabel}${hookLabel}${requiredTextLabel}${logoLabel}${silenceNote}${kmSlowLabel}${kmZoomLabel}). Run locally on Windows for real FFmpeg encoding.`
+        : `Preview export recorded (${layoutLabel}${zoomLabel}${hookLabel}${requiredTextLabel}${logoLabel}${silenceNote}${kmSlowLabel}${kmZoomLabel}, no captions). Run locally on Windows for real FFmpeg encoding.`,
     };
   }
 

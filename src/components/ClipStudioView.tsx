@@ -15,6 +15,7 @@ import {
   Scissors,
   Sparkles,
   Stamp,
+  StopCircle,
   Trash2,
   Upload,
   Wand2,
@@ -23,12 +24,15 @@ import {
 } from 'lucide-react';
 import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  autoFindClipsApi,
+  autoEditCandidateApi,
+  autoEditClipApi,
+  cancelAutoFindJobApi,
   createClipApi,
   deleteClipApi,
   deleteSourceVideoApi,
   downloadFootageApi,
   exportClipApi,
+  fetchAutoFindJobApi,
   fetchClips,
   fetchLocalSettings,
   fetchSourceVideos,
@@ -36,18 +40,28 @@ import {
   getLocalFilePath,
   getVideoStreamUrl,
   importSourceVideoApi,
+  runFinalCheckApi,
+  startAutoFindJobApi,
+  suggestKeyMomentApi,
   toggleClipRuleApi,
   transcribeSourceVideoApi,
   updateClipApi,
 } from '../api/client';
 import type {
+  AutoFindCandidate,
+  AutoFindJobStatus,
   Campaign,
   CaptionStyle,
   Clip,
   CropFocus,
+  FinalCheckResult,
+  FinalCheckWarningCode,
+  KeyMomentSlowMo,
+  KeyMomentSuggestion,
   SourceVideo,
   TranscriptSegmentSuggestion,
   VideoLayoutMode,
+  VideoTypeOption,
   VideoZoomMode,
 } from '../types/clipper';
 
@@ -147,6 +161,9 @@ export function ClipStudioView({
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [transcribingId, setTranscribingId] = useState<string | null>(null);
   const [autoFindingId, setAutoFindingId] = useState<string | null>(null);
+  const [videoTypeOption, setVideoTypeOption] = useState<VideoTypeOption>('auto');
+  const [autoFindJob, setAutoFindJob] = useState<AutoFindJobStatus | null>(null);
+  const [autoFindResultsByVideo, setAutoFindResultsByVideo] = useState<Record<string, AutoFindJobStatus>>({});
 
   // Clip editor draft state
   const [draftTitle, setDraftTitle] = useState('');
@@ -158,11 +175,24 @@ export function ClipStudioView({
   const [draftCropFocus, setDraftCropFocus] = useState<CropFocus>('center');
   const [draftTrimSilence, setDraftTrimSilence] = useState(false);
   const [draftHookText, setDraftHookText] = useState('');
+  const [draftPostCaption, setDraftPostCaption] = useState('');
   const [draftZoomMode, setDraftZoomMode] = useState<VideoZoomMode>('none');
   const [draftLayoutMode, setDraftLayoutMode] = useState<VideoLayoutMode>('single');
   const [draftOverlayAssetPath, setDraftOverlayAssetPath] = useState('');
+  const [draftKmStart, setDraftKmStart] = useState('');
+  const [draftKmEnd, setDraftKmEnd] = useState('');
+  const [draftKmSlowMo, setDraftKmSlowMo] = useState<KeyMomentSlowMo>(1);
+  const [draftKmZoom, setDraftKmZoom] = useState(false);
+  const [draftZoomCenterX, setDraftZoomCenterX] = useState(0.5);
+  const [draftZoomCenterY, setDraftZoomCenterY] = useState(0.5);
+  const [suggestingKm, setSuggestingKm] = useState(false);
+  const [kmSuggestion, setKmSuggestion] = useState<KeyMomentSuggestion | null>(null);
   const [savingClip, setSavingClip] = useState(false);
   const [exportingClip, setExportingClip] = useState(false);
+  const [runningFinalCheck, setRunningFinalCheck] = useState(false);
+  const [finalCheckByClipId, setFinalCheckByClipId] = useState<Record<string, FinalCheckResult>>({});
+  const [autoEditingCandidateId, setAutoEditingCandidateId] = useState<string | null>(null);
+  const [autoEditingActiveClip, setAutoEditingActiveClip] = useState(false);
   const [confirmDeleteClipId, setConfirmDeleteClipId] = useState<string | null>(null);
   const [draftingHooks, setDraftingHooks] = useState(false);
   const [hookSuggestions, setHookSuggestions] = useState<string[]>([]);
@@ -244,9 +274,25 @@ export function ClipStudioView({
     setDraftCropFocus(activeClip.cropFocus);
     setDraftTrimSilence(activeClip.trimSilence);
     setDraftHookText(activeClip.hookText || '');
+    setDraftPostCaption(activeClip.postCaption || '');
     setDraftZoomMode(activeClip.zoomMode || 'none');
     setDraftLayoutMode(activeClip.layoutMode || 'single');
     setDraftOverlayAssetPath(activeClip.overlayAssetPath || '');
+    setDraftKmStart(
+      activeClip.keyMomentStart !== null && activeClip.keyMomentStart !== undefined
+        ? String(activeClip.keyMomentStart)
+        : ''
+    );
+    setDraftKmEnd(
+      activeClip.keyMomentEnd !== null && activeClip.keyMomentEnd !== undefined
+        ? String(activeClip.keyMomentEnd)
+        : ''
+    );
+    setDraftKmSlowMo(activeClip.keyMomentSlowMo || 1);
+    setDraftKmZoom(Boolean(activeClip.keyMomentZoom));
+    setDraftZoomCenterX(Number.isFinite(activeClip.zoomCenterX) ? activeClip.zoomCenterX : 0.5);
+    setDraftZoomCenterY(Number.isFinite(activeClip.zoomCenterY) ? activeClip.zoomCenterY : 0.5);
+    setKmSuggestion(null);
     setPlayheadSeconds(activeClip.startSeconds);
     setIsPlaying(false);
     setConfirmDeleteClipId(null);
@@ -398,6 +444,41 @@ export function ClipStudioView({
     }
   }
 
+  useEffect(() => {
+    if (!autoFindJob || autoFindJob.status !== 'running') return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const latest = await fetchAutoFindJobApi(autoFindJob.jobId);
+        if (!active) return;
+        setAutoFindJob(latest);
+        if (latest.status !== 'running') {
+          setAutoFindingId(null);
+          if (latest.status === 'completed') {
+            setAutoFindResultsByVideo((prev) => ({ ...prev, [latest.videoId]: latest }));
+            setActiveVideoId(latest.videoId);
+            setNotice(latest.notes || `Found top ${latest.candidates.length} candidates.`);
+            const refreshedVideos = await fetchSourceVideos().catch(() => null);
+            if (active && refreshedVideos) {
+              setVideos(refreshedVideos);
+            }
+          } else if (latest.status === 'cancelled') {
+            setNotice(latest.notes || 'Auto-Find Clips cancelled.');
+          } else if (latest.status === 'error') {
+            setError(latest.error || latest.notes || 'Auto-Find Clips failed.');
+          }
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 650);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [autoFindJob]);
+
   async function handleAutoFindClips(video: SourceVideo) {
     setError(null);
     setNotice(null);
@@ -408,20 +489,25 @@ export function ClipStudioView({
     }
 
     setAutoFindingId(video.id);
+    setActiveVideoId(video.id);
     try {
-      const result = await autoFindClipsApi(video.id, targetCampaignId, 3);
-      setVideos((prev) => prev.map((v) => (v.id === result.video.id ? result.video : v)));
-      setActiveVideoId(result.video.id);
-      setClips((prev) => [...result.clips, ...prev]);
-      if (result.clips[0]) {
-        setActiveClipId(result.clips[0].id);
-      }
-      await onWorkspaceChanged();
-      setNotice(result.notes);
+      const job = await startAutoFindJobApi(video.id, targetCampaignId, videoTypeOption);
+      setAutoFindJob(job);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Auto-Find Clips failed.');
-    } finally {
       setAutoFindingId(null);
+      setError(err instanceof Error ? err.message : 'Auto-Find Clips failed.');
+    }
+  }
+
+  async function handleCancelAutoFind() {
+    if (!autoFindJob || autoFindJob.status !== 'running') return;
+    try {
+      const cancelled = await cancelAutoFindJobApi(autoFindJob.jobId);
+      setAutoFindJob(cancelled);
+      setAutoFindingId(null);
+      setNotice(cancelled.notes || 'Auto-Find Clips cancelled.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to cancel Auto-Find Clips.');
     }
   }
 
@@ -435,6 +521,108 @@ export function ClipStudioView({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete imported video.');
+    }
+  }
+
+  async function handleCreateClipFromCandidate(video: SourceVideo, candidate: AutoFindCandidate) {
+    setError(null);
+    setNotice(null);
+    const targetCampaignId = selectedCampaignId || video.campaignId || campaigns[0]?.id;
+    if (!targetCampaignId) {
+      setError('Create a campaign first so the clip can load its campaign rules checklist.');
+      return;
+    }
+
+    try {
+      const created = await createClipApi({
+        campaignId: targetCampaignId,
+        sourceVideoId: video.id,
+        title: candidate.hook || `${video.fileName.replace(/\.[^.]+$/, '')} — Moment`,
+        sourceFileName: video.fileName,
+        sourceFilePath: video.filePath,
+        sourceDuration: video.durationSeconds,
+        startSeconds: candidate.startSeconds,
+        endSeconds: candidate.endSeconds,
+        transcriptText: candidate.transcriptText,
+        captionStyle: 'word-highlight',
+        captionsEnabled: true,
+        cropFocus: 'center',
+        trimSilence: false,
+        hookText: candidate.hook,
+        zoomMode: 'none',
+        layoutMode: 'single',
+      });
+
+      setClips((prev) => [created, ...prev]);
+      setActiveClipId(created.id);
+      await onWorkspaceChanged();
+      setNotice(`Created editable draft "${created.title}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create clip draft.');
+    }
+  }
+
+  async function handleAutoEditCandidate(video: SourceVideo, candidate: AutoFindCandidate) {
+    setError(null);
+    setNotice(null);
+    const targetCampaignId = selectedCampaignId || video.campaignId || campaigns[0]?.id;
+    if (!targetCampaignId) {
+      setError('Create a campaign first so Auto-Edit can read its rules.');
+      return;
+    }
+
+    setAutoEditingCandidateId(candidate.id);
+    try {
+      const resolvedType = autoFindResultsByVideo[video.id]?.resolvedVideoType;
+      const result = await autoEditCandidateApi({
+        videoId: video.id,
+        campaignId: targetCampaignId,
+        startSeconds: candidate.startSeconds,
+        endSeconds: candidate.endSeconds,
+        hook: candidate.hook,
+        transcriptText: candidate.transcriptText,
+        title: candidate.hook,
+        videoType: resolvedType,
+      });
+      setClips((prev) => [result.clip, ...prev]);
+      setActiveClipId(result.clip.id);
+      await onWorkspaceChanged();
+      setNotice(result.notes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Auto-Edit candidate failed.');
+    } finally {
+      setAutoEditingCandidateId(null);
+    }
+  }
+
+  async function handleAutoEditActiveClip() {
+    if (!activeClip) return;
+    setError(null);
+    setNotice(null);
+    setAutoEditingActiveClip(true);
+    try {
+      const result = await autoEditClipApi(activeClip.id);
+      if (!result.keptExisting) {
+        const updated = result.clip;
+        setClips((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+        setDraftTitle(updated.title);
+        setDraftStart(String(updated.startSeconds));
+        setDraftEnd(String(updated.endSeconds));
+        setDraftTranscript(updated.transcriptText);
+        setDraftCropFocus(updated.cropFocus);
+        setDraftTrimSilence(updated.trimSilence);
+        setDraftHookText(updated.hookText || '');
+        setDraftPostCaption(updated.postCaption || '');
+        setDraftZoomMode(updated.zoomMode || 'none');
+        setDraftLayoutMode(updated.layoutMode || 'single');
+        setNotice(result.notes);
+      } else {
+        setError(result.notes);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Auto-Edit failed.');
+    } finally {
+      setAutoEditingActiveClip(false);
     }
   }
 
@@ -485,6 +673,16 @@ export function ClipStudioView({
     if (!activeClip) return null;
     const startVal = Math.max(0, Number(draftStart) || 0);
     const endVal = Math.max(startVal + 0.5, Number(draftEnd) || startVal + 1);
+    const parsedKmStart = draftKmStart.trim() ? Number(draftKmStart) : null;
+    const parsedKmEnd = draftKmEnd.trim() ? Number(draftKmEnd) : null;
+    const validKmStart =
+      parsedKmStart !== null && Number.isFinite(parsedKmStart)
+        ? Math.max(startVal, Math.min(endVal, parsedKmStart))
+        : null;
+    const validKmEnd =
+      validKmStart !== null && parsedKmEnd !== null && Number.isFinite(parsedKmEnd)
+        ? Math.max(validKmStart, Math.min(endVal, validKmStart + 3, parsedKmEnd))
+        : null;
 
     const updated = await updateClipApi(activeClip.id, {
       title: draftTitle.trim() || activeClip.title,
@@ -496,12 +694,49 @@ export function ClipStudioView({
       cropFocus: draftCropFocus,
       trimSilence: draftTrimSilence,
       hookText: draftHookText.trim(),
+      postCaption: draftPostCaption.trim(),
       zoomMode: draftZoomMode,
       layoutMode: draftLayoutMode,
       overlayAssetPath: draftOverlayAssetPath.trim(),
+      keyMomentStart: validKmStart,
+      keyMomentEnd: validKmEnd,
+      keyMomentSlowMo: draftKmSlowMo,
+      keyMomentZoom: draftKmZoom,
+      zoomCenterX: draftZoomCenterX,
+      zoomCenterY: draftZoomCenterY,
     });
     setClips((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     return updated;
+  }
+
+  async function handleSuggestKeyMoment() {
+    if (!activeClip) return;
+    setSuggestingKm(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await persistDraftEdits();
+      const resolvedType =
+        activeClip.sourceVideoId ? autoFindResultsByVideo[activeClip.sourceVideoId]?.resolvedVideoType : undefined;
+      const suggestion = await suggestKeyMomentApi(activeClip.id, resolvedType);
+      setKmSuggestion(suggestion);
+      setNotice(suggestion.notes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to suggest key moment.');
+    } finally {
+      setSuggestingKm(false);
+    }
+  }
+
+  function handleApplyKeyMomentSuggestion() {
+    if (!kmSuggestion) return;
+    setDraftKmStart(String(kmSuggestion.startSeconds));
+    setDraftKmEnd(String(kmSuggestion.endSeconds));
+    setDraftKmSlowMo(kmSuggestion.slowMo);
+    setDraftKmZoom(kmSuggestion.zoom);
+    setDraftZoomCenterX(kmSuggestion.zoomCenterX);
+    setDraftZoomCenterY(kmSuggestion.zoomCenterY);
+    setNotice('Applied suggested Key Moment settings to draft (save or export to keep).');
   }
 
   async function handleSaveClip() {
@@ -537,14 +772,38 @@ export function ClipStudioView({
     setNotice(null);
     try {
       await persistDraftEdits();
-      const { clip: exportedClip, exportResult } = await exportClipApi(activeClip.id);
+      const { clip: exportedClip, exportResult, finalCheck } = await exportClipApi(activeClip.id);
       setClips((prev) => prev.map((c) => (c.id === exportedClip.id ? exportedClip : c)));
+      if (finalCheck) {
+        setFinalCheckByClipId((prev) => ({ ...prev, [exportedClip.id]: finalCheck }));
+      }
       await onWorkspaceChanged();
-      setNotice(`Exported 9:16 clip to ${exportResult.outputPath}`);
+      if (finalCheck && finalCheck.warnings.length > 0) {
+        setNotice(
+          `Exported 9:16 clip to ${exportResult.outputPath} (${finalCheck.warnings.length} final check ${finalCheck.warnings.length === 1 ? 'warning' : 'warnings'} below).`
+        );
+      } else {
+        setNotice(`Exported 9:16 clip to ${exportResult.outputPath}`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to export 9:16 clip.');
     } finally {
       setExportingClip(false);
+    }
+  }
+
+  async function handleReRunFinalCheck() {
+    if (!activeClip) return;
+    setRunningFinalCheck(true);
+    setError(null);
+    try {
+      const result = await runFinalCheckApi(activeClip.id);
+      setFinalCheckByClipId((prev) => ({ ...prev, [activeClip.id]: result }));
+      setNotice(result.notes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to run final AI check.');
+    } finally {
+      setRunningFinalCheck(false);
     }
   }
 
@@ -775,11 +1034,69 @@ export function ClipStudioView({
         <div className="lg:col-span-5 space-y-6">
           {/* Imported Videos + Transcription */}
           <section className="border border-slate-800 rounded-lg bg-[#111827] overflow-hidden">
-            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3 bg-[#0E131D]">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-4 py-3 bg-[#0E131D] flex-wrap">
               <h3 className="font-display text-xs font-semibold text-slate-200">
                 Imported Source Videos ({videos.length})
               </h3>
+              <div className="flex items-center gap-2">
+                <label htmlFor="video-type-select" className="text-[11px] text-slate-400">
+                  Video type
+                </label>
+                <select
+                  id="video-type-select"
+                  value={videoTypeOption}
+                  disabled={autoFindingId !== null}
+                  onChange={(e) => setVideoTypeOption(e.target.value as VideoTypeOption)}
+                  className="rounded border border-slate-700 bg-[#0B0F17] px-2 py-1 text-[11px] font-medium text-slate-200 focus:border-blue-500 focus:outline-none"
+                >
+                  <option value="auto">Auto</option>
+                  <option value="sports">Sports/Gameplay</option>
+                  <option value="talking">Talking (podcast or interview)</option>
+                  <option value="gaming">Gaming/Stream</option>
+                  <option value="other">Other</option>
+                </select>
+              </div>
             </div>
+
+            {autoFindJob && autoFindJob.status === 'running' && (
+              <div className="border-b border-slate-800 bg-blue-500/8 px-4 py-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-blue-200 truncate">{autoFindJob.phase}</span>
+                  <button
+                    type="button"
+                    onClick={handleCancelAutoFind}
+                    className="inline-flex items-center gap-1 rounded border border-red-500/40 bg-red-500/10 px-2 py-0.5 text-[11px] font-medium text-red-200 hover:bg-red-500/20 shrink-0"
+                  >
+                    <StopCircle className="h-3 w-3" />
+                    <span>Cancel</span>
+                  </button>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-blue-500 transition-all duration-300"
+                    style={{
+                      width: `${
+                        autoFindJob.total > 0
+                          ? Math.min(100, Math.round((autoFindJob.processed / autoFindJob.total) * 100))
+                          : 8
+                      }%`,
+                    }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono-tabular">
+                  <span>
+                    {autoFindJob.total > 0
+                      ? `${autoFindJob.processed}/${autoFindJob.total} scored · ${autoFindJob.resolvedVideoType}`
+                      : `Preparing (${autoFindJob.videoTypeRequested})...`}
+                  </span>
+                  <span>
+                    {autoFindJob.etaSeconds !== null && autoFindJob.etaSeconds > 0
+                      ? `~${autoFindJob.etaSeconds}s left`
+                      : ''}
+                  </span>
+                </div>
+              </div>
+            )}
 
             {loading && videos.length === 0 ? (
               <div className="p-4 text-xs text-slate-500">Loading imported videos...</div>
@@ -824,7 +1141,7 @@ export function ClipStudioView({
                       <div className="flex items-center gap-2 flex-wrap" onClick={(e) => e.stopPropagation()}>
                         <button
                           type="button"
-                          disabled={isAutoFinding || isTranscribing}
+                          disabled={autoFindingId !== null || isTranscribing}
                           onClick={() => handleAutoFindClips(vid)}
                           className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors"
                         >
@@ -833,7 +1150,7 @@ export function ClipStudioView({
                         </button>
                         <button
                           type="button"
-                          disabled={isTranscribing || isAutoFinding}
+                          disabled={isTranscribing || autoFindingId !== null}
                           onClick={() => handleTranscribe(vid)}
                           className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-50 transition-colors"
                         >
@@ -860,6 +1177,66 @@ export function ClipStudioView({
                 })}
               </div>
             )}
+
+            {/* Top 10 Auto-Find Candidates for Active Video */}
+            {activeVideo &&
+              autoFindResultsByVideo[activeVideo.id] &&
+              autoFindResultsByVideo[activeVideo.id].candidates.length > 0 && (
+                <div className="border-t border-slate-800 bg-[#0B0F17] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
+                    <span className="font-medium text-slate-200">
+                      Top {autoFindResultsByVideo[activeVideo.id].candidates.length} Auto-Find Moments (
+                      {autoFindResultsByVideo[activeVideo.id].resolvedVideoType})
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      {autoFindResultsByVideo[activeVideo.id].usedVision
+                        ? `Vision: ${autoFindResultsByVideo[activeVideo.id].modelUsed}`
+                        : 'Loudness & transcript rank'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {autoFindResultsByVideo[activeVideo.id].notes}
+                  </p>
+                  <div className="space-y-2.5">
+                    {autoFindResultsByVideo[activeVideo.id].candidates.map((cand, idx) => (
+                      <div
+                        key={cand.id}
+                        className="rounded-md border border-slate-800 bg-[#111827] p-3 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-100">
+                            #{idx + 1} · {cand.hook}
+                          </span>
+                          <span className="font-mono-tabular text-[11px] text-blue-400 shrink-0">
+                            {cand.score.toFixed(1)}/10 · {formatTime(cand.startSeconds)} →{' '}
+                            {formatTime(cand.endSeconds)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-400 leading-relaxed">{cand.reason}</p>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <button
+                            type="button"
+                            disabled={autoEditingCandidateId !== null}
+                            onClick={() => handleAutoEditCandidate(activeVideo, cand)}
+                            className="inline-flex items-center gap-1 rounded bg-blue-600/25 border border-blue-500/40 px-2.5 py-1 text-xs font-medium text-blue-200 hover:bg-blue-600/35 disabled:opacity-50 transition-colors"
+                          >
+                            <Wand2 className="h-3 w-3" />
+                            <span>{autoEditingCandidateId === cand.id ? 'Auto-Editing...' : 'Auto-Edit'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCreateClipFromCandidate(activeVideo, cand)}
+                            className="inline-flex items-center gap-1 rounded bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors"
+                          >
+                            <Plus className="h-3 w-3" />
+                            <span>Use as Draft</span>
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
             {/* Suggested Segments for Active Video */}
             {activeVideo && activeVideo.segments.length > 0 && (
@@ -1036,7 +1413,19 @@ export function ClipStudioView({
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
                   {/* 9:16 Vertical Preview */}
                   <div className="md:col-span-5 flex flex-col items-center space-y-3">
-                    <div className="relative aspect-[9/16] w-56 sm:w-60 rounded-lg overflow-hidden border border-slate-700 bg-black flex items-center justify-center">
+                    <div
+                      onClick={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (rect.width <= 0 || rect.height <= 0) return;
+                        const x = Math.round(Math.max(0.05, Math.min(0.95, (e.clientX - rect.left) / rect.width)) * 100) / 100;
+                        const y = Math.round(Math.max(0.05, Math.min(0.95, (e.clientY - rect.top) / rect.height)) * 100) / 100;
+                        setDraftZoomCenterX(x);
+                        setDraftZoomCenterY(y);
+                        setNotice(`Zoom center set to (${Math.round(x * 100)}%, ${Math.round(y * 100)}%).`);
+                      }}
+                      title="Click anywhere on the 9:16 preview to set key-moment zoom center"
+                      className="relative aspect-[9/16] w-56 sm:w-60 rounded-lg overflow-hidden border border-slate-700 bg-black flex items-center justify-center cursor-crosshair"
+                    >
                       {activePreviewUrl ? (
                         <div
                           className={`h-full w-full ${
@@ -1072,7 +1461,7 @@ export function ClipStudioView({
                                         : 'object-center'
                                   }`}
                                 />
-                                <span className="pointer-events-none absolute top-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
+                                <span className="pointer-events-none absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
                                   CAM ({draftCropFocus})
                                 </span>
                               </div>
@@ -1192,19 +1581,49 @@ export function ClipStudioView({
                         </div>
                       )}
 
+                      {/* Live Required Campaign Text (whole clip, top-left clear of logo, hook banner & captions) */}
+                      {activeClipCampaign?.requiredOverlayText?.trim() && (
+                        <div className="pointer-events-none absolute top-2.5 left-2.5 max-w-[58%] rounded bg-black/75 border border-white/10 px-2 py-0.5 text-[10px] font-semibold text-white/95 leading-tight shadow">
+                          {activeClipCampaign.requiredOverlayText}
+                        </div>
+                      )}
+
                       {/* Live On-Screen Hook Banner (visible when paused or during first 4.5s) */}
                       {draftHookText.trim() && (!isPlaying || playheadSeconds - parsedStart <= 4.5) && (
-                        <div className="pointer-events-none absolute top-9 inset-x-3 flex justify-center text-center">
+                        <div className="pointer-events-none absolute top-10 inset-x-3 flex justify-center text-center">
                           <span className="rounded-md bg-black/85 border border-white/15 px-3 py-1.5 text-xs font-extrabold text-white leading-snug shadow-md">
                             {draftHookText}
                           </span>
                         </div>
                       )}
 
+                      {/* Live Key Moment Zoom Center Crosshair */}
+                      {(draftKmZoom || draftZoomCenterX !== 0.5 || draftZoomCenterY !== 0.5) && (
+                        <div
+                          style={{
+                            left: `${draftZoomCenterX * 100}%`,
+                            top: `${draftZoomCenterY * 100}%`,
+                          }}
+                          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-10 flex items-center justify-center"
+                        >
+                          <span className="h-4 w-4 rounded-full border-2 border-amber-400 bg-amber-400/20 shadow" />
+                        </div>
+                      )}
+
                       {/* Live Zoom Mode Indicator */}
-                      {draftZoomMode !== 'none' && (
+                      {(draftZoomMode !== 'none' || draftKmZoom || draftKmSlowMo < 1) && (
                         <div className="pointer-events-none absolute bottom-2 right-2 rounded bg-blue-600/80 px-1.5 py-0.5 text-[9px] font-semibold text-white uppercase">
-                          {draftZoomMode === 'slow-push' ? 'Slow Push' : 'Punch-In'}
+                          {[
+                            draftZoomMode === 'slow-push'
+                              ? 'Slow Push'
+                              : draftZoomMode === 'punch-in'
+                                ? 'Punch-In'
+                                : '',
+                            draftKmSlowMo < 1 ? `${draftKmSlowMo}x KM` : '',
+                            draftKmZoom ? '1.3x KM' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </div>
                       )}
 
@@ -1285,15 +1704,26 @@ export function ClipStudioView({
                         <label htmlFor="clip-title" className="text-xs font-medium text-slate-300">
                           Clip Title
                         </label>
-                        <button
-                          type="button"
-                          disabled={draftingHooks}
-                          onClick={handleDraftHooksWithAi}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-slate-700 disabled:opacity-50 transition-colors"
-                        >
-                          <Wand2 className="h-3 w-3" />
-                          <span>{draftingHooks ? 'Drafting...' : 'Draft Viral Hooks (AI)'}</span>
-                        </button>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <button
+                            type="button"
+                            disabled={autoEditingActiveClip}
+                            onClick={handleAutoEditActiveClip}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-600/15 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-600/25 disabled:opacity-50 transition-colors"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            <span>{autoEditingActiveClip ? 'Auto-Editing...' : 'Auto-Edit'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={draftingHooks}
+                            onClick={handleDraftHooksWithAi}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-slate-700 disabled:opacity-50 transition-colors"
+                          >
+                            <Wand2 className="h-3 w-3" />
+                            <span>{draftingHooks ? 'Drafting...' : 'Draft Viral Hooks (AI)'}</span>
+                          </button>
+                        </div>
                       </div>
                       <input
                         id="clip-title"
@@ -1581,6 +2011,198 @@ export function ClipStudioView({
                         className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 leading-relaxed placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
                     </div>
+
+                    <div>
+                      <label htmlFor="clip-post-caption" className="block text-xs font-medium text-slate-300 mb-1.5">
+                        Post Caption (Social Upload)
+                      </label>
+                      <textarea
+                        id="clip-post-caption"
+                        rows={2}
+                        value={draftPostCaption}
+                        onChange={(e) => setDraftPostCaption(e.target.value)}
+                        placeholder="Social post caption following campaign rules (used when queueing)..."
+                        className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 leading-relaxed placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    {/* Stage 3: Key Moment Effects & AI Suggestion */}
+                    <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5 space-y-3">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div>
+                          <div className="text-xs font-semibold text-slate-200">
+                            Key Moment Effects (Max 3s)
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Slow motion &amp; 1.3x eased zoom apply only during this span. Click the 9:16 preview to set zoom center ({Math.round(draftZoomCenterX * 100)}%, {Math.round(draftZoomCenterY * 100)}%).
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={suggestingKm}
+                          onClick={handleSuggestKeyMoment}
+                          className="inline-flex items-center gap-1.5 rounded border border-blue-500/40 bg-blue-600/15 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-600/25 disabled:opacity-50"
+                        >
+                          <Zap className="h-3 w-3" />
+                          <span>{suggestingKm ? 'Analyzing...' : 'Suggest Key Moment (AI)'}</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label htmlFor="km-start" className="text-[11px] font-medium text-slate-300">
+                              Key moment start (sec)
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const clamped = Math.max(parsedStart, Math.min(parsedEnd, Math.round(playheadSeconds * 10) / 10));
+                                setDraftKmStart(String(clamped));
+                                const curEnd = Number(draftKmEnd);
+                                if (!Number.isFinite(curEnd) || curEnd <= clamped || curEnd - clamped > 3) {
+                                  setDraftKmEnd(String(Math.min(parsedEnd, Math.round((clamped + 2) * 10) / 10)));
+                                }
+                              }}
+                              className="text-[11px] text-blue-400 hover:underline"
+                            >
+                              Use playhead
+                            </button>
+                          </div>
+                          <input
+                            id="km-start"
+                            type="number"
+                            min={parsedStart}
+                            max={parsedEnd}
+                            step="0.1"
+                            value={draftKmStart}
+                            onChange={(e) => setDraftKmStart(e.target.value)}
+                            placeholder="Optional"
+                            className="w-full rounded border border-slate-700 bg-[#111827] px-2.5 py-1.5 font-mono-tabular text-xs text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label htmlFor="km-end" className="text-[11px] font-medium text-slate-300">
+                              Key moment end (max +3s)
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const curStart = Number(draftKmStart);
+                                const safeStart = Number.isFinite(curStart) ? curStart : parsedStart;
+                                const clampedEnd = Math.max(
+                                  safeStart + 0.3,
+                                  Math.min(parsedEnd, safeStart + 3, Math.round(playheadSeconds * 10) / 10)
+                                );
+                                setDraftKmEnd(String(Math.round(clampedEnd * 10) / 10));
+                              }}
+                              className="text-[11px] text-blue-400 hover:underline"
+                            >
+                              Use playhead
+                            </button>
+                          </div>
+                          <input
+                            id="km-end"
+                            type="number"
+                            min={parsedStart}
+                            max={parsedEnd}
+                            step="0.1"
+                            value={draftKmEnd}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              const num = Number(v);
+                              const st = Number(draftKmStart);
+                              if (v && Number.isFinite(num) && Number.isFinite(st) && num - st > 3) {
+                                setDraftKmEnd(String(Math.round((st + 3) * 10) / 10));
+                              } else {
+                                setDraftKmEnd(v);
+                              }
+                            }}
+                            placeholder="Optional"
+                            className="w-full rounded border border-slate-700 bg-[#111827] px-2.5 py-1.5 font-mono-tabular text-xs text-slate-100"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <span className="block text-[11px] font-medium text-slate-300 mb-1">
+                            Key-moment Slow Motion
+                          </span>
+                          <div className="grid grid-cols-3 rounded border border-slate-700 bg-[#111827] p-0.5">
+                            {([1, 0.75, 0.5] as const).map((rate) => (
+                              <button
+                                key={rate}
+                                type="button"
+                                onClick={() => setDraftKmSlowMo(rate)}
+                                className={`rounded py-1 text-xs font-medium transition-colors ${
+                                  draftKmSlowMo === rate
+                                    ? 'bg-blue-600 text-white'
+                                    : 'text-slate-400 hover:text-slate-200'
+                                }`}
+                              >
+                                {rate === 1 ? 'Off' : `${rate}x`}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div>
+                          <span className="block text-[11px] font-medium text-slate-300 mb-1">
+                            Key-moment 1.3x Zoom
+                          </span>
+                          <div className="grid grid-cols-2 rounded border border-slate-700 bg-[#111827] p-0.5">
+                            <button
+                              type="button"
+                              onClick={() => setDraftKmZoom(false)}
+                              className={`rounded py-1 text-xs font-medium transition-colors ${
+                                !draftKmZoom
+                                  ? 'bg-slate-700 text-white'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              Off
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDraftKmZoom(true)}
+                              className={`rounded py-1 text-xs font-medium transition-colors ${
+                                draftKmZoom
+                                  ? 'bg-blue-600 text-white'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              1.3x Eased
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {kmSuggestion && (
+                        <div className="rounded border border-blue-500/35 bg-blue-500/10 p-3 flex items-start justify-between gap-3">
+                          <div className="space-y-1 text-xs">
+                            <div className="font-medium text-blue-100">
+                              Suggestion ({kmSuggestion.usedVision ? kmSuggestion.modelUsed : 'Audio peak fallback'}):{' '}
+                              {formatTime(kmSuggestion.startSeconds)} → {formatTime(kmSuggestion.endSeconds)}
+                            </div>
+                            <div className="text-[11px] text-slate-300">
+                              Slow-mo: {kmSuggestion.slowMo === 1 ? 'Off' : `${kmSuggestion.slowMo}x`} · Zoom:{' '}
+                              {kmSuggestion.zoom ? '1.3x Eased' : 'Off'} · Center: (
+                              {Math.round(kmSuggestion.zoomCenterX * 100)}%, {Math.round(kmSuggestion.zoomCenterY * 100)}%)
+                            </div>
+                            <div className="text-[11px] text-slate-400">{kmSuggestion.reason}</div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleApplyKeyMomentSuggestion}
+                            className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 shrink-0"
+                          >
+                            Apply
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -1647,20 +2269,81 @@ export function ClipStudioView({
                   )}
                 </div>
 
-                {/* Export Status Output */}
-                {activeClip.outputFilePath && (
-                  <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5 space-y-1 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-400">Exported File ({activeClip.adapterMode})</span>
-                      <span className="font-mono-tabular text-emerald-400 truncate max-w-[340px]">
-                        {activeClip.outputFilePath}
-                      </span>
+                {/* Export Status Output & Stage 5 Final Check Warnings */}
+                {activeClip.outputFilePath && (() => {
+                  const finalCheck = finalCheckByClipId[activeClip.id];
+                  const warningLabels: Record<FinalCheckWarningCode, string> = {
+                    subject_not_visible: 'Subject Not Visible',
+                    text_covering_subject: 'Text Covering Subject',
+                    required_text_missing: 'Required Text Missing',
+                    weak_opening: 'Weak Opening',
+                  };
+                  return (
+                    <div className="space-y-2.5">
+                      <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5 space-y-1 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-400">Exported File ({activeClip.adapterMode})</span>
+                          <span className="font-mono-tabular text-emerald-400 truncate max-w-[340px]">
+                            {activeClip.outputFilePath}
+                          </span>
+                        </div>
+                        {activeClip.exportNotes && (
+                          <div className="text-slate-500">{activeClip.exportNotes}</div>
+                        )}
+                      </div>
+
+                      <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5 space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <span className="font-medium text-slate-300">
+                            Final AI Frame Check (Warnings Only)
+                          </span>
+                          <button
+                            type="button"
+                            disabled={runningFinalCheck || exportingClip}
+                            onClick={handleReRunFinalCheck}
+                            className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                          >
+                            <Sparkles className="h-3 w-3 text-blue-400" />
+                            <span>{runningFinalCheck ? 'Checking Frames...' : 'Re-run Final Check'}</span>
+                          </button>
+                        </div>
+
+                        {finalCheck ? (
+                          finalCheck.warnings.length > 0 ? (
+                            <ul className="space-y-1.5">
+                              {finalCheck.warnings.map((w, idx) => (
+                                <li
+                                  key={`${w.code}-${idx}`}
+                                  className="flex items-start gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-amber-200"
+                                >
+                                  <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                                  <div className="space-y-0.5">
+                                    <div className="font-semibold text-[11px]">
+                                      {warningLabels[w.code] || w.code}
+                                      {w.timestampSeconds !== undefined ? ` (${formatTime(w.timestampSeconds)})` : ''}
+                                    </div>
+                                    <div className="text-[11px] text-amber-100/90">{w.message}</div>
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : finalCheck.checked ? (
+                            <div className="flex items-center gap-1.5 text-emerald-400 text-[11px]">
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                              <span>{finalCheck.notes}</span>
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-slate-400">{finalCheck.notes}</div>
+                          )
+                        ) : (
+                          <div className="text-[11px] text-slate-500">
+                            Click Re-run Final Check (or export again) to scan frames for visibility, overlapping text, missing required text, or weak openings.
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    {activeClip.exportNotes && (
-                      <div className="text-slate-500">{activeClip.exportNotes}</div>
-                    )}
-                  </div>
-                )}
+                  );
+                })()}
               </div>
 
               {/* Editor Footer Actions */}

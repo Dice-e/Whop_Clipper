@@ -20,6 +20,7 @@ import type {
   EarningsSubmission,
   EarningsSubmissionCreateInput,
   EarningsSubmissionUpdateInput,
+  KeyMomentSlowMo,
   Platform,
   PublishQueueCreateInput,
   PublishQueueItem,
@@ -73,6 +74,7 @@ export function getDb(): DatabaseSync {
       allowed_platforms TEXT NOT NULL,
       deadline TEXT NOT NULL,
       source_footage_link TEXT NOT NULL DEFAULT '',
+      required_overlay_text TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'completed')),
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -132,9 +134,16 @@ export function getDb(): DatabaseSync {
       crop_focus TEXT NOT NULL DEFAULT 'center',
       trim_silence INTEGER NOT NULL DEFAULT 0,
       hook_text TEXT NOT NULL DEFAULT '',
+      post_caption TEXT NOT NULL DEFAULT '',
       zoom_mode TEXT NOT NULL DEFAULT 'none',
       layout_mode TEXT NOT NULL DEFAULT 'single',
       overlay_asset_path TEXT NOT NULL DEFAULT '',
+      key_moment_start REAL,
+      key_moment_end REAL,
+      key_moment_slow_mo REAL NOT NULL DEFAULT 1,
+      key_moment_zoom INTEGER NOT NULL DEFAULT 0,
+      zoom_center_x REAL NOT NULL DEFAULT 0.5,
+      zoom_center_y REAL NOT NULL DEFAULT 0.5,
       output_file_path TEXT NOT NULL DEFAULT '',
       adapter_mode TEXT NOT NULL DEFAULT 'mock',
       export_notes TEXT NOT NULL DEFAULT '',
@@ -204,9 +213,16 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'clips', 'crop_focus', "TEXT NOT NULL DEFAULT 'center'");
   ensureColumn(db, 'clips', 'trim_silence', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'clips', 'hook_text', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'clips', 'post_caption', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'zoom_mode', "TEXT NOT NULL DEFAULT 'none'");
   ensureColumn(db, 'clips', 'layout_mode', "TEXT NOT NULL DEFAULT 'single'");
   ensureColumn(db, 'clips', 'overlay_asset_path', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'clips', 'key_moment_start', 'REAL');
+  ensureColumn(db, 'clips', 'key_moment_end', 'REAL');
+  ensureColumn(db, 'clips', 'key_moment_slow_mo', 'REAL NOT NULL DEFAULT 1');
+  ensureColumn(db, 'clips', 'key_moment_zoom', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'clips', 'zoom_center_x', 'REAL NOT NULL DEFAULT 0.5');
+  ensureColumn(db, 'clips', 'zoom_center_y', 'REAL NOT NULL DEFAULT 0.5');
   ensureColumn(db, 'clips', 'output_file_path', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'adapter_mode', "TEXT NOT NULL DEFAULT 'mock'");
   ensureColumn(db, 'clips', 'export_notes', "TEXT NOT NULL DEFAULT ''");
@@ -217,6 +233,7 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'submissions', 'posted_date', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'submissions', 'notes', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'submissions', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'campaigns', 'required_overlay_text', "TEXT NOT NULL DEFAULT ''");
 
   dbInstance = db;
   return db;
@@ -231,6 +248,7 @@ interface RawCampaignRow {
   allowed_platforms: string;
   deadline: string;
   source_footage_link: string;
+  required_overlay_text?: string;
   status: CampaignStatus;
   created_at: string;
   updated_at: string;
@@ -367,6 +385,7 @@ export function listCampaigns(): Campaign[] {
       allowedPlatforms: parsePlatforms(row.allowed_platforms),
       deadline: row.deadline,
       sourceFootageLink: row.source_footage_link,
+      requiredOverlayText: row.required_overlay_text ?? '',
       status: row.status,
       rules: rulesByCampaign.get(row.id) ?? [],
       materials: materialsByCampaign.get(row.id) ?? [],
@@ -458,6 +477,11 @@ export function validateCampaignInput(payload: unknown): { ok: true; data: Campa
     return { ok: false, error: 'Source footage link must be a valid http:// or https:// URL.' };
   }
 
+  const requiredOverlayText =
+    typeof p.requiredOverlayText === 'string'
+      ? p.requiredOverlayText.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100)
+      : '';
+
   const payPer1kViews = Number(p.payPer1kViews);
   if (!Number.isFinite(payPer1kViews) || payPer1kViews < 0 || payPer1kViews > 10000) {
     return { ok: false, error: 'Pay per 1,000 views must be a valid non-negative dollar amount.' };
@@ -536,6 +560,7 @@ export function validateCampaignInput(payload: unknown): { ok: true; data: Campa
       allowedPlatforms,
       deadline,
       sourceFootageLink,
+      requiredOverlayText,
       status,
       rules,
       materials,
@@ -551,8 +576,8 @@ export function createCampaign(input: CampaignInput): Campaign {
   const insertCampaign = db.prepare(`
     INSERT INTO campaigns (
       id, name, link, pay_per_1k_views, budget, allowed_platforms,
-      deadline, source_footage_link, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      deadline, source_footage_link, required_overlay_text, status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertRule = db.prepare(`
     INSERT INTO campaign_rules (id, campaign_id, rule_text, is_required, sort_order)
@@ -574,6 +599,7 @@ export function createCampaign(input: CampaignInput): Campaign {
       JSON.stringify(input.allowedPlatforms),
       input.deadline,
       input.sourceFootageLink,
+      (input.requiredOverlayText ?? '').trim().slice(0, 100),
       input.status,
       now,
       now
@@ -631,6 +657,7 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
         allowed_platforms = ?,
         deadline = ?,
         source_footage_link = ?,
+        required_overlay_text = ?,
         status = ?,
         updated_at = ?
     WHERE id = ?
@@ -661,6 +688,7 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
       JSON.stringify(input.allowedPlatforms),
       input.deadline,
       input.sourceFootageLink,
+      (input.requiredOverlayText ?? '').trim().slice(0, 100),
       input.status,
       now,
       id
@@ -862,9 +890,16 @@ interface RawClipRow {
   crop_focus: CropFocus;
   trim_silence: number;
   hook_text: string;
+  post_caption: string;
   zoom_mode: string;
   layout_mode: string;
   overlay_asset_path: string;
+  key_moment_start: number | null;
+  key_moment_end: number | null;
+  key_moment_slow_mo: number;
+  key_moment_zoom: number;
+  zoom_center_x: number;
+  zoom_center_y: number;
   output_file_path: string;
   adapter_mode: 'mock' | 'local';
   export_notes: string;
@@ -937,9 +972,16 @@ export function listClips(campaignId?: string): Clip[] {
     cropFocus: (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
     trimSilence: row.trim_silence === 1,
     hookText: row.hook_text || '',
+    postCaption: row.post_caption || '',
     zoomMode: (row.zoom_mode === 'slow-push' || row.zoom_mode === 'punch-in' ? row.zoom_mode : 'none') as VideoZoomMode,
     layoutMode: (row.layout_mode === 'split-screen' ? 'split-screen' : 'single') as VideoLayoutMode,
     overlayAssetPath: row.overlay_asset_path || '',
+    keyMomentStart: row.key_moment_start !== null && row.key_moment_start !== undefined ? Number(row.key_moment_start) : null,
+    keyMomentEnd: row.key_moment_end !== null && row.key_moment_end !== undefined ? Number(row.key_moment_end) : null,
+    keyMomentSlowMo: (row.key_moment_slow_mo === 0.75 || row.key_moment_slow_mo === 0.5 ? row.key_moment_slow_mo : 1) as KeyMomentSlowMo,
+    keyMomentZoom: row.key_moment_zoom === 1,
+    zoomCenterX: Number.isFinite(Number(row.zoom_center_x)) ? Number(row.zoom_center_x) : 0.5,
+    zoomCenterY: Number.isFinite(Number(row.zoom_center_y)) ? Number(row.zoom_center_y) : 0.5,
     outputFilePath: row.output_file_path,
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     exportNotes: row.export_notes,
@@ -980,9 +1022,16 @@ export function getClipById(id: string): Clip | null {
     cropFocus: (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
     trimSilence: row.trim_silence === 1,
     hookText: row.hook_text || '',
+    postCaption: row.post_caption || '',
     zoomMode: (row.zoom_mode === 'slow-push' || row.zoom_mode === 'punch-in' ? row.zoom_mode : 'none') as VideoZoomMode,
     layoutMode: (row.layout_mode === 'split-screen' ? 'split-screen' : 'single') as VideoLayoutMode,
     overlayAssetPath: row.overlay_asset_path || '',
+    keyMomentStart: row.key_moment_start !== null && row.key_moment_start !== undefined ? Number(row.key_moment_start) : null,
+    keyMomentEnd: row.key_moment_end !== null && row.key_moment_end !== undefined ? Number(row.key_moment_end) : null,
+    keyMomentSlowMo: (row.key_moment_slow_mo === 0.75 || row.key_moment_slow_mo === 0.5 ? row.key_moment_slow_mo : 1) as KeyMomentSlowMo,
+    keyMomentZoom: row.key_moment_zoom === 1,
+    zoomCenterX: Number.isFinite(Number(row.zoom_center_x)) ? Number(row.zoom_center_x) : 0.5,
+    zoomCenterY: Number.isFinite(Number(row.zoom_center_y)) ? Number(row.zoom_center_y) : 0.5,
     outputFilePath: row.output_file_path,
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     exportNotes: row.export_notes,
@@ -1007,6 +1056,25 @@ export function createClip(input: ClipCreateInput): Clip {
     input.zoomMode === 'slow-push' || input.zoomMode === 'punch-in' ? input.zoomMode : 'none';
   const layoutMode: VideoLayoutMode =
     input.layoutMode === 'split-screen' ? 'split-screen' : 'single';
+  const keyMomentSlowMo: KeyMomentSlowMo =
+    input.keyMomentSlowMo === 0.75 || input.keyMomentSlowMo === 0.5 ? input.keyMomentSlowMo : 1;
+  const kmStart =
+    input.keyMomentStart !== undefined && input.keyMomentStart !== null && Number.isFinite(Number(input.keyMomentStart))
+      ? Math.max(start, Math.min(end, Number(input.keyMomentStart)))
+      : null;
+  const kmEnd =
+    kmStart !== null &&
+    input.keyMomentEnd !== undefined &&
+    input.keyMomentEnd !== null &&
+    Number.isFinite(Number(input.keyMomentEnd))
+      ? Math.max(kmStart, Math.min(end, kmStart + 3, Number(input.keyMomentEnd)))
+      : null;
+  const zoomCenterX = Number.isFinite(Number(input.zoomCenterX))
+    ? Math.max(0.05, Math.min(0.95, Number(input.zoomCenterX)))
+    : 0.5;
+  const zoomCenterY = Number.isFinite(Number(input.zoomCenterY))
+    ? Math.max(0.05, Math.min(0.95, Number(input.zoomCenterY)))
+    : 0.5;
 
   db.prepare(`
     INSERT INTO clips (
@@ -1014,9 +1082,10 @@ export function createClip(input: ClipCreateInput): Clip {
       source_file_name, source_file_path, source_duration,
       start_seconds, end_seconds, transcript_text,
       caption_style, captions_enabled, crop_focus, trim_silence,
-      hook_text, zoom_mode, layout_mode, overlay_asset_path,
+      hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path,
+      key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y,
       output_file_path, adapter_mode, export_notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
+    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
   `).run(
     id,
     input.campaignId,
@@ -1033,9 +1102,16 @@ export function createClip(input: ClipCreateInput): Clip {
     input.cropFocus ?? 'center',
     input.trimSilence ? 1 : 0,
     typeof input.hookText === 'string' ? input.hookText.trim().slice(0, 90) : '',
+    typeof input.postCaption === 'string' ? input.postCaption.trim().slice(0, 800) : '',
     zoomMode,
     layoutMode,
     typeof input.overlayAssetPath === 'string' ? input.overlayAssetPath.trim().slice(0, 500) : '',
+    kmStart !== null ? Math.round(kmStart * 100) / 100 : null,
+    kmEnd !== null ? Math.round(kmEnd * 100) / 100 : null,
+    keyMomentSlowMo,
+    input.keyMomentZoom ? 1 : 0,
+    Math.round(zoomCenterX * 1000) / 1000,
+    Math.round(zoomCenterY * 1000) / 1000,
     now,
     now
   );
@@ -1062,6 +1138,7 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
   const nextCropFocus = patch.cropFocus ?? existing.cropFocus;
   const nextTrimSilence = patch.trimSilence !== undefined ? patch.trimSilence : existing.trimSilence;
   const nextHookText = patch.hookText !== undefined ? patch.hookText.trim().slice(0, 90) : existing.hookText;
+  const nextPostCaption = patch.postCaption !== undefined ? patch.postCaption.trim().slice(0, 800) : existing.postCaption;
   const nextZoomMode: VideoZoomMode =
     patch.zoomMode === 'none' || patch.zoomMode === 'slow-push' || patch.zoomMode === 'punch-in'
       ? patch.zoomMode
@@ -1072,6 +1149,32 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
       : existing.layoutMode;
   const nextOverlayAssetPath =
     patch.overlayAssetPath !== undefined ? patch.overlayAssetPath.trim().slice(0, 500) : existing.overlayAssetPath;
+  const rawKmStart =
+    patch.keyMomentStart !== undefined ? patch.keyMomentStart : existing.keyMomentStart;
+  const nextKmStart =
+    rawKmStart !== null && rawKmStart !== undefined && Number.isFinite(Number(rawKmStart))
+      ? Math.round(Math.max(nextStart, Math.min(nextEnd, Number(rawKmStart))) * 100) / 100
+      : null;
+  const rawKmEnd =
+    patch.keyMomentEnd !== undefined ? patch.keyMomentEnd : existing.keyMomentEnd;
+  const nextKmEnd =
+    nextKmStart !== null && rawKmEnd !== null && rawKmEnd !== undefined && Number.isFinite(Number(rawKmEnd))
+      ? Math.round(Math.max(nextKmStart, Math.min(nextEnd, nextKmStart + 3, Number(rawKmEnd))) * 100) / 100
+      : null;
+  const nextKmSlowMo: KeyMomentSlowMo =
+    patch.keyMomentSlowMo === 1 || patch.keyMomentSlowMo === 0.75 || patch.keyMomentSlowMo === 0.5
+      ? patch.keyMomentSlowMo
+      : existing.keyMomentSlowMo;
+  const nextKmZoom =
+    patch.keyMomentZoom !== undefined ? Boolean(patch.keyMomentZoom) : existing.keyMomentZoom;
+  const nextZoomCenterX =
+    patch.zoomCenterX !== undefined && Number.isFinite(Number(patch.zoomCenterX))
+      ? Math.round(Math.max(0.05, Math.min(0.95, Number(patch.zoomCenterX))) * 1000) / 1000
+      : existing.zoomCenterX;
+  const nextZoomCenterY =
+    patch.zoomCenterY !== undefined && Number.isFinite(Number(patch.zoomCenterY))
+      ? Math.round(Math.max(0.05, Math.min(0.95, Number(patch.zoomCenterY))) * 1000) / 1000
+      : existing.zoomCenterY;
   const nextStatus = patch.status ?? existing.status;
   const now = new Date().toISOString();
 
@@ -1086,9 +1189,16 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
         crop_focus = ?,
         trim_silence = ?,
         hook_text = ?,
+        post_caption = ?,
         zoom_mode = ?,
         layout_mode = ?,
         overlay_asset_path = ?,
+        key_moment_start = ?,
+        key_moment_end = ?,
+        key_moment_slow_mo = ?,
+        key_moment_zoom = ?,
+        zoom_center_x = ?,
+        zoom_center_y = ?,
         status = ?,
         updated_at = ?
     WHERE id = ?
@@ -1102,9 +1212,16 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
     nextCropFocus,
     nextTrimSilence ? 1 : 0,
     nextHookText,
+    nextPostCaption,
     nextZoomMode,
     nextLayoutMode,
     nextOverlayAssetPath,
+    nextKmStart,
+    nextKmEnd,
+    nextKmSlowMo,
+    nextKmZoom ? 1 : 0,
+    nextZoomCenterX,
+    nextZoomCenterY,
     nextStatus,
     now,
     id
@@ -1863,8 +1980,8 @@ export function restoreWorkspaceBackup(raw: unknown): {
     `);
 
     const insCampaign = db.prepare(`
-      INSERT INTO campaigns (id, name, link, pay_per_1k_views, budget, allowed_platforms, deadline, source_footage_link, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO campaigns (id, name, link, pay_per_1k_views, budget, allowed_platforms, deadline, source_footage_link, required_overlay_text, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.campaigns) {
       insCampaign.run(
@@ -1876,6 +1993,7 @@ export function restoreWorkspaceBackup(raw: unknown): {
         String(r.allowed_platforms ?? '[]'),
         String(r.deadline ?? ''),
         String(r.source_footage_link ?? ''),
+        String(r.required_overlay_text ?? ''),
         String(r.status ?? 'active'),
         String(r.created_at ?? new Date().toISOString()),
         String(r.updated_at ?? new Date().toISOString())
@@ -1931,8 +2049,8 @@ export function restoreWorkspaceBackup(raw: unknown): {
     }
 
     const insClip = db.prepare(`
-      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, trim_silence, output_file_path, adapter_mode, export_notes, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, trim_silence, hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path, key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y, output_file_path, adapter_mode, export_notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.clips) {
       insClip.run(
@@ -1951,6 +2069,17 @@ export function restoreWorkspaceBackup(raw: unknown): {
         Number(r.captions_enabled ?? 1),
         String(r.crop_focus ?? 'center'),
         Number(r.trim_silence ?? 0),
+        String(r.hook_text ?? ''),
+        String(r.post_caption ?? ''),
+        String(r.zoom_mode ?? 'none'),
+        String(r.layout_mode ?? 'single'),
+        String(r.overlay_asset_path ?? ''),
+        r.key_moment_start !== null && r.key_moment_start !== undefined ? Number(r.key_moment_start) : null,
+        r.key_moment_end !== null && r.key_moment_end !== undefined ? Number(r.key_moment_end) : null,
+        Number(r.key_moment_slow_mo ?? 1),
+        Number(r.key_moment_zoom ?? 0),
+        Number(r.zoom_center_x ?? 0.5),
+        Number(r.zoom_center_y ?? 0.5),
         String(r.output_file_path ?? ''),
         String(r.adapter_mode ?? 'mock'),
         String(r.export_notes ?? ''),

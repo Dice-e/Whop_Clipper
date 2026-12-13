@@ -339,6 +339,7 @@ export async function syncWhopApiCampaigns(): Promise<WhopApiSyncResult> {
           allowedPlatforms: match.allowedPlatforms,
           deadline: match.deadline,
           sourceFootageLink: match.sourceFootageLink,
+          requiredOverlayText: match.requiredOverlayText,
           rules: match.rules,
           payPer1kViews: payPer1kViews || match.payPer1kViews,
           budget: budget || match.budget,

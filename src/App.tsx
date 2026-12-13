@@ -197,7 +197,7 @@ export default function App() {
     const created = await createPublishQueueItemApi({
       clipId: clip.id,
       title: clip.title,
-      caption: clip.transcriptText,
+      caption: clip.postCaption || clip.transcriptText,
       hashtags: '',
       platform: defaultPlatform,
       plannedDate: today,

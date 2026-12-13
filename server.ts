@@ -42,7 +42,11 @@ import {
   validateCampaignInput,
 } from './server/db.ts';
 import { runScopedAppAssistant } from './server/integrations/appAssistant.ts';
+import { autoEditExistingClip, autoEditFromCandidate } from './server/integrations/autoEditService.ts';
+import { cancelAutoFindJob, getAutoFindJob, startAutoFindJob } from './server/integrations/autoFindService.ts';
 import { parseCampaignBrief } from './server/integrations/campaignParser.ts';
+import { runPostExportFinalCheck } from './server/integrations/finalCheckService.ts';
+import { suggestKeyMomentForClip } from './server/integrations/keyMomentService.ts';
 import { getMcpConnectionInfo, installMcpClientConfig } from './server/integrations/mcpInstaller.ts';
 import {
   autoSuggestBestClips,
@@ -61,11 +65,13 @@ import {
   type Clip,
   type ClipStatus,
   type CropFocus,
+  type KeyMomentSlowMo,
   type LocalSettingsUpdate,
   type McpInstallTarget,
   type Platform,
   type SubmissionStatus,
   type VideoLayoutMode,
+  type VideoTypeOption,
   type VideoZoomMode,
 } from './src/types/clipper.ts';
 
@@ -410,6 +416,43 @@ export function createApp(options: { localOnly?: boolean } = {}) {
     }
   });
 
+  app.post('/api/videos/:id/auto-find/start', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { campaignId?: unknown; videoType?: unknown };
+      const rawType = typeof body.videoType === 'string' ? body.videoType.trim().toLowerCase() : 'auto';
+      const videoType: VideoTypeOption =
+        rawType === 'sports' || rawType === 'talking' || rawType === 'gaming' || rawType === 'other'
+          ? rawType
+          : 'auto';
+      const job = startAutoFindJob({
+        videoId: req.params.id,
+        campaignId: typeof body.campaignId === 'string' ? body.campaignId : null,
+        videoType,
+      });
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start Auto-Find Clips.' });
+    }
+  });
+
+  app.get('/api/videos/auto-find/jobs/:jobId', (req, res) => {
+    const job = getAutoFindJob(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Auto-Find job not found.' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.post('/api/videos/auto-find/jobs/:jobId/cancel', (req, res) => {
+    const job = cancelAutoFindJob(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Auto-Find job not found.' });
+      return;
+    }
+    res.json({ job });
+  });
+
   app.post('/api/videos/download', async (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
@@ -568,6 +611,9 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         return;
       }
 
+      const kmSlowMo: KeyMomentSlowMo =
+        body.keyMomentSlowMo === 0.75 || body.keyMomentSlowMo === 0.5 ? body.keyMomentSlowMo : 1;
+
       const clip = createClip({
         campaignId,
         sourceVideoId: typeof body.sourceVideoId === 'string' ? body.sourceVideoId : null,
@@ -583,9 +629,16 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         cropFocus,
         trimSilence: body.trimSilence === true,
         hookText: typeof body.hookText === 'string' ? body.hookText.slice(0, 90) : '',
+        postCaption: typeof body.postCaption === 'string' ? body.postCaption.slice(0, 800) : '',
         zoomMode,
         layoutMode,
         overlayAssetPath,
+        keyMomentStart: body.keyMomentStart !== undefined && body.keyMomentStart !== null ? Number(body.keyMomentStart) : null,
+        keyMomentEnd: body.keyMomentEnd !== undefined && body.keyMomentEnd !== null ? Number(body.keyMomentEnd) : null,
+        keyMomentSlowMo: kmSlowMo,
+        keyMomentZoom: body.keyMomentZoom === true,
+        zoomCenterX: body.zoomCenterX !== undefined ? Number(body.zoomCenterX) : 0.5,
+        zoomCenterY: body.zoomCenterY !== undefined ? Number(body.zoomCenterY) : 0.5,
       });
 
       res.status(201).json({ clip });
@@ -627,6 +680,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
           : undefined,
         trimSilence: typeof body.trimSilence === 'boolean' ? body.trimSilence : undefined,
         hookText: typeof body.hookText === 'string' ? body.hookText.slice(0, 90) : undefined,
+        postCaption: typeof body.postCaption === 'string' ? body.postCaption.slice(0, 800) : undefined,
         zoomMode: validZooms.includes(body.zoomMode as VideoZoomMode)
           ? (body.zoomMode as VideoZoomMode)
           : undefined,
@@ -634,6 +688,25 @@ export function createApp(options: { localOnly?: boolean } = {}) {
           ? (body.layoutMode as VideoLayoutMode)
           : undefined,
         overlayAssetPath: nextOverlayAssetPath,
+        keyMomentStart:
+          body.keyMomentStart === null
+            ? null
+            : body.keyMomentStart !== undefined
+              ? Number(body.keyMomentStart)
+              : undefined,
+        keyMomentEnd:
+          body.keyMomentEnd === null
+            ? null
+            : body.keyMomentEnd !== undefined
+              ? Number(body.keyMomentEnd)
+              : undefined,
+        keyMomentSlowMo:
+          body.keyMomentSlowMo === 1 || body.keyMomentSlowMo === 0.75 || body.keyMomentSlowMo === 0.5
+            ? body.keyMomentSlowMo
+            : undefined,
+        keyMomentZoom: typeof body.keyMomentZoom === 'boolean' ? body.keyMomentZoom : undefined,
+        zoomCenterX: body.zoomCenterX !== undefined ? Number(body.zoomCenterX) : undefined,
+        zoomCenterY: body.zoomCenterY !== undefined ? Number(body.zoomCenterY) : undefined,
         status: validStatuses.includes(body.status as ClipStatus) ? (body.status as ClipStatus) : undefined,
       });
 
@@ -644,6 +717,60 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       res.json({ clip: updated });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update clip.' });
+    }
+  });
+
+  app.post('/api/clips/auto-edit-candidate', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const videoId = typeof body.videoId === 'string' ? body.videoId.trim() : '';
+      const campaignId = typeof body.campaignId === 'string' ? body.campaignId.trim() : '';
+      if (!videoId || !campaignId) {
+        res.status(400).json({ error: 'videoId and campaignId are required.' });
+        return;
+      }
+      const rawType = typeof body.videoType === 'string' ? body.videoType.trim().toLowerCase() : '';
+      const videoType =
+        rawType === 'sports' || rawType === 'talking' || rawType === 'gaming' || rawType === 'other'
+          ? rawType
+          : undefined;
+      const result = await autoEditFromCandidate({
+        videoId,
+        campaignId,
+        startSeconds: Number(body.startSeconds) || 0,
+        endSeconds: Number(body.endSeconds) || 30,
+        hook: typeof body.hook === 'string' ? body.hook : undefined,
+        transcriptText: typeof body.transcriptText === 'string' ? body.transcriptText : undefined,
+        title: typeof body.title === 'string' ? body.title : undefined,
+        videoType,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Auto-Edit failed.' });
+    }
+  });
+
+  app.post('/api/clips/:id/auto-edit', async (req, res) => {
+    try {
+      const result = await autoEditExistingClip(req.params.id);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Auto-Edit failed.' });
+    }
+  });
+
+  app.post('/api/clips/:id/suggest-key-moment', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawType = typeof body.videoType === 'string' ? body.videoType.trim().toLowerCase() : '';
+      const videoType =
+        rawType === 'sports' || rawType === 'talking' || rawType === 'gaming' || rawType === 'other'
+          ? rawType
+          : undefined;
+      const suggestion = await suggestKeyMomentForClip(req.params.id, videoType);
+      res.json({ suggestion });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Key moment suggestion failed.' });
     }
   });
 
@@ -672,6 +799,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       const safeTitle = clip.title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'clip';
       const outputFileName = `${safeTitle}_${clip.id.slice(-6)}_9x16.mp4`;
 
+      const campaign = getCampaignById(clip.campaignId);
       const { mediaProcessor } = getMediaServices();
       const exportRes = await mediaProcessor.exportVerticalClip({
         inputPath: clip.sourceFilePath || clip.sourceFileName,
@@ -687,9 +815,16 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         cropFocus: clip.cropFocus,
         trimSilence: clip.trimSilence,
         hookText: clip.hookText,
+        requiredOverlayText: campaign?.requiredOverlayText || '',
         zoomMode: clip.zoomMode,
         layoutMode: clip.layoutMode,
         overlayAssetPath: clip.overlayAssetPath,
+        keyMomentStart: clip.keyMomentStart,
+        keyMomentEnd: clip.keyMomentEnd,
+        keyMomentSlowMo: clip.keyMomentSlowMo,
+        keyMomentZoom: clip.keyMomentZoom,
+        zoomCenterX: clip.zoomCenterX,
+        zoomCenterY: clip.zoomCenterY,
       });
 
       const updated = markClipExported(
@@ -699,9 +834,45 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         exportRes.notes
       );
 
-      res.json({ clip: updated, exportResult: exportRes });
+      const finalCheck = await runPostExportFinalCheck({
+        exportedFilePath: exportRes.outputPath,
+        hookText: clip.hookText,
+        requiredOverlayText: campaign?.requiredOverlayText || '',
+      }).catch((checkErr) => ({
+        checked: false,
+        usedVision: false,
+        modelUsed: '',
+        warnings: [],
+        notes:
+          checkErr instanceof Error
+            ? `Final check skipped (${checkErr.message}). Current clip settings were kept.`
+            : 'Final check skipped. Current clip settings were kept.',
+      }));
+
+      res.json({ clip: updated, exportResult: exportRes, finalCheck });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to export vertical clip.' });
+    }
+  });
+
+  app.post('/api/clips/:id/final-check', async (req, res) => {
+    try {
+      const clip = getClipById(req.params.id);
+      if (!clip) {
+        res.status(404).json({ error: 'Clip not found.' });
+        return;
+      }
+      const campaign = getCampaignById(clip.campaignId);
+      const finalCheck = await runPostExportFinalCheck({
+        exportedFilePath: clip.outputFilePath,
+        hookText: clip.hookText,
+        requiredOverlayText: campaign?.requiredOverlayText || '',
+      });
+      res.json({ finalCheck });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to run final AI check.',
+      });
     }
   });
 

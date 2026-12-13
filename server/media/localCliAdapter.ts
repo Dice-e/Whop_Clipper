@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
@@ -15,8 +15,10 @@ import type {
 import { assertSafePublicMediaUrl } from '../security.ts';
 import { readRawLocalSettings } from '../settings.ts';
 import {
+  mapTimeThroughKeepRanges,
   parseKeepRanges,
   remapWords,
+  remapWordsForKeyMoment,
   selectExpression,
   timeTranscriptWords,
   type KeepRange,
@@ -180,6 +182,29 @@ function wrapHookTextForBanner(raw: string): string {
   return lines.slice(0, 3).join('\n');
 }
 
+function wrapRequiredOverlayText(raw: string): string {
+  const clean = raw.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100);
+  if (!clean) return '';
+  const words = clean.split(' ');
+  const lines: string[] = [];
+  let current = '';
+  for (const word of words) {
+    if (!current) {
+      current = word;
+    } else if (`${current} ${word}`.length <= 26) {
+      current = `${current} ${word}`;
+    } else {
+      lines.push(current);
+      current = word;
+    }
+    if (lines.length === 2) break;
+  }
+  if (current && lines.length < 2) {
+    lines.push(current);
+  }
+  return lines.slice(0, 2).join('\n');
+}
+
 function escapeFfmpegFilterPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
 }
@@ -258,11 +283,318 @@ async function getSupportedAudioDecoders(ffmpegPath: string): Promise<Set<string
   return null;
 }
 
-interface ExportMediaInspection {
+export interface ExportMediaInspection {
   fps: number;
   durationSeconds: number;
+  width: number;
+  height: number;
   isHdr: boolean;
   audioStreamSpecifier: string | null;
+}
+
+export async function inspectLocalMediaFile(
+  ffmpegPath: string,
+  input: string
+): Promise<ExportMediaInspection> {
+  const ffprobeBinary = ffmpegPath.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
+  const [{ stdout }, supportedDecoders] = await Promise.all([
+    execFileAsync(ffprobeBinary, [
+      '-v',
+      'quiet',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      input,
+    ]),
+    getSupportedAudioDecoders(ffmpegPath),
+  ]);
+
+  const parsed = JSON.parse(stdout) as {
+    format?: { duration?: string };
+    streams?: Array<{
+      codec_type?: string;
+      codec_name?: string;
+      codec_tag_string?: string;
+      r_frame_rate?: string;
+      color_transfer?: string;
+      width?: number;
+      height?: number;
+    }>;
+  };
+
+  const streams = parsed.streams ?? [];
+  const videoStream = streams.find((s) => s.codec_type === 'video');
+  const [fpsNum, fpsDen] = (videoStream?.r_frame_rate ?? '30/1').split('/').map(Number);
+  const fps = fpsDen ? Math.round((fpsNum / fpsDen) * 100) / 100 : 30;
+  const durationSeconds = Math.round(Number(parsed.format?.duration ?? 0));
+  const width = Number(videoStream?.width ?? 0);
+  const height = Number(videoStream?.height ?? 0);
+  const colorTransfer = String(videoStream?.color_transfer || '').trim().toLowerCase();
+  const isHdr = HDR_COLOR_TRANSFERS.has(colorTransfer);
+
+  const audioStreams = streams.filter((s) => s.codec_type === 'audio');
+  let audioStreamSpecifier: string | null = null;
+  for (let idx = 0; idx < audioStreams.length; idx++) {
+    const stream = audioStreams[idx];
+    const codecName = String(stream.codec_name || '').trim().toLowerCase();
+    const codecTag = String(stream.codec_tag_string || '').trim().toLowerCase();
+    if (!codecName || codecName === 'unknown' || codecName === 'none') continue;
+    if (codecName.includes('apac') || codecTag.includes('apac')) continue;
+    if (supportedDecoders && !supportedDecoders.has(codecName)) continue;
+    audioStreamSpecifier = `0:a:${idx}`;
+    break;
+  }
+
+  return {
+    fps,
+    durationSeconds,
+    width,
+    height,
+    isHdr,
+    audioStreamSpecifier,
+  };
+}
+
+export interface LoudnessPeakCandidate {
+  peakSeconds: number;
+  startSeconds: number;
+  endSeconds: number;
+  peakDb: number;
+  surgeDb: number;
+  score: number;
+}
+
+function medianOf(values: number[]): number {
+  if (values.length === 0) return -60;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+export async function scanAudioLoudnessPeaks(
+  ffmpegPath: string,
+  inputPath: string,
+  audioStreamSpecifier: string,
+  durationSeconds: number,
+  maxCandidates = 30,
+  signal?: AbortSignal
+): Promise<LoudnessPeakCandidate[]> {
+  if (signal?.aborted) {
+    throw new Error('Cancelled');
+  }
+  const resolved = path.resolve(inputPath);
+  const sampleRate = 2000;
+  const bucketDb: number[] = [];
+
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(
+      ffmpegPath,
+      [
+        '-hide_banner',
+        '-nostats',
+        '-i',
+        resolved,
+        '-map',
+        audioStreamSpecifier,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        String(sampleRate),
+        '-f',
+        's16le',
+        'pipe:1',
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+
+    let carry: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    let sumSq = 0;
+    let count = 0;
+
+    const onAbort = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      reject(new Error('Cancelled'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      const buf = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+      const usableBytes = buf.length - (buf.length % 2);
+      carry = buf.subarray(usableBytes);
+
+      for (let offset = 0; offset < usableBytes; offset += 2) {
+        const sample = buf.readInt16LE(offset) / 32768;
+        sumSq += sample * sample;
+        count += 1;
+        if (count >= sampleRate) {
+          const rms = Math.sqrt(sumSq / count);
+          const db = Math.max(-80, Math.min(0, 20 * Math.log10(rms + 1e-6)));
+          bucketDb.push(db);
+          sumSq = 0;
+          count = 0;
+        }
+      }
+    });
+
+    child.on('error', (err) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (signal?.aborted) return;
+      if (count > 200) {
+        const rms = Math.sqrt(sumSq / count);
+        bucketDb.push(Math.max(-80, Math.min(0, 20 * Math.log10(rms + 1e-6))));
+      }
+      if (code !== 0 && bucketDb.length === 0) {
+        reject(new Error(`FFmpeg audio loudness scan failed (exit ${code}).`));
+        return;
+      }
+      resolve();
+    });
+  });
+
+  if (bucketDb.length === 0) return [];
+  const totalSec = durationSeconds > 0 ? durationSeconds : bucketDb.length;
+
+  // Compare each 1-second RMS energy against the surrounding 36s level (excluding +/-3s).
+  const scoredBuckets: Array<{ sec: number; db: number; surge: number; rank: number }> = [];
+  for (let t = 0; t < bucketDb.length; t++) {
+    const db = bucketDb[t];
+    if (db < -42) continue;
+    const neighbors: number[] = [];
+    const winStart = Math.max(0, t - 18);
+    const winEnd = Math.min(bucketDb.length - 1, t + 18);
+    for (let k = winStart; k <= winEnd; k++) {
+      if (Math.abs(k - t) > 3) {
+        neighbors.push(bucketDb[k]);
+      }
+    }
+    const baseline = neighbors.length > 0 ? medianOf(neighbors) : -45;
+    const surge = Math.max(0, db - baseline);
+    if (surge < 2.2) continue;
+    // Favor sudden jumps above surrounding level while giving mild weight to absolute peak energy.
+    const rank = surge * 1.4 + Math.max(0, db + 40) * 0.25;
+    scoredBuckets.push({ sec: t, db, surge, rank });
+  }
+
+  // If flat audio produced few surges, relax threshold to top loudest moments.
+  if (scoredBuckets.length < 4) {
+    for (let t = 0; t < bucketDb.length; t++) {
+      const db = bucketDb[t];
+      if (db < -48) continue;
+      scoredBuckets.push({ sec: t, db, surge: 1.5, rank: Math.max(0, db + 50) });
+    }
+  }
+
+  const chosen: LoudnessPeakCandidate[] = [];
+  const overlapsExisting = (start: number, end: number) =>
+    chosen.some((c) => start < c.endSeconds && end > c.startSeconds);
+
+  const tryAdd = (b: { sec: number; db: number; surge: number; rank: number }) => {
+    const start = Math.max(0, Math.round((b.sec - 8) * 10) / 10);
+    const end = Math.min(totalSec, Math.max(start + 4, Math.round((b.sec + 5) * 10) / 10));
+    if (end - start < 4 || overlapsExisting(start, end)) return false;
+    chosen.push({
+      peakSeconds: b.sec,
+      startSeconds: start,
+      endSeconds: end,
+      peakDb: Math.round(b.db * 10) / 10,
+      surgeDb: Math.round(b.surge * 10) / 10,
+      score: Math.round(Math.min(10, Math.max(1, 4 + b.surge * 0.45)) * 10) / 10,
+    });
+    return true;
+  };
+
+  // Pass 1: Spread coverage across slices of long videos so all 92 mins are represented.
+  const sliceCount = Math.min(12, Math.max(1, Math.floor(totalSec / 120)));
+  const sliceSpan = totalSec / sliceCount;
+  for (let s = 0; s < sliceCount && chosen.length < maxCandidates; s++) {
+    const sMin = s * sliceSpan;
+    const sMax = (s + 1) * sliceSpan;
+    const bestInSlice = scoredBuckets
+      .filter((b) => b.sec >= sMin && b.sec < sMax)
+      .sort((a, b) => b.rank - a.rank);
+    for (const candidate of bestInSlice) {
+      if (tryAdd(candidate)) break;
+    }
+  }
+
+  // Pass 2: Fill remaining slots up to maxCandidates by strongest global peaks.
+  const byRank = [...scoredBuckets].sort((a, b) => b.rank - a.rank);
+  for (const candidate of byRank) {
+    if (chosen.length >= maxCandidates) break;
+    tryAdd(candidate);
+  }
+
+  return chosen.sort((a, b) => b.score - a.score);
+}
+
+export async function extractSampleFrames(
+  ffmpegPath: string,
+  inputPath: string,
+  timestamps: number[],
+  outDir: string,
+  isHdr: boolean,
+  widthPx = 432,
+  signal?: AbortSignal
+): Promise<string[]> {
+  if (signal?.aborted) {
+    throw new Error('Cancelled');
+  }
+  const resolved = path.resolve(inputPath);
+  if (!fs.existsSync(outDir)) {
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+
+  const vfChain = isHdr
+    ? `${HDR_TO_SDR_TONEMAP_FILTER},scale=${widthPx}:-2`
+    : `scale=${widthPx}:-2,format=yuv420p`;
+
+  const savedPaths: string[] = [];
+  for (let i = 0; i < timestamps.length; i++) {
+    if (signal?.aborted) {
+      throw new Error('Cancelled');
+    }
+    const ts = Math.max(0, Math.round(timestamps[i] * 100) / 100);
+    const outFile = path.join(outDir, `frame_${String(i + 1).padStart(2, '0')}.jpg`);
+    await execFileAsync(
+      ffmpegPath,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-ss',
+        String(ts),
+        '-i',
+        resolved,
+        '-frames:v',
+        '1',
+        '-vf',
+        vfChain,
+        '-q:v',
+        '4',
+        outFile,
+      ],
+      { maxBuffer: 10 * 1024 * 1024, signal }
+    );
+    if (fs.existsSync(outFile)) {
+      savedPaths.push(outFile);
+    }
+  }
+  return savedPaths;
 }
 
 const ALLOWED_OVERLAY_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
@@ -384,23 +716,76 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       duration = trim.keeps.reduce((total, k) => total + k.end - k.start, 0);
     }
 
+    const preKmDuration = duration;
+    const slowMoRate: 1 | 0.75 | 0.5 =
+      options.keyMomentSlowMo === 0.75 || options.keyMomentSlowMo === 0.5 ? options.keyMomentSlowMo : 1;
+
+    let activeKmStart = 0;
+    let activeKmEnd = 0;
+    if (
+      options.keyMomentStart !== null &&
+      options.keyMomentStart !== undefined &&
+      options.keyMomentEnd !== null &&
+      options.keyMomentEnd !== undefined &&
+      Number.isFinite(options.keyMomentStart) &&
+      Number.isFinite(options.keyMomentEnd)
+    ) {
+      const rawStart = Math.max(options.startSeconds, Math.min(options.endSeconds, options.keyMomentStart));
+      const rawEnd = Math.max(rawStart, Math.min(options.endSeconds, rawStart + 3.0, options.keyMomentEnd));
+      const relStart = rawStart - options.startSeconds;
+      const relEnd = rawEnd - options.startSeconds;
+      if (trim) {
+        activeKmStart = mapTimeThroughKeepRanges(relStart, trim.keeps);
+        activeKmEnd = Math.min(
+          activeKmStart + 3.0,
+          preKmDuration,
+          mapTimeThroughKeepRanges(relEnd, trim.keeps)
+        );
+      } else {
+        activeKmStart = Math.max(0, Math.min(preKmDuration, relStart));
+        activeKmEnd = Math.max(activeKmStart, Math.min(preKmDuration, activeKmStart + 3.0, relEnd));
+      }
+    }
+
+    const kmSpan = activeKmEnd - activeKmStart;
+    const kmZoomActive = Boolean(options.keyMomentZoom) && kmSpan >= 0.25;
+    const kmSlowActive = slowMoRate < 1 && kmSpan >= 0.25;
+    const kmActive = kmZoomActive || kmSlowActive;
+
+    if (kmSlowActive) {
+      words = remapWordsForKeyMoment(words, activeKmStart, activeKmEnd, slowMoRate);
+      duration = preKmDuration + kmSpan * (1 / slowMoRate - 1);
+    }
+
     const tempFilesToCleanup: string[] = [];
     const postFilters: string[] = [];
 
     // 1. Optional Dynamic Zoom
     postFilters.push(...getZoomFilters(options.zoomMode, duration));
 
-    // 2. Optional On-Screen Hook Banner (first 4.5s, rendered safely via UTF-8 textfile + explicit fontfile)
+    // 2. Optional On-Screen Hook Banner (first 4.5s) & Required Campaign Text (whole clip)
     const wrappedHook = wrapHookTextForBanner(options.hookText || '');
+    const wrappedRequiredText = wrapRequiredOverlayText(options.requiredOverlayText || '');
+    const resolvedDrawtextFont = wrappedHook || wrappedRequiredText ? resolveDrawtextFontFile() : '';
+    const escapedFontPath = resolvedDrawtextFont ? escapeFfmpegFilterPath(resolvedDrawtextFont) : '';
+
     if (wrappedHook) {
-      const fontFile = resolveDrawtextFontFile();
-      const escapedFontPath = escapeFfmpegFilterPath(fontFile);
       const hookTextPath = resolveInsideDir(settings.outputDir, `${baseName}.hook.txt`);
       fs.writeFileSync(hookTextPath, wrappedHook, 'utf8');
       tempFilesToCleanup.push(hookTextPath);
       const escapedHookPath = escapeFfmpegFilterPath(hookTextPath);
       postFilters.push(
         `drawtext=fontfile='${escapedFontPath}':textfile='${escapedHookPath}':expansion=none:fontcolor=white:fontsize=54:line_spacing=10:box=1:boxcolor=black@0.82:boxborderw=24:x=(w-text_w)/2:y=165:enable='between(t,0,4.5)'`
+      );
+    }
+
+    if (wrappedRequiredText) {
+      const reqTextPath = resolveInsideDir(settings.outputDir, `${baseName}.reqtext.txt`);
+      fs.writeFileSync(reqTextPath, wrappedRequiredText, 'utf8');
+      tempFilesToCleanup.push(reqTextPath);
+      const escapedReqPath = escapeFfmpegFilterPath(reqTextPath);
+      postFilters.push(
+        `drawtext=fontfile='${escapedFontPath}':textfile='${escapedReqPath}':expansion=none:fontcolor=white@0.95:fontsize=28:line_spacing=6:box=1:boxcolor=black@0.62:boxborderw=10:x=44:y=56`
       );
     }
 
@@ -462,17 +847,129 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       videoIn = '[vtrim]';
     }
 
-    if (isSplitScreen) {
-      graphParts.push(
-        `${videoIn}${hdrPrefix}split=2[vtop][vbot]`,
-        `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 960)}[top]`,
-        `[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot]`,
-        `[top][bot]vstack=inputs=2${postChain}[vbase]`
-      );
+    let mappedAudioSpec: string | null = trim && mediaInfo.audioStreamSpecifier
+      ? '[aout]'
+      : mediaInfo.audioStreamSpecifier;
+
+    if (!kmActive) {
+      if (isSplitScreen) {
+        graphParts.push(
+          `${videoIn}${hdrPrefix}split=2[vtop][vbot]`,
+          `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 960)}[top]`,
+          `[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot]`,
+          `[top][bot]vstack=inputs=2${postChain}[vbase]`
+        );
+      } else {
+        graphParts.push(
+          `${videoIn}${hdrPrefix}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)}${postChain}[vbase]`
+        );
+      }
     } else {
-      graphParts.push(
-        `${videoIn}${hdrPrefix}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)}${postChain}[vbase]`
-      );
+      const ptsReset = trim ? '' : ',setpts=PTS-STARTPTS';
+      if (isSplitScreen) {
+        graphParts.push(
+          `${videoIn}${hdrPrefix}split=2[vtop][vbot]`,
+          `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 960)}[top]`,
+          `[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot]`,
+          `[top][bot]vstack=inputs=2,setsar=1${ptsReset}[vprekm]`
+        );
+      } else {
+        graphParts.push(
+          `${videoIn}${hdrPrefix}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)},setsar=1${ptsReset}[vprekm]`
+        );
+      }
+
+      const hasPre = activeKmStart >= 0.08;
+      const hasPost = preKmDuration - activeKmEnd >= 0.08;
+      const zx = Math.max(0.05, Math.min(0.95, Number.isFinite(options.zoomCenterX) ? Number(options.zoomCenterX) : 0.5));
+      const zy = Math.max(0.05, Math.min(0.95, Number.isFinite(options.zoomCenterY) ? Number(options.zoomCenterY) : 0.5));
+
+      const vSplitInputs: string[] = [];
+      const vConcatInputs: string[] = [];
+      if (hasPre) {
+        vSplitInputs.push('[vkm_s0]');
+        vConcatInputs.push('[vkm_p0]');
+      }
+      vSplitInputs.push('[vkm_s1]');
+      vConcatInputs.push('[vkm_p1]');
+      if (hasPost) {
+        vSplitInputs.push('[vkm_s2]');
+        vConcatInputs.push('[vkm_p2]');
+      }
+
+      if (vSplitInputs.length > 1) {
+        graphParts.push(`[vprekm]split=${vSplitInputs.length}${vSplitInputs.join('')}`);
+      } else {
+        graphParts.push(`[vprekm]null[vkm_s1]`);
+      }
+
+      if (hasPre) {
+        graphParts.push(`[vkm_s0]trim=start=0:end=${activeKmStart.toFixed(3)},setpts=PTS-STARTPTS[vkm_p0]`);
+      }
+
+      const midMods: string[] = [`trim=start=${activeKmStart.toFixed(3)}:end=${activeKmEnd.toFixed(3)}`, 'setpts=PTS-STARTPTS'];
+      if (kmZoomActive) {
+        midMods.push(
+          `scale=w='trunc(1080*(1+0.30*0.5*(1-cos(2*PI*min(1,t/${kmSpan.toFixed(3)}))))/2)*2':h='trunc(1920*(1+0.30*0.5*(1-cos(2*PI*min(1,t/${kmSpan.toFixed(3)}))))/2)*2':eval=frame`,
+          `crop=1080:1920:'(iw-1080)*${zx.toFixed(3)}':'(ih-1920)*${zy.toFixed(3)}'`,
+          'setsar=1'
+        );
+      }
+      if (kmSlowActive) {
+        midMods.push(`setpts=PTS/${slowMoRate}`);
+      }
+      graphParts.push(`[vkm_s1]${midMods.join(',')}[vkm_p1]`);
+
+      if (hasPost) {
+        graphParts.push(`[vkm_s2]trim=start=${activeKmEnd.toFixed(3)},setpts=PTS-STARTPTS[vkm_p2]`);
+      }
+
+      const outFps = Math.max(24, Math.min(60, Math.round(mediaInfo.fps || 30)));
+      if (vConcatInputs.length > 1) {
+        graphParts.push(`${vConcatInputs.join('')}concat=n=${vConcatInputs.length}:v=1:a=0,fps=${outFps}${postChain}[vbase]`);
+      } else {
+        graphParts.push(`[vkm_p1]fps=${outFps}${postChain}[vbase]`);
+      }
+
+      if (kmSlowActive && mediaInfo.audioStreamSpecifier) {
+        const audioOrigin = trim ? '[aout]' : `[${mediaInfo.audioStreamSpecifier}]`;
+        const audioPreReset = trim ? '' : 'asetpts=PTS-STARTPTS,';
+        const aSplitInputs: string[] = [];
+        const aConcatInputs: string[] = [];
+        if (hasPre) {
+          aSplitInputs.push('[akm_s0]');
+          aConcatInputs.push('[akm_p0]');
+        }
+        aSplitInputs.push('[akm_s1]');
+        aConcatInputs.push('[akm_p1]');
+        if (hasPost) {
+          aSplitInputs.push('[akm_s2]');
+          aConcatInputs.push('[akm_p2]');
+        }
+
+        if (aSplitInputs.length > 1) {
+          graphParts.push(`${audioOrigin}${audioPreReset}asplit=${aSplitInputs.length}${aSplitInputs.join('')}`);
+        } else {
+          graphParts.push(`${audioOrigin}${audioPreReset}anull[akm_s1]`);
+        }
+
+        if (hasPre) {
+          graphParts.push(`[akm_s0]atrim=start=0:end=${activeKmStart.toFixed(3)},asetpts=PTS-STARTPTS[akm_p0]`);
+        }
+        graphParts.push(
+          `[akm_s1]atrim=start=${activeKmStart.toFixed(3)}:end=${activeKmEnd.toFixed(3)},asetpts=PTS-STARTPTS,atempo=${slowMoRate}[akm_p1]`
+        );
+        if (hasPost) {
+          graphParts.push(`[akm_s2]atrim=start=${activeKmEnd.toFixed(3)},asetpts=PTS-STARTPTS[akm_p2]`);
+        }
+
+        if (aConcatInputs.length > 1) {
+          graphParts.push(`${aConcatInputs.join('')}concat=n=${aConcatInputs.length}:v=0:a=1[akmout]`);
+          mappedAudioSpec = '[akmout]';
+        } else {
+          mappedAudioSpec = '[akm_p1]';
+        }
+      }
     }
 
     if (validOverlay) {
@@ -481,14 +978,12 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     args.push('-filter_complex', graphParts.join(';'), '-map', validOverlay ? '[vout]' : '[vbase]');
 
-    if (trim && mediaInfo.audioStreamSpecifier) {
-      args.push('-map', '[aout]');
-    } else if (mediaInfo.audioStreamSpecifier) {
-      args.push('-map', mediaInfo.audioStreamSpecifier);
+    if (mappedAudioSpec) {
+      args.push('-map', mappedAudioSpec);
     }
 
     args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '20');
-    if (trim || mediaInfo.audioStreamSpecifier) {
+    if (mappedAudioSpec) {
       args.push('-c:a', 'aac', '-b:a', '160k');
     }
     args.push('-movflags', '+faststart', outputPath);
@@ -509,7 +1004,10 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       isSplitScreen ? 'split-screen' : `${options.cropFocus || 'center'} crop`,
       mediaInfo.isHdr ? 'HDR->SDR tonemapped' : '',
       options.zoomMode && options.zoomMode !== 'none' ? options.zoomMode : '',
+      kmSlowActive ? `key-moment ${slowMoRate}x slow-mo` : '',
+      kmZoomActive ? 'key-moment 1.3x zoom' : '',
       wrappedHook ? 'hook banner' : '',
+      wrappedRequiredText ? 'required campaign text' : '',
       hasSubtitles ? `${options.captionStyle} captions` : '',
       validOverlay ? 'logo overlay' : '',
       trim ? 'silence-trimmed' : '',
@@ -527,58 +1025,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     ffmpegPath: string,
     input: string
   ): Promise<ExportMediaInspection> {
-    const ffprobeBinary = ffmpegPath.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
-    const [{ stdout }, supportedDecoders] = await Promise.all([
-      execFileAsync(ffprobeBinary, [
-        '-v',
-        'quiet',
-        '-print_format',
-        'json',
-        '-show_format',
-        '-show_streams',
-        input,
-      ]),
-      getSupportedAudioDecoders(ffmpegPath),
-    ]);
-
-    const parsed = JSON.parse(stdout) as {
-      format?: { duration?: string };
-      streams?: Array<{
-        codec_type?: string;
-        codec_name?: string;
-        codec_tag_string?: string;
-        r_frame_rate?: string;
-        color_transfer?: string;
-      }>;
-    };
-
-    const streams = parsed.streams ?? [];
-    const videoStream = streams.find((s) => s.codec_type === 'video');
-    const [fpsNum, fpsDen] = (videoStream?.r_frame_rate ?? '30/1').split('/').map(Number);
-    const fps = fpsDen ? Math.round((fpsNum / fpsDen) * 100) / 100 : 30;
-    const durationSeconds = Math.round(Number(parsed.format?.duration ?? 0));
-    const colorTransfer = String(videoStream?.color_transfer || '').trim().toLowerCase();
-    const isHdr = HDR_COLOR_TRANSFERS.has(colorTransfer);
-
-    const audioStreams = streams.filter((s) => s.codec_type === 'audio');
-    let audioStreamSpecifier: string | null = null;
-    for (let idx = 0; idx < audioStreams.length; idx++) {
-      const stream = audioStreams[idx];
-      const codecName = String(stream.codec_name || '').trim().toLowerCase();
-      const codecTag = String(stream.codec_tag_string || '').trim().toLowerCase();
-      if (!codecName || codecName === 'unknown' || codecName === 'none') continue;
-      if (codecName.includes('apac') || codecTag.includes('apac')) continue;
-      if (supportedDecoders && !supportedDecoders.has(codecName)) continue;
-      audioStreamSpecifier = `0:a:${idx}`;
-      break;
-    }
-
-    return {
-      fps,
-      durationSeconds,
-      isHdr,
-      audioStreamSpecifier,
-    };
+    return inspectLocalMediaFile(ffmpegPath, input);
   }
 
   /** Returns null when there is nothing to trim (no decodable audio, no pauses, or all silent). */
@@ -759,6 +1206,18 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
       throw new Error(`Video file not found at ${resolved}`);
     }
 
+    const mediaInfo = await inspectLocalMediaFile(settings.ffmpegPath, resolved);
+    if (!mediaInfo.audioStreamSpecifier) {
+      return {
+        adapter: 'local',
+        deviceUsed: 'cpu',
+        model: options.model,
+        language: 'unknown',
+        segments: [],
+        notes: 'No decodable audio track found in this video; skipped speech transcription.',
+      };
+    }
+
     const { stdout } = await execFileAsync(
       pythonExe,
       ['-c', this.buildInlineScript(), resolved, options.model, options.preferredDevice],
@@ -768,16 +1227,20 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
     const parsed = JSON.parse(stdout) as {
       deviceUsed: 'cuda' | 'cpu';
       language: string;
-      raw: Array<{ start: number; end: number; text: string }>;
+      raw: Array<{ start: number; end: number; text: string; words?: TranscriptWordTiming[] }>;
     };
 
+    const segments = this.groupIntoClipSuggestions(parsed.raw);
     return {
       adapter: 'local',
       deviceUsed: parsed.deviceUsed,
       model: options.model,
       language: parsed.language,
-      segments: this.groupIntoClipSuggestions(parsed.raw),
-      notes: `Transcribed locally via faster-whisper on ${parsed.deviceUsed.toUpperCase()}.`,
+      segments,
+      notes:
+        segments.length > 0
+          ? `Transcribed locally via faster-whisper on ${parsed.deviceUsed.toUpperCase()}.`
+          : `No spoken dialogue detected by faster-whisper (${parsed.deviceUsed.toUpperCase()}).`,
     };
   }
 }

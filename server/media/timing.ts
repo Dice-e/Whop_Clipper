@@ -105,13 +105,37 @@ export function parseKeepRanges(
   return keeps;
 }
 
+/** Maps a time on the original clip timeline onto the silence-trimmed timeline. */
+export function mapTimeThroughKeepRanges(t: number, keeps: KeepRange[]): number {
+  return keeps.reduce((total, k) => total + Math.max(0, Math.min(t, k.end) - k.start), 0);
+}
+
 /** Moves word timings from the original clip timeline onto the trimmed timeline. */
 export function remapWords(words: TranscriptWordTiming[], keeps: KeepRange[]): TranscriptWordTiming[] {
-  const mapTime = (t: number) =>
-    keeps.reduce((total, k) => total + Math.max(0, Math.min(t, k.end) - k.start), 0);
   return words.map((w) => {
-    const start = mapTime(w.start);
-    return { word: w.word, start, end: Math.max(start + 0.08, mapTime(w.end)) };
+    const start = mapTimeThroughKeepRanges(w.start, keeps);
+    return { word: w.word, start, end: Math.max(start + 0.08, mapTimeThroughKeepRanges(w.end, keeps)) };
+  });
+}
+
+/** Shifts and stretches word timings when a key-moment span is slowed down. */
+export function remapWordsForKeyMoment(
+  words: TranscriptWordTiming[],
+  kmStart: number,
+  kmEnd: number,
+  slowMoRate: number
+): TranscriptWordTiming[] {
+  if (slowMoRate >= 1 || slowMoRate <= 0 || kmEnd <= kmStart) return words;
+  const stretch = 1 / slowMoRate;
+  const shiftTime = (t: number) => {
+    if (t <= kmStart) return t;
+    if (t <= kmEnd) return kmStart + (t - kmStart) * stretch;
+    return t + (kmEnd - kmStart) * (stretch - 1);
+  };
+  return words.map((w) => {
+    const start = shiftTime(w.start);
+    const end = Math.max(start + 0.08, shiftTime(w.end));
+    return { word: w.word, start, end };
   });
 }
 

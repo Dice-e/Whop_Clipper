@@ -4,7 +4,9 @@ import type {
   AppUpdateCheckResult,
   AssistantChatInput,
   AssistantChatResult,
+  AutoEditResult,
   AutoFindClipsResult,
+  AutoFindJobStatus,
   Campaign,
   CampaignBriefParseInput,
   CampaignBriefParseResult,
@@ -19,6 +21,8 @@ import type {
   EarningsSubmission,
   EarningsSubmissionCreateInput,
   EarningsSubmissionUpdateInput,
+  FinalCheckResult,
+  KeyMomentSuggestion,
   LocalSettingsPublic,
   LocalSettingsUpdate,
   McpInfoResult,
@@ -31,10 +35,12 @@ import type {
   PublishQueueCreateInput,
   PublishQueueItem,
   PublishQueueUpdateInput,
+  ResolvedVideoType,
   SourceVideo,
   SourceVideoImportInput,
   SubmissionStatus,
   TranscriptionPreviewResult,
+  VideoTypeOption,
   WhopApiSyncResult,
   WhopUrlInspectResult,
   WorkspaceBackupData,
@@ -168,6 +174,39 @@ export async function autoFindClipsApi(
   });
 }
 
+export async function startAutoFindJobApi(
+  videoId: string,
+  campaignId?: string | null,
+  videoType: VideoTypeOption = 'auto'
+): Promise<AutoFindJobStatus> {
+  const data = await requestJson<{ job: AutoFindJobStatus }>(
+    `/api/videos/${encodeURIComponent(videoId)}/auto-find/start`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        campaignId: campaignId || undefined,
+        videoType,
+      }),
+    }
+  );
+  return data.job;
+}
+
+export async function fetchAutoFindJobApi(jobId: string): Promise<AutoFindJobStatus> {
+  const data = await requestJson<{ job: AutoFindJobStatus }>(
+    `/api/videos/auto-find/jobs/${encodeURIComponent(jobId)}`
+  );
+  return data.job;
+}
+
+export async function cancelAutoFindJobApi(jobId: string): Promise<AutoFindJobStatus> {
+  const data = await requestJson<{ job: AutoFindJobStatus }>(
+    `/api/videos/auto-find/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' }
+  );
+  return data.job;
+}
+
 export async function deleteSourceVideoApi(videoId: string): Promise<void> {
   await requestJson<{ ok: boolean }>(`/api/videos/${encodeURIComponent(videoId)}`, {
     method: 'DELETE',
@@ -196,6 +235,42 @@ export async function updateClipApi(clipId: string, patch: ClipUpdateInput): Pro
   return data.clip;
 }
 
+export async function autoEditCandidateApi(input: {
+  videoId: string;
+  campaignId: string;
+  startSeconds: number;
+  endSeconds: number;
+  hook?: string;
+  transcriptText?: string;
+  title?: string;
+  videoType?: ResolvedVideoType;
+}): Promise<AutoEditResult> {
+  return requestJson<AutoEditResult>('/api/clips/auto-edit-candidate', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function autoEditClipApi(clipId: string): Promise<AutoEditResult> {
+  return requestJson<AutoEditResult>(`/api/clips/${encodeURIComponent(clipId)}/auto-edit`, {
+    method: 'POST',
+  });
+}
+
+export async function suggestKeyMomentApi(
+  clipId: string,
+  videoType?: ResolvedVideoType
+): Promise<KeyMomentSuggestion> {
+  const data = await requestJson<{ suggestion: KeyMomentSuggestion }>(
+    `/api/clips/${encodeURIComponent(clipId)}/suggest-key-moment`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ videoType }),
+    }
+  );
+  return data.suggestion;
+}
+
 export async function toggleClipRuleApi(clipId: string, ruleId: string, checked: boolean): Promise<Clip> {
   const data = await requestJson<{ clip: Clip }>(
     `/api/clips/${encodeURIComponent(clipId)}/rules/${encodeURIComponent(ruleId)}`,
@@ -210,10 +285,19 @@ export async function toggleClipRuleApi(clipId: string, ruleId: string, checked:
 export async function exportClipApi(clipId: string): Promise<{
   clip: Clip;
   exportResult: { adapter: 'mock' | 'local'; outputPath: string; durationSeconds: number; notes: string };
+  finalCheck?: FinalCheckResult;
 }> {
   return requestJson(`/api/clips/${encodeURIComponent(clipId)}/export`, {
     method: 'POST',
   });
+}
+
+export async function runFinalCheckApi(clipId: string): Promise<FinalCheckResult> {
+  const data = await requestJson<{ finalCheck: FinalCheckResult }>(
+    `/api/clips/${encodeURIComponent(clipId)}/final-check`,
+    { method: 'POST' }
+  );
+  return data.finalCheck;
 }
 
 export async function deleteClipApi(clipId: string): Promise<void> {

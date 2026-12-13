@@ -95,6 +95,7 @@ export function CampaignFormModal({
   const [allowedPlatforms, setAllowedPlatforms] = useState<Platform[]>([]);
   const [deadline, setDeadline] = useState('');
   const [sourceFootageLink, setSourceFootageLink] = useState('');
+  const [requiredOverlayText, setRequiredOverlayText] = useState('');
   const [status, setStatus] = useState<CampaignStatus>('active');
   const [rules, setRules] = useState<CampaignRuleInput[]>([]);
   const [materials, setMaterials] = useState<CampaignMaterialInput[]>([]);
@@ -127,6 +128,7 @@ export function CampaignFormModal({
       setAllowedPlatforms(editingCampaign.allowedPlatforms);
       setDeadline(editingCampaign.deadline);
       setSourceFootageLink(editingCampaign.sourceFootageLink);
+      setRequiredOverlayText(editingCampaign.requiredOverlayText || '');
       setStatus(editingCampaign.status);
       setRules(
         editingCampaign.rules.map((r) => ({
@@ -153,6 +155,7 @@ export function CampaignFormModal({
       setAllowedPlatforms([]);
       setDeadline('');
       setSourceFootageLink('');
+      setRequiredOverlayText('');
       setStatus('active');
       setRules([]);
       setMaterials([]);
@@ -409,6 +412,7 @@ export function CampaignFormModal({
           allowedPlatforms: finalPlatforms,
           deadline: finalDeadline,
           sourceFootageLink: sourceFootageLink.trim(),
+          requiredOverlayText: requiredOverlayText.trim(),
           status,
           rules,
           materials,
@@ -700,6 +704,24 @@ export function CampaignFormModal({
                 placeholder="https://drive.google.com/..."
                 className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label htmlFor="camp-required-text" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Required On-Screen Text (Optional — whole clip)
+              </label>
+              <input
+                id="camp-required-text"
+                type="text"
+                maxLength={100}
+                value={requiredOverlayText}
+                onChange={(e) => setRequiredOverlayText(e.target.value)}
+                placeholder="Leave empty unless campaign requires permanent text (e.g. #ad or @brand)"
+                className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">
+                Empty by default. Shown small and readable top-left for the entire clip without overlapping hooks or captions.
+              </p>
             </div>
 
             {/* Allowed Platforms */}

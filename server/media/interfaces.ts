@@ -2,6 +2,7 @@ import type {
   CaptionStyle,
   CropFocus,
   DownloadFootageResult,
+  KeyMomentSlowMo,
   MediaProbeResult,
   TranscriptWordTiming,
   TranscriptionPreviewResult,
@@ -31,9 +32,16 @@ export interface ExportVerticalClipOptions {
   cropFocus?: CropFocus;
   trimSilence?: boolean;
   hookText?: string;
+  requiredOverlayText?: string;
   zoomMode?: VideoZoomMode;
   layoutMode?: VideoLayoutMode;
   overlayAssetPath?: string;
+  keyMomentStart?: number | null;
+  keyMomentEnd?: number | null;
+  keyMomentSlowMo?: KeyMomentSlowMo;
+  keyMomentZoom?: boolean;
+  zoomCenterX?: number;
+  zoomCenterY?: number;
 }
 
 export interface ExportVerticalClipResult {

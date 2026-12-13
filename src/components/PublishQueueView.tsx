@@ -165,7 +165,7 @@ export function PublishQueueView({
     const preferredClip = clips.find((c) => c.status === 'ready') ?? clips[0];
     setNewClipId(preferredClip?.id ?? '');
     setNewTitle(preferredClip?.title ?? '');
-    setNewCaption(preferredClip?.transcriptText ?? '');
+    setNewCaption(preferredClip?.postCaption || preferredClip?.transcriptText || '');
     setNewHashtags('');
     const camp = campaigns.find((c) => c.id === preferredClip?.campaignId);
     setNewPlatform(camp?.allowedPlatforms[0] ?? 'TikTok');
@@ -178,7 +178,7 @@ export function PublishQueueView({
     const clip = clips.find((c) => c.id === clipId);
     if (!clip) return;
     setNewTitle(clip.title);
-    setNewCaption(clip.transcriptText);
+    setNewCaption(clip.postCaption || clip.transcriptText);
     const camp = campaigns.find((c) => c.id === clip.campaignId);
     if (camp && camp.allowedPlatforms.length > 0 && !camp.allowedPlatforms.includes(newPlatform)) {
       setNewPlatform(camp.allowedPlatforms[0]);

@@ -159,6 +159,15 @@ export function CampaignDetailDrawer({
               </div>
             </div>
 
+            {campaign.requiredOverlayText?.trim() && (
+              <div>
+                <div className="text-xs font-medium text-slate-400">Required On-Screen Text (Whole Clip)</div>
+                <div className="mt-1 rounded border border-slate-800 bg-[#0E131D] px-3 py-1.5 text-xs text-slate-200">
+                  {campaign.requiredOverlayText}
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               {safeWhopLink ? (
                 <a
