@@ -184,6 +184,87 @@ function escapeFfmpegFilterPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
 }
 
+const HDR_COLOR_TRANSFERS = new Set(['arib-std-b67', 'smpte2084']);
+const HDR_TO_SDR_TONEMAP_FILTER =
+  'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
+
+function resolveDrawtextFontFile(): string {
+  const candidates =
+    process.platform === 'win32'
+      ? ['arialbd.ttf', 'arial.ttf', 'segoeui.ttf'].map((fontName) =>
+          path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts', fontName)
+        )
+      : process.platform === 'darwin'
+        ? [
+            '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
+            '/System/Library/Fonts/Supplemental/Arial.ttf',
+            '/Library/Fonts/Arial.ttf',
+            '/System/Library/Fonts/Helvetica.ttc',
+          ]
+        : [
+            '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+            '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+            '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+            '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+            '/usr/share/fonts/TTF/DejaVuSans-Bold.ttf',
+          ];
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // try next font candidate
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const winFontsDir = path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts');
+    throw new Error(
+      `Hook banner export requires a system font, but none of arialbd.ttf, arial.ttf, or segoeui.ttf was found in ${winFontsDir}.`
+    );
+  }
+
+  throw new Error(
+    'Hook banner export requires a system font file (.ttf/.ttc), but no default font was found.'
+  );
+}
+
+const audioDecoderCache = new Map<string, Set<string>>();
+
+async function getSupportedAudioDecoders(ffmpegPath: string): Promise<Set<string> | null> {
+  const cached = audioDecoderCache.get(ffmpegPath);
+  if (cached) return cached;
+
+  try {
+    const { stdout } = await execFileAsync(ffmpegPath, ['-hide_banner', '-decoders'], {
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const decoders = new Set<string>();
+    for (const line of stdout.split(/\r?\n/)) {
+      const match = /^\s*A[A-Z.]*\s+([^\s]+)(?:.*\(codec\s+([^\s)]+)\))?/i.exec(line);
+      if (!match) continue;
+      if (match[1]) decoders.add(match[1].trim().toLowerCase());
+      if (match[2]) decoders.add(match[2].trim().toLowerCase());
+    }
+    if (decoders.size > 0) {
+      audioDecoderCache.set(ffmpegPath, decoders);
+      return decoders;
+    }
+  } catch {
+    // fall back to explicit exclusion if -decoders cannot be read
+  }
+  return null;
+}
+
+interface ExportMediaInspection {
+  fps: number;
+  durationSeconds: number;
+  isHdr: boolean;
+  audioStreamSpecifier: string | null;
+}
+
 const ALLOWED_OVERLAY_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 
 function resolveValidOverlayImage(rawPath?: string): string | null {
@@ -279,6 +360,8 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     const baseName = path.parse(options.outputFileName).name;
     let duration = Math.max(1, options.endSeconds - options.startSeconds);
 
+    const mediaInfo = await this.inspectMediaForExport(settings.ffmpegPath, resolvedInput);
+
     let words = timeTranscriptWords(
       options.transcriptText,
       options.words ?? [],
@@ -288,7 +371,13 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     // Silence trimming cuts video and audio together, then moves captions to match.
     const trim = options.trimSilence
-      ? await this.findKeepRanges(settings.ffmpegPath, resolvedInput, options.startSeconds, options.endSeconds)
+      ? await this.findKeepRanges(
+          settings.ffmpegPath,
+          resolvedInput,
+          options.startSeconds,
+          options.endSeconds,
+          mediaInfo
+        )
       : null;
     if (trim) {
       words = remapWords(words, trim.keeps);
@@ -301,15 +390,17 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     // 1. Optional Dynamic Zoom
     postFilters.push(...getZoomFilters(options.zoomMode, duration));
 
-    // 2. Optional On-Screen Hook Banner (first 4.5s, rendered safely via UTF-8 textfile)
+    // 2. Optional On-Screen Hook Banner (first 4.5s, rendered safely via UTF-8 textfile + explicit fontfile)
     const wrappedHook = wrapHookTextForBanner(options.hookText || '');
     if (wrappedHook) {
+      const fontFile = resolveDrawtextFontFile();
+      const escapedFontPath = escapeFfmpegFilterPath(fontFile);
       const hookTextPath = resolveInsideDir(settings.outputDir, `${baseName}.hook.txt`);
       fs.writeFileSync(hookTextPath, wrappedHook, 'utf8');
       tempFilesToCleanup.push(hookTextPath);
       const escapedHookPath = escapeFfmpegFilterPath(hookTextPath);
       postFilters.push(
-        `drawtext=textfile='${escapedHookPath}':expansion=none:fontcolor=white:fontsize=54:line_spacing=10:box=1:boxcolor=black@0.82:boxborderw=24:x=(w-text_w)/2:y=165:enable='between(t,0,4.5)'`
+        `drawtext=fontfile='${escapedFontPath}':textfile='${escapedHookPath}':expansion=none:fontcolor=white:fontsize=54:line_spacing=10:box=1:boxcolor=black@0.82:boxborderw=24:x=(w-text_w)/2:y=165:enable='between(t,0,4.5)'`
       );
     }
 
@@ -357,29 +448,30 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     const isSplitScreen = options.layoutMode === 'split-screen';
     const postChain = postFilters.length > 0 ? `,${postFilters.join(',')}` : '';
+    const hdrPrefix = mediaInfo.isHdr ? `${HDR_TO_SDR_TONEMAP_FILTER},` : '';
     const graphParts: string[] = [];
     let videoIn = '[0:v]';
 
-    if (trim) {
+    if (trim && mediaInfo.audioStreamSpecifier) {
       const keep = selectExpression(trim.keeps, trim.fps);
       graphParts.push(
         `[0:v]fps=${trim.fps},select='${keep}',setpts=N/${trim.fps}/TB[vtrim]`,
         // One audio block per video frame, so both streams drop exactly the same spans.
-        `[0:a]aresample=48000,asetnsamples=n=${48000 / trim.fps}:p=0,aselect='${keep}',asetpts=N/SR/TB[aout]`
+        `[${mediaInfo.audioStreamSpecifier}]aresample=48000,asetnsamples=n=${48000 / trim.fps}:p=0,aselect='${keep}',asetpts=N/SR/TB[aout]`
       );
       videoIn = '[vtrim]';
     }
 
     if (isSplitScreen) {
       graphParts.push(
-        `${videoIn}split=2[vtop][vbot]`,
+        `${videoIn}${hdrPrefix}split=2[vtop][vbot]`,
         `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 960)}[top]`,
         `[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot]`,
         `[top][bot]vstack=inputs=2${postChain}[vbase]`
       );
     } else {
       graphParts.push(
-        `${videoIn}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)}${postChain}[vbase]`
+        `${videoIn}${hdrPrefix}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)}${postChain}[vbase]`
       );
     }
 
@@ -387,15 +479,19 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       graphParts.push(`[1:v]scale=160:-1[logo]`, `[vbase][logo]overlay=x=W-w-44:y=60[vout]`);
     }
 
-    args.push(
-      '-filter_complex', graphParts.join(';'),
-      '-map', validOverlay ? '[vout]' : '[vbase]',
-      '-map', trim ? '[aout]' : '0:a?',
-      '-c:v', 'libx264', '-preset', 'fast', '-crf', '20',
-      '-c:a', 'aac', '-b:a', '160k',
-      '-movflags', '+faststart',
-      outputPath
-    );
+    args.push('-filter_complex', graphParts.join(';'), '-map', validOverlay ? '[vout]' : '[vbase]');
+
+    if (trim && mediaInfo.audioStreamSpecifier) {
+      args.push('-map', '[aout]');
+    } else if (mediaInfo.audioStreamSpecifier) {
+      args.push('-map', mediaInfo.audioStreamSpecifier);
+    }
+
+    args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '20');
+    if (trim || mediaInfo.audioStreamSpecifier) {
+      args.push('-c:a', 'aac', '-b:a', '160k');
+    }
+    args.push('-movflags', '+faststart', outputPath);
 
     try {
       await execFileAsync(settings.ffmpegPath, args, { maxBuffer: 20 * 1024 * 1024 });
@@ -411,6 +507,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     const activeEffects = [
       isSplitScreen ? 'split-screen' : `${options.cropFocus || 'center'} crop`,
+      mediaInfo.isHdr ? 'HDR->SDR tonemapped' : '',
       options.zoomMode && options.zoomMode !== 'none' ? options.zoomMode : '',
       wrappedHook ? 'hook banner' : '',
       hasSubtitles ? `${options.captionStyle} captions` : '',
@@ -426,35 +523,90 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     };
   }
 
-  /** Returns null when there is nothing to trim (no audio, no pauses, or all silent). */
+  private async inspectMediaForExport(
+    ffmpegPath: string,
+    input: string
+  ): Promise<ExportMediaInspection> {
+    const ffprobeBinary = ffmpegPath.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
+    const [{ stdout }, supportedDecoders] = await Promise.all([
+      execFileAsync(ffprobeBinary, [
+        '-v',
+        'quiet',
+        '-print_format',
+        'json',
+        '-show_format',
+        '-show_streams',
+        input,
+      ]),
+      getSupportedAudioDecoders(ffmpegPath),
+    ]);
+
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string };
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        codec_tag_string?: string;
+        r_frame_rate?: string;
+        color_transfer?: string;
+      }>;
+    };
+
+    const streams = parsed.streams ?? [];
+    const videoStream = streams.find((s) => s.codec_type === 'video');
+    const [fpsNum, fpsDen] = (videoStream?.r_frame_rate ?? '30/1').split('/').map(Number);
+    const fps = fpsDen ? Math.round((fpsNum / fpsDen) * 100) / 100 : 30;
+    const durationSeconds = Math.round(Number(parsed.format?.duration ?? 0));
+    const colorTransfer = String(videoStream?.color_transfer || '').trim().toLowerCase();
+    const isHdr = HDR_COLOR_TRANSFERS.has(colorTransfer);
+
+    const audioStreams = streams.filter((s) => s.codec_type === 'audio');
+    let audioStreamSpecifier: string | null = null;
+    for (let idx = 0; idx < audioStreams.length; idx++) {
+      const stream = audioStreams[idx];
+      const codecName = String(stream.codec_name || '').trim().toLowerCase();
+      const codecTag = String(stream.codec_tag_string || '').trim().toLowerCase();
+      if (!codecName || codecName === 'unknown' || codecName === 'none') continue;
+      if (codecName.includes('apac') || codecTag.includes('apac')) continue;
+      if (supportedDecoders && !supportedDecoders.has(codecName)) continue;
+      audioStreamSpecifier = `0:a:${idx}`;
+      break;
+    }
+
+    return {
+      fps,
+      durationSeconds,
+      isHdr,
+      audioStreamSpecifier,
+    };
+  }
+
+  /** Returns null when there is nothing to trim (no decodable audio, no pauses, or all silent). */
   private async findKeepRanges(
     ffmpegPath: string,
     input: string,
     startSeconds: number,
-    endSeconds: number
+    endSeconds: number,
+    mediaInfo: ExportMediaInspection
   ): Promise<{ keeps: KeepRange[]; fps: number } | null> {
-    const probe = await this.probeVideo(input);
-    const ffprobeBinary = ffmpegPath.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
-    const { stdout: audio } = await execFileAsync(ffprobeBinary, [
-      '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', input,
-    ]);
-    if (!audio.trim()) return null;
+    if (!mediaInfo.audioStreamSpecifier) return null;
 
     // Frame rates that divide 48 kHz audio into whole samples.
     const fps = [24, 25, 30, 50, 60].reduce((best, rate) =>
-      Math.abs(rate - probe.fps) < Math.abs(best - probe.fps) ? rate : best
+      Math.abs(rate - mediaInfo.fps) < Math.abs(best - mediaInfo.fps) ? rate : best
     );
     const { stderr } = await execFileAsync(
       ffmpegPath,
       [
         '-hide_banner', '-nostats',
         '-ss', String(startSeconds), '-to', String(endSeconds), '-i', input,
+        '-map', mediaInfo.audioStreamSpecifier,
         '-vn', '-af', 'silencedetect=noise=-38dB:d=0.45', '-f', 'null', '-',
       ],
       { maxBuffer: 20 * 1024 * 1024 }
     );
 
-    const clipEnd = Math.min(endSeconds, probe.durationSeconds || endSeconds);
+    const clipEnd = Math.min(endSeconds, mediaInfo.durationSeconds || endSeconds);
     const duration = Math.max(1, clipEnd - startSeconds);
     const keeps = parseKeepRanges(stderr, duration, fps);
     const kept = keeps.reduce((total, k) => total + k.end - k.start, 0);
