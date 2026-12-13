@@ -49,6 +49,16 @@ export function getAutoFindJob(jobId: string): AutoFindJobStatus | null {
   return entry ? { ...entry.snapshot, candidates: [...entry.snapshot.candidates] } : null;
 }
 
+export function listAutoFindJobs(): AutoFindJobStatus[] {
+  pruneOldJobs();
+  return [...jobs.values()]
+    .sort((a, b) => b.startedMs - a.startedMs)
+    .map((entry) => ({
+      ...entry.snapshot,
+      candidates: [...entry.snapshot.candidates],
+    }));
+}
+
 export function cancelAutoFindJob(jobId: string): AutoFindJobStatus | null {
   const entry = jobs.get(jobId);
   if (!entry) return null;

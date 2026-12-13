@@ -1,12 +1,16 @@
 import { AlertCircle, Bot, CheckCircle2, Menu, Plus } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  cancelAutoFindJobApi,
   createCampaignApi,
   createPublishQueueItemApi,
   deleteCampaignApi,
+  fetchAutoFindJobApi,
+  fetchAutoFindJobsApi,
   fetchCampaigns,
   fetchDashboard,
   importSourceVideoApi,
+  startAutoFindJobApi,
   syncWhopApiCampaignsApi,
   updateCampaignApi,
 } from './api/client';
@@ -24,12 +28,14 @@ import { type NavSection, Sidebar } from './components/Sidebar';
 import { BugReportModal, HelpModal, UpdatesModal } from './components/SupportModals';
 import type {
   AssistantUiTarget,
+  AutoFindJobStatus,
   Campaign,
   CampaignInput,
   CampaignStatus,
   Clip,
   DashboardSummary,
   Platform,
+  VideoTypeOption,
 } from './types/clipper';
 
 export default function App() {
@@ -60,6 +66,14 @@ export default function App() {
   const [syncingWhop, setSyncingWhop] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
+  // Persisted Clip Studio Auto-Find state across tab/page switches
+  const [studioActiveVideoId, setStudioActiveVideoId] = useState<string | null>(null);
+  const [videoTypeOption, setVideoTypeOption] = useState<VideoTypeOption>('auto');
+  const [autoFindJob, setAutoFindJob] = useState<AutoFindJobStatus | null>(null);
+  const [autoFindResultsByVideo, setAutoFindResultsByVideo] = useState<Record<string, AutoFindJobStatus>>({});
+  const [autoFindBannerNotice, setAutoFindBannerNotice] = useState<string | null>(null);
+  const [autoFindBannerError, setAutoFindBannerError] = useState<string | null>(null);
+
   const loadWorkspaceData = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -79,7 +93,74 @@ export default function App() {
 
   useEffect(() => {
     loadWorkspaceData();
+    fetchAutoFindJobsApi()
+      .then((jobs) => {
+        const running = jobs.find((j) => j.status === 'running') ?? null;
+        if (running) {
+          setAutoFindJob(running);
+          setStudioActiveVideoId((prev) => prev ?? running.videoId);
+        }
+        const resultsMap: Record<string, AutoFindJobStatus> = {};
+        for (const job of jobs) {
+          if (job.status === 'completed' && job.candidates.length > 0 && !resultsMap[job.videoId]) {
+            resultsMap[job.videoId] = job;
+          }
+        }
+        if (Object.keys(resultsMap).length > 0) {
+          setAutoFindResultsByVideo(resultsMap);
+        }
+      })
+      .catch(() => {});
   }, [loadWorkspaceData]);
+
+  useEffect(() => {
+    if (!autoFindJob || autoFindJob.status !== 'running') return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const latest = await fetchAutoFindJobApi(autoFindJob.jobId);
+        if (!active) return;
+        setAutoFindJob(latest);
+        if (latest.status !== 'running') {
+          if (latest.status === 'completed') {
+            setAutoFindResultsByVideo((prev) => ({ ...prev, [latest.videoId]: latest }));
+            setStudioActiveVideoId(latest.videoId);
+            setAutoFindBannerNotice(latest.notes || `Found top ${latest.candidates.length} candidates.`);
+          } else if (latest.status === 'cancelled') {
+            setAutoFindBannerNotice(latest.notes || 'Auto-Find Clips cancelled.');
+          } else if (latest.status === 'error') {
+            setAutoFindBannerError(latest.error || latest.notes || 'Auto-Find Clips failed.');
+          }
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 650);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [autoFindJob]);
+
+  async function handleStartAutoFind(
+    videoId: string,
+    campaignId: string,
+    videoType: VideoTypeOption
+  ): Promise<void> {
+    setAutoFindBannerError(null);
+    setAutoFindBannerNotice(null);
+    setStudioActiveVideoId(videoId);
+    const job = await startAutoFindJobApi(videoId, campaignId, videoType);
+    setAutoFindJob(job);
+  }
+
+  async function handleCancelAutoFind(): Promise<void> {
+    if (!autoFindJob || autoFindJob.status !== 'running') return;
+    const cancelled = await cancelAutoFindJobApi(autoFindJob.jobId);
+    setAutoFindJob(cancelled);
+    setAutoFindBannerNotice(cancelled.notes || 'Auto-Find Clips cancelled.');
+  }
 
   const filteredAndSortedCampaigns = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -376,6 +457,20 @@ export default function App() {
               onWorkspaceChanged={loadWorkspaceData}
               onCreateCampaign={handleOpenCreate}
               onSendToPublishQueue={handleSendClipToQueue}
+              studioActiveVideoId={studioActiveVideoId}
+              onSelectStudioVideoId={setStudioActiveVideoId}
+              videoTypeOption={videoTypeOption}
+              onVideoTypeOptionChange={setVideoTypeOption}
+              autoFindJob={autoFindJob}
+              autoFindResultsByVideo={autoFindResultsByVideo}
+              autoFindNotice={autoFindBannerNotice}
+              autoFindError={autoFindBannerError}
+              onClearAutoFindFeedback={() => {
+                setAutoFindBannerNotice(null);
+                setAutoFindBannerError(null);
+              }}
+              onStartAutoFind={handleStartAutoFind}
+              onCancelAutoFind={handleCancelAutoFind}
             />
           ) : activeSection === 'publish-queue' ? (
             <PublishQueueView

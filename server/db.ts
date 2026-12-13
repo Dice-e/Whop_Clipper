@@ -479,7 +479,7 @@ export function validateCampaignInput(payload: unknown): { ok: true; data: Campa
 
   const requiredOverlayText =
     typeof p.requiredOverlayText === 'string'
-      ? p.requiredOverlayText.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100)
+      ? p.requiredOverlayText.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240)
       : '';
 
   const payPer1kViews = Number(p.payPer1kViews);
@@ -599,7 +599,7 @@ export function createCampaign(input: CampaignInput): Campaign {
       JSON.stringify(input.allowedPlatforms),
       input.deadline,
       input.sourceFootageLink,
-      (input.requiredOverlayText ?? '').trim().slice(0, 100),
+      (input.requiredOverlayText ?? '').trim().slice(0, 240),
       input.status,
       now,
       now
@@ -688,7 +688,7 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
       JSON.stringify(input.allowedPlatforms),
       input.deadline,
       input.sourceFootageLink,
-      (input.requiredOverlayText ?? '').trim().slice(0, 100),
+      (input.requiredOverlayText ?? '').trim().slice(0, 240),
       input.status,
       now,
       id

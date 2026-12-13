@@ -192,6 +192,11 @@ export async function startAutoFindJobApi(
   return data.job;
 }
 
+export async function fetchAutoFindJobsApi(): Promise<AutoFindJobStatus[]> {
+  const data = await requestJson<{ jobs: AutoFindJobStatus[] }>('/api/videos/auto-find/jobs');
+  return data.jobs;
+}
+
 export async function fetchAutoFindJobApi(jobId: string): Promise<AutoFindJobStatus> {
   const data = await requestJson<{ job: AutoFindJobStatus }>(
     `/api/videos/auto-find/jobs/${encodeURIComponent(jobId)}`

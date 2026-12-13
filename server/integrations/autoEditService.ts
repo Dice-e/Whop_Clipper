@@ -19,6 +19,7 @@ import {
 } from '../db.ts';
 import { extractSampleFrames, inspectLocalMediaFile } from '../media/localCliAdapter.ts';
 import { getPublicLocalSettings } from '../settings.ts';
+import { findLoudestTimestampInRange } from './keyMomentService.ts';
 import {
   callOllamaChatJson,
   checkOllamaStatus,
@@ -295,6 +296,7 @@ async function runOllamaAutoEditSuggestion(params: {
   sourcePath: string;
   hasLocalFile: boolean;
   isHdr: boolean;
+  audioStreamSpecifier: string | null;
   startSeconds: number;
   endSeconds: number;
   sourceDuration: number;
@@ -355,6 +357,17 @@ async function runOllamaAutoEditSuggestion(params: {
       framesB64 = files.map((f) => fs.readFileSync(f).toString('base64'));
     }
 
+    let loudestSeconds: number | null = null;
+    if (params.hasLocalFile && params.audioStreamSpecifier) {
+      loudestSeconds = await findLoudestTimestampInRange(
+        getPublicLocalSettings().ffmpegPath,
+        params.sourcePath,
+        params.audioStreamSpecifier,
+        params.startSeconds,
+        params.endSeconds
+      ).catch(() => null);
+    }
+
     const res = await callOllamaChatJson<{
       startSeconds?: unknown;
       endSeconds?: unknown;
@@ -369,6 +382,7 @@ async function runOllamaAutoEditSuggestion(params: {
       system: [
         'You are a precise short-form video editor.',
         `Tighten the clip to between ${params.minLen} and ${params.maxLen} seconds based on the action/speech.`,
+        `startSeconds and endSeconds MUST be absolute source timestamps inside [${params.startSeconds.toFixed(1)}, ${params.endSeconds.toFixed(1)}], NOT counted from 0.`,
         'Follow campaign rules strictly for hook and postCaption.',
         'For correctedTranscript: ONLY fix misheard names/brands from campaignWords; keep every other word intact so word timings match.',
         'NEVER invent scores, results, quotes, or discounts.',
@@ -378,6 +392,7 @@ async function runOllamaAutoEditSuggestion(params: {
         videoType: params.videoType || 'other',
         candidateStartSeconds: params.startSeconds,
         candidateEndSeconds: params.endSeconds,
+        loudestMomentSeconds: loudestSeconds,
         sourceDuration: params.sourceDuration,
         requiredLengthSeconds: `${params.minLen}-${params.maxLen}`,
         currentHook: params.currentHook,
@@ -414,17 +429,56 @@ async function runOllamaAutoEditSuggestion(params: {
     let nextStart = params.startSeconds;
     let nextEnd = params.endSeconds;
     if (hasValidBounds) {
-      // Keep tightened cut reasonably close to the selected candidate window.
-      const windowFloor = Math.max(0, params.startSeconds - 8);
-      const windowCeil =
-        params.sourceDuration > 0 ? Math.min(params.sourceDuration, params.endSeconds + 8) : params.endSeconds + 8;
-      nextStart = Math.max(windowFloor, Math.min(rawStart, windowCeil - 4));
-      nextEnd = Math.min(windowCeil, Math.max(nextStart + params.minLen, rawEnd));
-      if (nextEnd - nextStart > params.maxLen) {
-        nextEnd = nextStart + params.maxLen;
-      }
-      if (nextEnd - nextStart < params.minLen && params.sourceDuration >= nextStart + params.minLen) {
-        nextEnd = Math.min(params.sourceDuration || nextStart + params.minLen, nextStart + params.minLen);
+      const origDur = Math.max(1, params.endSeconds - params.startSeconds);
+      const requiredOverlap = Math.min(origDur, params.maxLen) * 0.55;
+      const rawOverlap = Math.max(
+        0,
+        Math.min(params.endSeconds, rawEnd) - Math.max(params.startSeconds, rawStart)
+      );
+
+      const peakBuffer = 0.5;
+      const peakFloor =
+        loudestSeconds !== null ? Math.max(params.startSeconds, loudestSeconds - peakBuffer) : null;
+      const peakCeil =
+        loudestSeconds !== null ? Math.min(params.endSeconds, loudestSeconds + peakBuffer) : null;
+      const rawCoversPeak =
+        peakFloor === null || peakCeil === null || (rawStart <= peakFloor && rawEnd >= peakCeil);
+
+      // Ignore AI times (e.g. relative 0-based times or off-target windows) if they miss most of the candidate or its loudest moment.
+      if (rawOverlap >= requiredOverlap && rawCoversPeak) {
+        const windowFloor = Math.max(0, params.startSeconds - 6);
+        const windowCeil =
+          params.sourceDuration > 0
+            ? Math.min(params.sourceDuration, params.endSeconds + 6)
+            : params.endSeconds + 6;
+        let candidateStart = Math.max(windowFloor, Math.min(rawStart, windowCeil - 4));
+        let candidateEnd = Math.min(windowCeil, Math.max(candidateStart + params.minLen, rawEnd));
+        if (candidateEnd - candidateStart > params.maxLen) {
+          candidateEnd = candidateStart + params.maxLen;
+        }
+        if (
+          candidateEnd - candidateStart < params.minLen &&
+          (params.sourceDuration <= 0 || params.sourceDuration >= candidateStart + params.minLen)
+        ) {
+          candidateEnd = Math.min(
+            params.sourceDuration > 0 ? params.sourceDuration : candidateStart + params.minLen,
+            candidateStart + params.minLen
+          );
+        }
+
+        const clampedOverlap = Math.max(
+          0,
+          Math.min(params.endSeconds, candidateEnd) - Math.max(params.startSeconds, candidateStart)
+        );
+        const clampedCoversPeak =
+          peakFloor === null ||
+          peakCeil === null ||
+          (candidateStart <= peakFloor && candidateEnd >= peakCeil);
+
+        if (clampedOverlap >= requiredOverlap && clampedCoversPeak) {
+          nextStart = candidateStart;
+          nextEnd = candidateEnd;
+        }
       }
     }
 
@@ -498,8 +552,9 @@ export async function autoEditFromCandidate(input: {
     ? await inspectLocalMediaFile(settings.ffmpegPath, resolvedInput).catch(() => ({
         isHdr: false,
         durationSeconds: video.durationSeconds,
+        audioStreamSpecifier: null as string | null,
       }))
-    : { isHdr: false, durationSeconds: video.durationSeconds };
+    : { isHdr: false, durationSeconds: video.durationSeconds, audioStreamSpecifier: null as string | null };
 
   const sourceDuration = Math.max(10, mediaInfo.durationSeconds || video.durationSeconds || input.endSeconds);
   const { minSeconds, maxSeconds } = parseCampaignLengthBounds(campaign.rules.map((r) => r.ruleText));
@@ -523,6 +578,7 @@ export async function autoEditFromCandidate(input: {
     sourcePath: resolvedInput,
     hasLocalFile,
     isHdr: Boolean(mediaInfo.isHdr),
+    audioStreamSpecifier: mediaInfo.audioStreamSpecifier,
     startSeconds: baseStart,
     endSeconds: baseEnd,
     sourceDuration,
@@ -599,8 +655,9 @@ export async function autoEditExistingClip(clipId: string): Promise<AutoEditResu
     ? await inspectLocalMediaFile(settings.ffmpegPath, resolvedInput).catch(() => ({
         isHdr: false,
         durationSeconds: existing.sourceDuration,
+        audioStreamSpecifier: null as string | null,
       }))
-    : { isHdr: false, durationSeconds: existing.sourceDuration };
+    : { isHdr: false, durationSeconds: existing.sourceDuration, audioStreamSpecifier: null as string | null };
 
   const sourceDuration = Math.max(10, mediaInfo.durationSeconds || existing.sourceDuration || existing.endSeconds);
   const { minSeconds, maxSeconds } = parseCampaignLengthBounds(
@@ -612,6 +669,7 @@ export async function autoEditExistingClip(clipId: string): Promise<AutoEditResu
     sourcePath: resolvedInput,
     hasLocalFile,
     isHdr: Boolean(mediaInfo.isHdr),
+    audioStreamSpecifier: mediaInfo.audioStreamSpecifier,
     startSeconds: existing.startSeconds,
     endSeconds: existing.endSeconds,
     sourceDuration,

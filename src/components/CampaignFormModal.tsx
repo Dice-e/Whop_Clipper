@@ -713,14 +713,14 @@ export function CampaignFormModal({
               <input
                 id="camp-required-text"
                 type="text"
-                maxLength={100}
+                maxLength={240}
                 value={requiredOverlayText}
                 onChange={(e) => setRequiredOverlayText(e.target.value)}
                 placeholder="Leave empty unless campaign requires permanent text (e.g. #ad or @brand)"
                 className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
               <p className="mt-1 text-[11px] text-slate-500">
-                Empty by default. Shown small and readable top-left for the entire clip without overlapping hooks or captions.
+                Empty by default. Shown centered below the top UI for the entire clip, wrapping across lines without overlapping hooks or captions.
               </p>
             </div>
 

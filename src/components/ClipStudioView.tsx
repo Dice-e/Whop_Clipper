@@ -26,13 +26,11 @@ import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } f
 import {
   autoEditCandidateApi,
   autoEditClipApi,
-  cancelAutoFindJobApi,
   createClipApi,
   deleteClipApi,
   deleteSourceVideoApi,
   downloadFootageApi,
   exportClipApi,
-  fetchAutoFindJobApi,
   fetchClips,
   fetchLocalSettings,
   fetchSourceVideos,
@@ -41,7 +39,6 @@ import {
   getVideoStreamUrl,
   importSourceVideoApi,
   runFinalCheckApi,
-  startAutoFindJobApi,
   suggestKeyMomentApi,
   toggleClipRuleApi,
   transcribeSourceVideoApi,
@@ -70,6 +67,17 @@ interface ClipStudioViewProps {
   onWorkspaceChanged: () => Promise<void>;
   onCreateCampaign: () => void;
   onSendToPublishQueue?: (clip: Clip) => Promise<void>;
+  studioActiveVideoId: string | null;
+  onSelectStudioVideoId: (videoId: string | null) => void;
+  videoTypeOption: VideoTypeOption;
+  onVideoTypeOptionChange: (videoType: VideoTypeOption) => void;
+  autoFindJob: AutoFindJobStatus | null;
+  autoFindResultsByVideo: Record<string, AutoFindJobStatus>;
+  autoFindNotice: string | null;
+  autoFindError: string | null;
+  onClearAutoFindFeedback: () => void;
+  onStartAutoFind: (videoId: string, campaignId: string, videoType: VideoTypeOption) => Promise<void>;
+  onCancelAutoFind: () => Promise<void>;
 }
 
 function formatTime(seconds: number): string {
@@ -137,6 +145,17 @@ export function ClipStudioView({
   onWorkspaceChanged,
   onCreateCampaign,
   onSendToPublishQueue,
+  studioActiveVideoId,
+  onSelectStudioVideoId,
+  videoTypeOption,
+  onVideoTypeOptionChange,
+  autoFindJob,
+  autoFindResultsByVideo,
+  autoFindNotice,
+  autoFindError,
+  onClearAutoFindFeedback,
+  onStartAutoFind,
+  onCancelAutoFind,
 }: ClipStudioViewProps) {
   const [videos, setVideos] = useState<SourceVideo[]>([]);
   const [clips, setClips] = useState<Clip[]>([]);
@@ -157,13 +176,11 @@ export function ClipStudioView({
   const [videoBlobUrls, setVideoBlobUrls] = useState<Record<string, string>>({});
 
   // Active selection
-  const [activeVideoId, setActiveVideoId] = useState<string | null>(null);
+  const activeVideoId = studioActiveVideoId;
+  const setActiveVideoId = onSelectStudioVideoId;
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [transcribingId, setTranscribingId] = useState<string | null>(null);
-  const [autoFindingId, setAutoFindingId] = useState<string | null>(null);
-  const [videoTypeOption, setVideoTypeOption] = useState<VideoTypeOption>('auto');
-  const [autoFindJob, setAutoFindJob] = useState<AutoFindJobStatus | null>(null);
-  const [autoFindResultsByVideo, setAutoFindResultsByVideo] = useState<Record<string, AutoFindJobStatus>>({});
+  const autoFindingId = autoFindJob?.status === 'running' ? autoFindJob.videoId : null;
 
   // Clip editor draft state
   const [draftTitle, setDraftTitle] = useState('');
@@ -212,14 +229,16 @@ export function ClipStudioView({
       const [vidList, clipList] = await Promise.all([fetchSourceVideos(), fetchClips()]);
       setVideos(vidList);
       setClips(clipList);
-      setActiveVideoId((prev) => prev ?? vidList[0]?.id ?? null);
+      if (!studioActiveVideoId && vidList[0]?.id) {
+        onSelectStudioVideoId(vidList[0].id);
+      }
       setActiveClipId((prev) => prev ?? clipList[0]?.id ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load Clip Studio data.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [studioActiveVideoId, onSelectStudioVideoId]);
 
   useEffect(() => {
     loadStudioData();
@@ -445,39 +464,21 @@ export function ClipStudioView({
   }
 
   useEffect(() => {
-    if (!autoFindJob || autoFindJob.status !== 'running') return;
-    let active = true;
-    const timer = window.setInterval(async () => {
-      try {
-        const latest = await fetchAutoFindJobApi(autoFindJob.jobId);
-        if (!active) return;
-        setAutoFindJob(latest);
-        if (latest.status !== 'running') {
-          setAutoFindingId(null);
-          if (latest.status === 'completed') {
-            setAutoFindResultsByVideo((prev) => ({ ...prev, [latest.videoId]: latest }));
-            setActiveVideoId(latest.videoId);
-            setNotice(latest.notes || `Found top ${latest.candidates.length} candidates.`);
-            const refreshedVideos = await fetchSourceVideos().catch(() => null);
-            if (active && refreshedVideos) {
-              setVideos(refreshedVideos);
-            }
-          } else if (latest.status === 'cancelled') {
-            setNotice(latest.notes || 'Auto-Find Clips cancelled.');
-          } else if (latest.status === 'error') {
-            setError(latest.error || latest.notes || 'Auto-Find Clips failed.');
-          }
-        }
-      } catch {
-        // ignore transient poll error
-      }
-    }, 650);
+    if (autoFindNotice) {
+      setNotice(autoFindNotice);
+      fetchSourceVideos()
+        .then((refreshed) => setVideos(refreshed))
+        .catch(() => {});
+      onClearAutoFindFeedback();
+    }
+  }, [autoFindNotice, onClearAutoFindFeedback]);
 
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [autoFindJob]);
+  useEffect(() => {
+    if (autoFindError) {
+      setError(autoFindError);
+      onClearAutoFindFeedback();
+    }
+  }, [autoFindError, onClearAutoFindFeedback]);
 
   async function handleAutoFindClips(video: SourceVideo) {
     setError(null);
@@ -488,13 +489,9 @@ export function ClipStudioView({
       return;
     }
 
-    setAutoFindingId(video.id);
-    setActiveVideoId(video.id);
     try {
-      const job = await startAutoFindJobApi(video.id, targetCampaignId, videoTypeOption);
-      setAutoFindJob(job);
+      await onStartAutoFind(video.id, targetCampaignId, videoTypeOption);
     } catch (err) {
-      setAutoFindingId(null);
       setError(err instanceof Error ? err.message : 'Auto-Find Clips failed.');
     }
   }
@@ -502,10 +499,7 @@ export function ClipStudioView({
   async function handleCancelAutoFind() {
     if (!autoFindJob || autoFindJob.status !== 'running') return;
     try {
-      const cancelled = await cancelAutoFindJobApi(autoFindJob.jobId);
-      setAutoFindJob(cancelled);
-      setAutoFindingId(null);
-      setNotice(cancelled.notes || 'Auto-Find Clips cancelled.');
+      await onCancelAutoFind();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to cancel Auto-Find Clips.');
     }
@@ -1046,7 +1040,7 @@ export function ClipStudioView({
                   id="video-type-select"
                   value={videoTypeOption}
                   disabled={autoFindingId !== null}
-                  onChange={(e) => setVideoTypeOption(e.target.value as VideoTypeOption)}
+                  onChange={(e) => onVideoTypeOptionChange(e.target.value as VideoTypeOption)}
                   className="rounded border border-slate-700 bg-[#0B0F17] px-2 py-1 text-[11px] font-medium text-slate-200 focus:border-blue-500 focus:outline-none"
                 >
                   <option value="auto">Auto</option>
@@ -1581,20 +1575,26 @@ export function ClipStudioView({
                         </div>
                       )}
 
-                      {/* Live Required Campaign Text (whole clip, top-left clear of logo, hook banner & captions) */}
-                      {activeClipCampaign?.requiredOverlayText?.trim() && (
-                        <div className="pointer-events-none absolute top-2.5 left-2.5 max-w-[58%] rounded bg-black/75 border border-white/10 px-2 py-0.5 text-[10px] font-semibold text-white/95 leading-tight shadow">
-                          {activeClipCampaign.requiredOverlayText}
-                        </div>
-                      )}
-
-                      {/* Live On-Screen Hook Banner (visible when paused or during first 4.5s) */}
-                      {draftHookText.trim() && (!isPlaying || playheadSeconds - parsedStart <= 4.5) && (
-                        <div className="pointer-events-none absolute top-10 inset-x-3 flex justify-center text-center">
-                          <span className="rounded-md bg-black/85 border border-white/15 px-3 py-1.5 text-xs font-extrabold text-white leading-snug shadow-md">
-                            {draftHookText}
+                      {/* Live Required Campaign Text (y=170 centered) & Hook Banner stacked cleanly below without overlapping */}
+                      {activeClipCampaign?.requiredOverlayText?.trim() ? (
+                        <div className="pointer-events-none absolute top-[8.9%] inset-x-3 flex flex-col items-center gap-1.5 text-center">
+                          <span className="max-w-[92%] rounded bg-black/75 border border-white/15 px-2.5 py-1 text-[10px] font-semibold text-white/95 leading-snug break-words shadow">
+                            {activeClipCampaign.requiredOverlayText.trim()}
                           </span>
+                          {draftHookText.trim() && (!isPlaying || playheadSeconds - parsedStart <= 4.5) && (
+                            <span className="max-w-[94%] rounded-md bg-black/85 border border-white/15 px-3 py-1.5 text-xs font-extrabold text-white leading-snug break-words shadow-md">
+                              {draftHookText}
+                            </span>
+                          )}
                         </div>
+                      ) : (
+                        draftHookText.trim() && (!isPlaying || playheadSeconds - parsedStart <= 4.5) && (
+                          <div className="pointer-events-none absolute top-[8.6%] inset-x-3 flex justify-center text-center">
+                            <span className="max-w-[94%] rounded-md bg-black/85 border border-white/15 px-3 py-1.5 text-xs font-extrabold text-white leading-snug break-words shadow-md">
+                              {draftHookText}
+                            </span>
+                          </div>
+                        )
                       )}
 
                       {/* Live Key Moment Zoom Center Crosshair */}

@@ -43,7 +43,12 @@ import {
 } from './server/db.ts';
 import { runScopedAppAssistant } from './server/integrations/appAssistant.ts';
 import { autoEditExistingClip, autoEditFromCandidate } from './server/integrations/autoEditService.ts';
-import { cancelAutoFindJob, getAutoFindJob, startAutoFindJob } from './server/integrations/autoFindService.ts';
+import {
+  cancelAutoFindJob,
+  getAutoFindJob,
+  listAutoFindJobs,
+  startAutoFindJob,
+} from './server/integrations/autoFindService.ts';
 import { parseCampaignBrief } from './server/integrations/campaignParser.ts';
 import { runPostExportFinalCheck } from './server/integrations/finalCheckService.ts';
 import { suggestKeyMomentForClip } from './server/integrations/keyMomentService.ts';
@@ -433,6 +438,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start Auto-Find Clips.' });
     }
+  });
+
+  app.get('/api/videos/auto-find/jobs', (_req, res) => {
+    res.json({ jobs: listAutoFindJobs() });
   });
 
   app.get('/api/videos/auto-find/jobs/:jobId', (req, res) => {

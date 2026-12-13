@@ -183,26 +183,42 @@ function wrapHookTextForBanner(raw: string): string {
 }
 
 function wrapRequiredOverlayText(raw: string): string {
-  const clean = raw.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100);
+  const clean = raw.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
   if (!clean) return '';
+  const maxPerLine = 28;
   const words = clean.split(' ');
   const lines: string[] = [];
   let current = '';
+
+  const pushChunkedWord = (word: string) => {
+    for (let i = 0; i < word.length; i += maxPerLine) {
+      lines.push(word.slice(i, i + maxPerLine));
+    }
+  };
+
   for (const word of words) {
     if (!current) {
-      current = word;
-    } else if (`${current} ${word}`.length <= 26) {
+      if (word.length > maxPerLine) {
+        pushChunkedWord(word);
+      } else {
+        current = word;
+      }
+    } else if (`${current} ${word}`.length <= maxPerLine) {
       current = `${current} ${word}`;
     } else {
       lines.push(current);
-      current = word;
+      if (word.length > maxPerLine) {
+        pushChunkedWord(word);
+        current = '';
+      } else {
+        current = word;
+      }
     }
-    if (lines.length === 2) break;
   }
-  if (current && lines.length < 2) {
+  if (current) {
     lines.push(current);
   }
-  return lines.slice(0, 2).join('\n');
+  return lines.join('\n');
 }
 
 function escapeFfmpegFilterPath(filePath: string): string {
@@ -769,15 +785,8 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     const resolvedDrawtextFont = wrappedHook || wrappedRequiredText ? resolveDrawtextFontFile() : '';
     const escapedFontPath = resolvedDrawtextFont ? escapeFfmpegFilterPath(resolvedDrawtextFont) : '';
 
-    if (wrappedHook) {
-      const hookTextPath = resolveInsideDir(settings.outputDir, `${baseName}.hook.txt`);
-      fs.writeFileSync(hookTextPath, wrappedHook, 'utf8');
-      tempFilesToCleanup.push(hookTextPath);
-      const escapedHookPath = escapeFfmpegFilterPath(hookTextPath);
-      postFilters.push(
-        `drawtext=fontfile='${escapedFontPath}':textfile='${escapedHookPath}':expansion=none:fontcolor=white:fontsize=54:line_spacing=10:box=1:boxcolor=black@0.82:boxborderw=24:x=(w-text_w)/2:y=165:enable='between(t,0,4.5)'`
-      );
-    }
+    const requiredTextLineCount = wrappedRequiredText ? wrappedRequiredText.split('\n').length : 0;
+    const hookBannerY = requiredTextLineCount > 0 ? 170 + requiredTextLineCount * 54 + 48 : 165;
 
     if (wrappedRequiredText) {
       const reqTextPath = resolveInsideDir(settings.outputDir, `${baseName}.reqtext.txt`);
@@ -785,7 +794,17 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       tempFilesToCleanup.push(reqTextPath);
       const escapedReqPath = escapeFfmpegFilterPath(reqTextPath);
       postFilters.push(
-        `drawtext=fontfile='${escapedFontPath}':textfile='${escapedReqPath}':expansion=none:fontcolor=white@0.95:fontsize=28:line_spacing=6:box=1:boxcolor=black@0.62:boxborderw=10:x=44:y=56`
+        `drawtext=fontfile='${escapedFontPath}':textfile='${escapedReqPath}':expansion=none:fontcolor=white@0.96:fontsize=44:line_spacing=8:box=1:boxcolor=black@0.72:boxborderw=14:x=(w-text_w)/2:y=170`
+      );
+    }
+
+    if (wrappedHook) {
+      const hookTextPath = resolveInsideDir(settings.outputDir, `${baseName}.hook.txt`);
+      fs.writeFileSync(hookTextPath, wrappedHook, 'utf8');
+      tempFilesToCleanup.push(hookTextPath);
+      const escapedHookPath = escapeFfmpegFilterPath(hookTextPath);
+      postFilters.push(
+        `drawtext=fontfile='${escapedFontPath}':textfile='${escapedHookPath}':expansion=none:fontcolor=white:fontsize=54:line_spacing=10:box=1:boxcolor=black@0.82:boxborderw=24:x=(w-text_w)/2:y=${hookBannerY}:enable='between(t,0,4.5)'`
       );
     }
 

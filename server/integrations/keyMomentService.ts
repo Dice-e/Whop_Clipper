@@ -16,7 +16,7 @@ import {
   checkOllamaVisionSupport,
 } from './ollamaAi.ts';
 
-async function findLoudestTimestampInRange(
+export async function findLoudestTimestampInRange(
   ffmpegPath: string,
   inputPath: string,
   audioStreamSpecifier: string,
