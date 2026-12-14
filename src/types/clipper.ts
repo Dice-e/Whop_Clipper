@@ -45,6 +45,11 @@ export interface CampaignMaterialInput {
   notes?: string;
 }
 
+export interface TranscriptCorrectionEntry {
+  heard: string;
+  correct: string;
+}
+
 export interface Campaign {
   id: string;
   name: string;
@@ -55,6 +60,8 @@ export interface Campaign {
   deadline: string;
   sourceFootageLink: string;
   requiredOverlayText: string;
+  termsJargon?: string;
+  correctionsDictionary?: TranscriptCorrectionEntry[];
   status: CampaignStatus;
   rules: CampaignRule[];
   materials: CampaignMaterial[];
@@ -76,6 +83,8 @@ export interface CampaignInput {
   deadline: string;
   sourceFootageLink: string;
   requiredOverlayText?: string;
+  termsJargon?: string;
+  correctionsDictionary?: TranscriptCorrectionEntry[];
   status: CampaignStatus;
   rules: CampaignRuleInput[];
   materials?: CampaignMaterialInput[];
@@ -103,6 +112,7 @@ export interface LocalSettingsPublic {
   whisperCommand: string;
   whisperModel: WhisperModelSize;
   whisperDevice: WhisperDevice;
+  whisperCacheDir?: string;
   outputDir: string;
   hasWhopApiKey: boolean;
   whopApiKeyPreview: string;
@@ -137,6 +147,7 @@ export interface TranscriptWordTiming {
   word: string;
   start: number;
   end: number;
+  probability?: number;
 }
 
 export interface TranscriptSegmentSuggestion {
@@ -145,7 +156,7 @@ export interface TranscriptSegmentSuggestion {
   endSeconds: number;
   title: string;
   transcript: string;
-  confidence: number;
+  confidence: number | null;
   words?: TranscriptWordTiming[];
 }
 
@@ -178,6 +189,7 @@ export interface SourceVideo {
   fps: number;
   segments: TranscriptSegmentSuggestion[];
   transcribedDevice: string;
+  termsJargon?: string;
   adapterMode: 'mock' | 'local';
   createdAt: string;
 }
@@ -215,6 +227,7 @@ export interface Clip {
   captionStyle: CaptionStyle;
   captionsEnabled: boolean;
   cropFocus: CropFocus;
+  cropFocusX?: number;
   trimSilence: boolean;
   hookText: string;
   postCaption: string;
@@ -249,6 +262,7 @@ export interface ClipCreateInput {
   captionStyle?: CaptionStyle;
   captionsEnabled?: boolean;
   cropFocus?: CropFocus;
+  cropFocusX?: number;
   trimSilence?: boolean;
   hookText?: string;
   postCaption?: string;
@@ -272,6 +286,7 @@ export interface ClipUpdateInput {
   captionStyle?: CaptionStyle;
   captionsEnabled?: boolean;
   cropFocus?: CropFocus;
+  cropFocusX?: number;
   trimSilence?: boolean;
   hookText?: string;
   postCaption?: string;
@@ -300,14 +315,17 @@ export type ResolvedVideoType = 'sports' | 'talking' | 'gaming' | 'other';
 
 export interface AutoFindCandidate {
   id: string;
+  title?: string;
   startSeconds: number;
   endSeconds: number;
   score: number;
+  scoreIsEstimated?: boolean;
   reason: string;
   hook: string;
   transcriptText: string;
   loudnessDb: number | null;
   source: 'loudness' | 'transcript' | 'sampled';
+  selectionNotes?: string[];
 }
 
 export interface AutoFindJobStatus {
@@ -363,11 +381,62 @@ export interface FinalCheckWarning {
   timestampSeconds?: number;
 }
 
+export interface Layer1CheckItem {
+  id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'info';
+  detail: string;
+}
+
 export interface FinalCheckResult {
   checked: boolean;
   usedVision: boolean;
   modelUsed: string;
+  layer1Passed?: boolean;
+  layer1Checks?: Layer1CheckItem[];
+  layer2Status?: 'ran' | 'skipped_offline' | 'skipped_no_vision' | 'skipped_preview' | 'error';
   warnings: FinalCheckWarning[];
+  notes: string;
+}
+
+export interface BoundarySnapResult {
+  startSeconds: number;
+  endSeconds: number;
+  trimmedLeadingBlackSeconds: number;
+  trimmedTrailingBlackSeconds: number;
+  notes: string[];
+}
+
+export interface FramingPreviewFrame {
+  label: string;
+  timestampSeconds: number;
+  imageDataUrl: string | null;
+  sampleCaption: string;
+}
+
+export interface FramingPreviewResult {
+  cropFocusX: number;
+  cropFocus: CropFocus;
+  frames: FramingPreviewFrame[];
+  warnings: string[];
+  notes: string;
+}
+
+export interface SilenceTrimRemoval {
+  startSeconds: number;
+  endSeconds: number;
+  savedSeconds: number;
+}
+
+export interface SilenceTrimPreviewResult {
+  removals: SilenceTrimRemoval[];
+  totalRemovedSeconds: number;
+  originalDurationSeconds: number;
+  trimmedDurationSeconds: number;
+  percentRemoved: number;
+  estimatedWpmAfter: number;
+  shouldWarn: boolean;
+  warningReasons: string[];
   notes: string;
 }
 
@@ -439,6 +508,7 @@ export interface ExportManifest {
   sourceEndSeconds: number;
   exportedDurationSeconds: number;
   cropFocus: CropFocus;
+  cropFocusX?: number;
   layoutMode: VideoLayoutMode;
   captionStyle: CaptionStyle;
   captionsEnabled: boolean;

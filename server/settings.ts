@@ -5,7 +5,7 @@ import type {
   WhisperDevice,
   WhisperModelSize,
 } from '../src/types/clipper.ts';
-import { getDataDir, getDbPath, getDefaultOutputDir, getSettingsPath } from './paths.ts';
+import { getDataDir, getDbPath, getDefaultOutputDir, getSettingsPath, getWhisperCacheDir } from './paths.ts';
 import { validateToolExecutablePath } from './security.ts';
 
 interface StoredLocalSettings {
@@ -54,7 +54,7 @@ function getDefaultStoredSettings(): StoredLocalSettings {
     ffmpegPath: process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg',
     ytdlpPath: process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp',
     whisperCommand: process.platform === 'win32' ? 'python -m faster_whisper' : 'python3 -m faster_whisper',
-    whisperModel: 'medium',
+    whisperModel: 'small',
     whisperDevice: 'auto',
     outputDir: getDefaultOutputDir(),
     whopApiKey: '',
@@ -141,6 +141,7 @@ export function getPublicLocalSettings(): LocalSettingsPublic {
     whisperCommand: stored.whisperCommand,
     whisperModel: stored.whisperModel,
     whisperDevice: stored.whisperDevice,
+    whisperCacheDir: getWhisperCacheDir(),
     outputDir: stored.outputDir,
     hasWhopApiKey: hasKey,
     whopApiKeyPreview: maskKey(stored.whopApiKey),

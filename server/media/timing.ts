@@ -85,7 +85,8 @@ export function parseKeepRanges(
   log: string,
   duration: number,
   fps: number,
-  padding = 0.1
+  padding = 0.15,
+  minSaveSeconds = 0.4
 ): KeepRange[] {
   const starts = [...log.matchAll(/silence_start:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]));
   const ends = [...log.matchAll(/silence_end:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]));
@@ -97,7 +98,7 @@ export function parseKeepRanges(
     const silenceEnd = ends[i] ?? duration;
     const cutFrom = silenceStart <= 0.05 ? 0 : snap(silenceStart + padding);
     const cutTo = silenceEnd >= duration - 0.05 ? snap(duration) : snap(silenceEnd - padding);
-    if (cutTo <= cutFrom) return;
+    if (cutTo - cutFrom < minSaveSeconds) return;
     if (cutFrom > cursor) keeps.push({ start: cursor, end: cutFrom });
     cursor = cutTo;
   });

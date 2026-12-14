@@ -8,6 +8,7 @@ import type {
   TranscriptWordTiming,
   TranscriptionPreviewResult,
   VideoLayoutMode,
+  VideoTypeOption,
   VideoZoomMode,
   WhisperDevice,
   WhisperModelSize,
@@ -31,6 +32,7 @@ export interface ExportVerticalClipOptions {
   /** Whisper word timings of the source video, in source seconds. */
   words?: TranscriptWordTiming[];
   cropFocus?: CropFocus;
+  cropFocusX?: number;
   trimSilence?: boolean;
   hookText?: string;
   requiredOverlayText?: string;
@@ -69,6 +71,9 @@ export interface TranscribeOptions {
   preferredDevice: WhisperDevice;
   durationHintSeconds?: number;
   terms?: string[];
+  termsJargon?: string;
+  videoType?: VideoTypeOption;
+  cacheDir?: string;
 }
 
 export interface TranscriberAdapter {

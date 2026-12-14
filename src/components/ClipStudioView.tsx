@@ -7,6 +7,7 @@ import {
   Clock,
   Copy,
   Download,
+  Eye,
   FileVideo,
   FolderPlus,
   Layers,
@@ -16,6 +17,8 @@ import {
   Play,
   Plus,
   Scissors,
+  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Stamp,
   StopCircle,
@@ -43,11 +46,16 @@ import {
   getLocalFilePath,
   getVideoStreamUrl,
   importSourceVideoApi,
+  previewClipFramingApi,
+  previewClipSilenceApi,
   runFinalCheckApi,
+  snapBoundaryApi,
   suggestKeyMomentApi,
   toggleClipRuleApi,
   transcribeSourceVideoApi,
+  updateCampaignApi,
   updateClipApi,
+  updateSourceVideoTermsApi,
 } from '../api/client';
 import type {
   AutoFindCandidate,
@@ -58,11 +66,14 @@ import type {
   CropFocus,
   FinalCheckResult,
   FinalCheckWarningCode,
+  FramingPreviewResult,
   KeyMomentSlowMo,
   KeyMomentSuggestion,
   PostingPackResult,
+  SilenceTrimPreviewResult,
   SourceVideo,
   TranscriptSegmentSuggestion,
+  TranscriptWordTiming,
   VideoLayoutMode,
   VideoTypeOption,
   VideoZoomMode,
@@ -225,6 +236,7 @@ export function ClipStudioView({
   const [draftCaptionStyle, setDraftCaptionStyle] = useState<CaptionStyle>('bold-bottom');
   const [draftCaptionsEnabled, setDraftCaptionsEnabled] = useState(true);
   const [draftCropFocus, setDraftCropFocus] = useState<CropFocus>('center');
+  const [draftCropFocusX, setDraftCropFocusX] = useState<number>(0.5);
   const [draftTrimSilence, setDraftTrimSilence] = useState(false);
   const [draftHookText, setDraftHookText] = useState('');
   const [draftPostCaption, setDraftPostCaption] = useState('');
@@ -251,6 +263,26 @@ export function ClipStudioView({
   const [draftingHooks, setDraftingHooks] = useState(false);
   const [hookSuggestions, setHookSuggestions] = useState<string[]>([]);
   const [hookModelNote, setHookModelNote] = useState<string | null>(null);
+
+  // Phases 2-4 Studio state: Jargon hints, Clip Plan edits, Framing preview, Silence preview, Proofreader
+  const [videoTermsById, setVideoTermsById] = useState<Record<string, string>>({});
+  const [savingTermsId, setSavingTermsId] = useState<string | null>(null);
+  const [candidateEditsById, setCandidateEditsById] = useState<
+    Record<string, { title?: string; startSeconds?: number; endSeconds?: number }>
+  >({});
+  const [snappingCandidateId, setSnappingCandidateId] = useState<string | null>(null);
+  const [showSafeZoneOverlay, setShowSafeZoneOverlay] = useState(false);
+  const [framingPreview, setFramingPreview] = useState<FramingPreviewResult | null>(null);
+  const [loadingFramingPreview, setLoadingFramingPreview] = useState(false);
+  const [silencePreview, setSilencePreview] = useState<SilenceTrimPreviewResult | null>(null);
+  const [loadingSilencePreview, setLoadingSilencePreview] = useState(false);
+  const [activeFixToken, setActiveFixToken] = useState<{
+    wordIndex: number;
+    originalWord: string;
+    probability?: number;
+  } | null>(null);
+  const [replacementWordInput, setReplacementWordInput] = useState('');
+  const [savingDictionaryFix, setSavingDictionaryFix] = useState(false);
 
   // Batch multi-clip & Posting Pack state
   const [selectedCandidateIds, setSelectedCandidateIds] = useState<Record<string, boolean>>({});
@@ -339,6 +371,15 @@ export function ClipStudioView({
     setDraftCaptionStyle(activeClip.captionStyle);
     setDraftCaptionsEnabled(activeClip.captionsEnabled);
     setDraftCropFocus(activeClip.cropFocus);
+    setDraftCropFocusX(
+      typeof activeClip.cropFocusX === 'number' && Number.isFinite(activeClip.cropFocusX)
+        ? activeClip.cropFocusX
+        : activeClip.cropFocus === 'left'
+          ? 0
+          : activeClip.cropFocus === 'right'
+            ? 1
+            : 0.5
+    );
     setDraftTrimSilence(activeClip.trimSilence);
     setDraftHookText(activeClip.hookText || '');
     setDraftPostCaption(activeClip.postCaption || '');
@@ -371,6 +412,10 @@ export function ClipStudioView({
     setDraftZoomCenterX(Number.isFinite(activeClip.zoomCenterX) ? activeClip.zoomCenterX : 0.5);
     setDraftZoomCenterY(Number.isFinite(activeClip.zoomCenterY) ? activeClip.zoomCenterY : 0.5);
     setKmSuggestion(null);
+    setFramingPreview(null);
+    setSilencePreview(null);
+    setActiveFixToken(null);
+    setReplacementWordInput('');
     setPlayheadSeconds(activeClip.startSeconds);
     setIsPlaying(false);
     setConfirmDeleteClipId(null);
@@ -504,12 +549,39 @@ export function ClipStudioView({
     setNotice(`Attached "${file.name}" for live 9:16 preview playback.`);
   }
 
+  function getVideoTermsValue(video: SourceVideo): string {
+    if (Object.prototype.hasOwnProperty.call(videoTermsById, video.id)) {
+      return videoTermsById[video.id];
+    }
+    const camp = campaigns.find((c) => c.id === (video.campaignId || selectedCampaignId));
+    return video.termsJargon || camp?.termsJargon || '';
+  }
+
+  async function handleSaveVideoTerms(video: SourceVideo) {
+    const terms = getVideoTermsValue(video).trim();
+    setSavingTermsId(video.id);
+    setError(null);
+    try {
+      const updated = await updateSourceVideoTermsApi(video.id, terms);
+      setVideos((prev) => prev.map((v) => (v.id === updated.id ? updated : v)));
+      setNotice(`Saved transcription jargon hints for "${updated.fileName}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save video terms.');
+    } finally {
+      setSavingTermsId(null);
+    }
+  }
+
   async function handleTranscribe(video: SourceVideo) {
     setError(null);
     setNotice(null);
     setTranscribingId(video.id);
     try {
-      const { video: updatedVideo, transcription } = await transcribeSourceVideoApi(video.id);
+      const termsJargon = getVideoTermsValue(video).trim();
+      const { video: updatedVideo, transcription } = await transcribeSourceVideoApi(video.id, {
+        termsJargon,
+        videoType: videoTypeOption,
+      });
       setVideos((prev) => prev.map((v) => (v.id === updatedVideo.id ? updatedVideo : v)));
       setActiveVideoId(updatedVideo.id);
       setNotice(
@@ -577,7 +649,79 @@ export function ClipStudioView({
     }
   }
 
-  async function handleCreateClipFromCandidate(video: SourceVideo, candidate: AutoFindCandidate) {
+  function getEffectiveCandidate(cand: AutoFindCandidate): AutoFindCandidate {
+    const edit = candidateEditsById[cand.id];
+    if (!edit) return cand;
+    return {
+      ...cand,
+      title: edit.title !== undefined ? edit.title : cand.title || cand.hook,
+      hook: edit.title !== undefined ? edit.title : cand.hook,
+      startSeconds: edit.startSeconds !== undefined ? edit.startSeconds : cand.startSeconds,
+      endSeconds: edit.endSeconds !== undefined ? edit.endSeconds : cand.endSeconds,
+    };
+  }
+
+  function updateCandidateEdit(
+    cand: AutoFindCandidate,
+    patch: { title?: string; startSeconds?: number; endSeconds?: number },
+    sourceDuration: number
+  ) {
+    setCandidateEditsById((prev) => {
+      const cur = prev[cand.id] || {};
+      const nextStart =
+        patch.startSeconds !== undefined
+          ? Math.max(0, Math.min(Math.max(1, sourceDuration - 1), Math.round(patch.startSeconds * 10) / 10))
+          : cur.startSeconds ?? cand.startSeconds;
+      const rawEnd =
+        patch.endSeconds !== undefined
+          ? patch.endSeconds
+          : cur.endSeconds ?? cand.endSeconds;
+      const nextEnd = Math.min(
+        Math.max(sourceDuration || 600, nextStart + 1),
+        Math.max(nextStart + 1, Math.round(rawEnd * 10) / 10)
+      );
+      return {
+        ...prev,
+        [cand.id]: {
+          ...cur,
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+          startSeconds: nextStart,
+          endSeconds: nextEnd,
+        },
+      };
+    });
+  }
+
+  async function handleSnapCandidateBounds(video: SourceVideo, rawCand: AutoFindCandidate) {
+    const cand = getEffectiveCandidate(rawCand);
+    setSnappingCandidateId(cand.id);
+    setError(null);
+    try {
+      const snapped = await snapBoundaryApi({
+        videoId: video.id,
+        startSeconds: cand.startSeconds,
+        endSeconds: cand.endSeconds,
+        sourceDuration: video.durationSeconds,
+      });
+      updateCandidateEdit(
+        rawCand,
+        { startSeconds: snapped.startSeconds, endSeconds: snapped.endSeconds },
+        video.durationSeconds
+      );
+      setNotice(
+        snapped.notes.length > 0
+          ? `Snapped bounds (${formatTime(snapped.startSeconds)} → ${formatTime(snapped.endSeconds)}): ${snapped.notes[0]}`
+          : `Snapped bounds to ${formatTime(snapped.startSeconds)} → ${formatTime(snapped.endSeconds)}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to snap clip boundaries.');
+    } finally {
+      setSnappingCandidateId(null);
+    }
+  }
+
+  async function handleCreateClipFromCandidate(video: SourceVideo, rawCandidate: AutoFindCandidate) {
+    const candidate = getEffectiveCandidate(rawCandidate);
     setError(null);
     setNotice(null);
     const targetCampaignId = selectedCampaignId || video.campaignId || campaigns[0]?.id;
@@ -591,7 +735,7 @@ export function ClipStudioView({
       const created = await createClipApi({
         campaignId: targetCampaignId,
         sourceVideoId: video.id,
-        title: candidate.hook || `${video.fileName.replace(/\.[^.]+$/, '')} — Moment`,
+        title: candidate.title || candidate.hook || `${video.fileName.replace(/\.[^.]+$/, '')} — Moment`,
         sourceFileName: video.fileName,
         sourceFilePath: video.filePath,
         sourceDuration: video.durationSeconds,
@@ -601,6 +745,7 @@ export function ClipStudioView({
         captionStyle: 'bold-bottom',
         captionsEnabled: true,
         cropFocus: 'center',
+        cropFocusX: 0.5,
         trimSilence: false,
         hookText: '',
         zoomMode: 'none',
@@ -612,13 +757,14 @@ export function ClipStudioView({
       setClips((prev) => [created, ...prev]);
       setActiveClipId(created.id);
       await onWorkspaceChanged();
-      setNotice(`Created Clean Edit draft "${created.title}".`);
+      setNotice(`Approved & created Clean Edit draft "${created.title}".`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create clip draft.');
     }
   }
 
-  async function handleAutoEditCandidate(video: SourceVideo, candidate: AutoFindCandidate) {
+  async function handleAutoEditCandidate(video: SourceVideo, rawCandidate: AutoFindCandidate) {
+    const candidate = getEffectiveCandidate(rawCandidate);
     setError(null);
     setNotice(null);
     const targetCampaignId = selectedCampaignId || video.campaignId || campaigns[0]?.id;
@@ -637,7 +783,7 @@ export function ClipStudioView({
         endSeconds: candidate.endSeconds,
         hook: candidate.hook,
         transcriptText: candidate.transcriptText,
-        title: candidate.hook,
+        title: candidate.title || candidate.hook,
         videoType: resolvedType,
       });
       setClips((prev) => [result.clip, ...prev]);
@@ -716,7 +862,7 @@ export function ClipStudioView({
     try {
       const resolvedType = autoFindResultsByVideo[video.id]?.resolvedVideoType;
       for (let i = 0; i < candidatesToUse.length; i++) {
-        const cand = candidatesToUse[i];
+        const cand = getEffectiveCandidate(candidatesToUse[i]);
         setBatchCreateProgress(
           `${mode === 'auto-edit' ? 'Auto-Editing' : 'Creating'} ${i + 1}/${candidatesToUse.length}...`
         );
@@ -728,7 +874,7 @@ export function ClipStudioView({
             endSeconds: cand.endSeconds,
             hook: cand.hook,
             transcriptText: cand.transcriptText,
-            title: cand.hook,
+            title: cand.title || cand.hook,
             videoType: resolvedType,
           });
           createdList.push(res.clip);
@@ -737,7 +883,7 @@ export function ClipStudioView({
           const created = await createClipApi({
             campaignId: targetCampaignId,
             sourceVideoId: video.id,
-            title: cand.hook || `${video.fileName.replace(/\.[^.]+$/, '')} — Moment ${i + 1}`,
+            title: cand.title || cand.hook || `${video.fileName.replace(/\.[^.]+$/, '')} — Moment ${i + 1}`,
             sourceFileName: video.fileName,
             sourceFilePath: video.filePath,
             sourceDuration: video.durationSeconds,
@@ -747,6 +893,7 @@ export function ClipStudioView({
             captionStyle: 'bold-bottom',
             captionsEnabled: true,
             cropFocus: 'center',
+            cropFocusX: 0.5,
             trimSilence: false,
             hookText: '',
             zoomMode: 'none',
@@ -768,7 +915,7 @@ export function ClipStudioView({
         });
         await onWorkspaceChanged();
         setNotice(
-          `Created ${createdList.length} clips (${mode === 'auto-edit' ? 'Auto-Edited' : 'drafts'}). Select them in Clips below to batch export or build a Posting Pack.`
+          `Approved & created ${createdList.length} clips (${mode === 'auto-edit' ? 'Auto-Edited' : 'Clean Edit drafts'}). Select them in Clips below to batch export or build a Posting Pack.`
         );
       }
     } catch (err) {
@@ -928,6 +1075,7 @@ export function ClipStudioView({
       captionStyle: draftCaptionStyle,
       captionsEnabled: draftCaptionsEnabled,
       cropFocus: draftCropFocus,
+      cropFocusX: draftCropFocusX,
       trimSilence: draftTrimSilence,
       hookText: draftHookText.trim(),
       postCaption: draftPostCaption.trim(),
@@ -949,6 +1097,7 @@ export function ClipStudioView({
   function handleApplyCleanEditPreset() {
     setDraftLayoutMode('single');
     setDraftCropFocus('center');
+    setDraftCropFocusX(0.5);
     setDraftCaptionsEnabled(true);
     setDraftCaptionStyle('bold-bottom');
     setDraftTrimSilence(false);
@@ -961,8 +1110,111 @@ export function ClipStudioView({
     setDraftOverlayAssetPath(getRequiredLogoOverlayClientPath(activeClipCampaign));
     setDraftLoudnessNormalize(true);
     setNotice(
-      'Applied Clean Edit (recommended) preset: single 9:16, center crop, Bold Bottom captions, -14 LUFS loudness normalization, no zoom/slow-mo/hook/silence trimming.'
+      'Applied Clean Edit (recommended) preset: single 9:16, center crop, Bold Bottom captions, -14 LUFS loudness normalization, no extra effects.'
     );
+  }
+
+  async function handlePreviewFraming() {
+    if (!activeClip) return;
+    setLoadingFramingPreview(true);
+    setError(null);
+    try {
+      const startVal = Math.max(0, Number(draftStart) || 0);
+      const endVal = Math.max(startVal + 0.5, Number(draftEnd) || startVal + 1);
+      const preview = await previewClipFramingApi(activeClip.id, {
+        cropFocus: draftCropFocus,
+        cropFocusX: draftCropFocusX,
+        layoutMode: draftLayoutMode,
+        startSeconds: startVal,
+        endSeconds: endVal,
+        captionsEnabled: draftCaptionsEnabled,
+        captionStyle: draftCaptionStyle,
+        transcriptText: draftTranscript,
+      });
+      setFramingPreview(preview);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate 3-frame framing preview.');
+    } finally {
+      setLoadingFramingPreview(false);
+    }
+  }
+
+  async function handlePreviewSilence() {
+    if (!activeClip) return;
+    setLoadingSilencePreview(true);
+    setError(null);
+    try {
+      const startVal = Math.max(0, Number(draftStart) || 0);
+      const endVal = Math.max(startVal + 0.5, Number(draftEnd) || startVal + 1);
+      const preview = await previewClipSilenceApi(activeClip.id, {
+        startSeconds: startVal,
+        endSeconds: endVal,
+        transcriptText: draftTranscript,
+      });
+      setSilencePreview(preview);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to preview silence removals.');
+    } finally {
+      setLoadingSilencePreview(false);
+    }
+  }
+
+  async function handleApplyProofreadFix(saveToCampaign: boolean) {
+    if (!activeClip || !activeFixToken) return;
+    const replacement = replacementWordInput.trim();
+    if (!replacement) return;
+
+    const words = draftTranscript.trim().split(/\s+/).filter(Boolean);
+    if (activeFixToken.wordIndex >= 0 && activeFixToken.wordIndex < words.length) {
+      words[activeFixToken.wordIndex] = replacement;
+      setDraftTranscript(words.join(' '));
+    }
+
+    if (saveToCampaign && activeClipCampaign) {
+      const heardCleaned = activeFixToken.originalWord.replace(/^[^\w']+|[^\w']+$/g, '');
+      const correctCleaned = replacement.replace(/^[^\w']+|[^\w']+$/g, '');
+      if (heardCleaned && correctCleaned && heardCleaned.toLowerCase() !== correctCleaned.toLowerCase()) {
+        setSavingDictionaryFix(true);
+        try {
+          const currentDict = activeClipCampaign.correctionsDictionary ?? [];
+          const existingIdx = currentDict.findIndex(
+            (e) => e.heard.toLowerCase() === heardCleaned.toLowerCase()
+          );
+          const nextDict =
+            existingIdx >= 0
+              ? currentDict.map((e, i) => (i === existingIdx ? { heard: heardCleaned, correct: correctCleaned } : e))
+              : [...currentDict, { heard: heardCleaned, correct: correctCleaned }];
+
+          await updateCampaignApi(activeClipCampaign.id, {
+            name: activeClipCampaign.name,
+            link: activeClipCampaign.link,
+            payPer1kViews: activeClipCampaign.payPer1kViews,
+            budget: activeClipCampaign.budget,
+            allowedPlatforms: activeClipCampaign.allowedPlatforms,
+            deadline: activeClipCampaign.deadline,
+            sourceFootageLink: activeClipCampaign.sourceFootageLink,
+            requiredOverlayText: activeClipCampaign.requiredOverlayText,
+            termsJargon: activeClipCampaign.termsJargon,
+            correctionsDictionary: nextDict,
+            status: activeClipCampaign.status,
+            rules: activeClipCampaign.rules.map((r) => ({
+              id: r.id,
+              ruleText: r.ruleText,
+              isRequired: r.isRequired,
+            })),
+          });
+          await onWorkspaceChanged();
+          setNotice(`Fixed word and saved "${heardCleaned} → ${correctCleaned}" to campaign dictionary.`);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Updated clip transcript, but failed to save dictionary rule.');
+        } finally {
+          setSavingDictionaryFix(false);
+        }
+      }
+    }
+
+    setActiveFixToken(null);
+    setReplacementWordInput('');
   }
 
   async function handleSuggestKeyMoment() {
@@ -1188,6 +1440,57 @@ export function ClipStudioView({
   const liveCaptionSlice = draftCaptionsEnabled
     ? getCaptionSliceData(draftTranscript, playheadSeconds, parsedStart, parsedEnd)
     : { words: [], activeWordIndex: -1 };
+
+  // Proofreader: map overlapping source Whisper word timings (<60% probability flagged) onto current draftTranscript tokens
+  const proofreadTokens = useMemo(() => {
+    const tokens = draftTranscript.trim().split(/\s+/).filter(Boolean);
+    if (!activeClip) return [];
+    const sourceVid = videos.find((v) => v.id === activeClip.sourceVideoId) ?? activeVideo;
+    const timingWords: TranscriptWordTiming[] = [];
+    if (sourceVid) {
+      for (const seg of sourceVid.segments) {
+        if (!Array.isArray(seg.words)) continue;
+        for (const w of seg.words) {
+          if (w.end >= parsedStart - 0.5 && w.start <= parsedEnd + 0.5) {
+            timingWords.push(w);
+          }
+        }
+      }
+    }
+
+    return tokens.map((token, idx) => {
+      const cleaned = token.toLowerCase().replace(/[^\w']/g, '');
+      const timing =
+        timingWords[idx] && timingWords[idx].word.toLowerCase().replace(/[^\w']/g, '') === cleaned
+          ? timingWords[idx]
+          : timingWords.find(
+              (w) =>
+                w.probability !== undefined &&
+                w.probability < 0.6 &&
+                w.word.toLowerCase().replace(/[^\w']/g, '') === cleaned
+            );
+      const prob = timing?.probability;
+      const isLowConfidence = typeof prob === 'number' && prob < 0.6;
+      return {
+        wordIndex: idx,
+        text: token,
+        probability: prob,
+        isLowConfidence,
+      };
+    });
+  }, [draftTranscript, activeClip, activeVideo, videos, parsedStart, parsedEnd]);
+
+  const lowConfidenceCount = useMemo(
+    () => proofreadTokens.filter((t) => t.isLowConfidence).length,
+    [proofreadTokens]
+  );
+
+  const activeClipResolvedType = useMemo(() => {
+    if (activeClip?.sourceVideoId && autoFindResultsByVideo[activeClip.sourceVideoId]?.resolvedVideoType) {
+      return autoFindResultsByVideo[activeClip.sourceVideoId].resolvedVideoType;
+    }
+    return videoTypeOption === 'auto' ? undefined : videoTypeOption;
+  }, [activeClip, autoFindResultsByVideo, videoTypeOption]);
 
   // Live zoom scale synced to playheadSeconds & zoomCenterX/Y
   const previewScale = useMemo(() => {
@@ -1505,13 +1808,39 @@ export function ClipStudioView({
                           <span>Manual Clip</span>
                         </button>
                       </div>
+                      {/* Per-Video Names & Jargon Hints */}
+                      {isActive && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="flex items-center gap-1.5 pt-1"
+                        >
+                          <input
+                            type="text"
+                            value={getVideoTermsValue(vid)}
+                            onChange={(e) =>
+                              setVideoTermsById((prev) => ({ ...prev, [vid.id]: e.target.value }))
+                            }
+                            placeholder="Names & jargon hints (e.g. Chalamet, Arrakis, Whop)"
+                            aria-label={`Names and jargon hints for ${vid.fileName}`}
+                            className="flex-1 min-w-0 rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={savingTermsId === vid.id}
+                            onClick={() => handleSaveVideoTerms(vid)}
+                            className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {savingTermsId === vid.id ? 'Saving...' : 'Save Hints'}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
             )}
 
-            {/* Top 10 Auto-Find Candidates for Active Video */}
+            {/* Top 10 Auto-Find Candidates — Editable Clip Plan Approval */}
             {activeVideo &&
               autoFindResultsByVideo[activeVideo.id] &&
               autoFindResultsByVideo[activeVideo.id].candidates.length > 0 && (() => {
@@ -1521,7 +1850,7 @@ export function ClipStudioView({
                   <div className="border-t border-slate-800 bg-[#0B0F17] p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
                       <span className="font-medium text-slate-200">
-                        Top {cands.length} Auto-Find Moments ({autoFindResultsByVideo[activeVideo.id].resolvedVideoType})
+                        Clip Plan Review · {cands.length} Candidates ({autoFindResultsByVideo[activeVideo.id].resolvedVideoType})
                       </span>
                       <span className="text-[11px] text-slate-400">
                         {autoFindResultsByVideo[activeVideo.id].usedVision
@@ -1530,7 +1859,7 @@ export function ClipStudioView({
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-400">
-                      {autoFindResultsByVideo[activeVideo.id].notes}
+                      {autoFindResultsByVideo[activeVideo.id].notes} Adjust title or boundaries, then approve selected candidates to create Clean Edit drafts.
                     </p>
 
                     {/* Multi-Clip Batch Plan Controls */}
@@ -1577,11 +1906,11 @@ export function ClipStudioView({
                           type="button"
                           disabled={batchCreatingMode !== null || selectedCands.length === 0}
                           onClick={() => handleBatchCreateFromCandidates(activeVideo, selectedCands, 'draft')}
-                          className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-45 whitespace-nowrap"
+                          className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-45 whitespace-nowrap"
                         >
                           {batchCreatingMode === 'draft' && batchCreateProgress
                             ? batchCreateProgress
-                            : `Add ${selectedCands.length || 0} Drafts`}
+                            : `Approve & Create Selected (${selectedCands.length || 0})`}
                         </button>
                         <button
                           type="button"
@@ -1593,15 +1922,17 @@ export function ClipStudioView({
                           <span>
                             {batchCreatingMode === 'auto-edit' && batchCreateProgress
                               ? batchCreateProgress
-                              : `Auto-Edit ${selectedCands.length || 0}`}
+                              : `Auto-Edit (${selectedCands.length || 0})`}
                           </span>
                         </button>
                       </div>
                     </div>
 
                     <div className="space-y-2.5">
-                      {cands.map((cand, idx) => {
+                      {cands.map((rawCand, idx) => {
+                        const cand = getEffectiveCandidate(rawCand);
                         const checked = Boolean(selectedCandidateIds[cand.id]);
+                        const spanSeconds = Math.max(0.5, cand.endSeconds - cand.startSeconds);
                         return (
                           <div
                             key={cand.id}
@@ -1611,34 +1942,122 @@ export function ClipStudioView({
                                 : 'border-slate-800 bg-[#111827]'
                             }`}
                           >
-                            <div className="flex items-start justify-between gap-2">
-                              <label className="flex items-start gap-2 cursor-pointer min-w-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0 flex-1">
                                 <input
                                   type="checkbox"
                                   checked={checked}
+                                  aria-label={`Select candidate ${idx + 1}`}
                                   onChange={() =>
                                     setSelectedCandidateIds((prev) => ({
                                       ...prev,
                                       [cand.id]: !prev[cand.id],
                                     }))
                                   }
-                                  className="mt-0.5 h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 accent-blue-600 shrink-0"
+                                  className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 accent-blue-600 shrink-0"
                                 />
-                                <span className="text-xs font-semibold text-slate-100">
-                                  #{idx + 1} · {cand.hook}
+                                <span className="font-mono-tabular text-[11px] text-slate-500 shrink-0">
+                                  #{idx + 1}
                                 </span>
-                              </label>
+                                <input
+                                  type="text"
+                                  value={cand.title || cand.hook}
+                                  onChange={(e) =>
+                                    updateCandidateEdit(
+                                      rawCand,
+                                      { title: e.target.value },
+                                      activeVideo.durationSeconds
+                                    )
+                                  }
+                                  aria-label={`Candidate ${idx + 1} title`}
+                                  className="min-w-0 flex-1 rounded border border-slate-700/80 bg-[#0B0F17] px-2 py-1 text-xs font-semibold text-slate-100 focus:border-blue-500 focus:outline-none"
+                                />
+                              </div>
                               <span className="font-mono-tabular text-[11px] text-blue-400 shrink-0">
-                                {cand.score.toFixed(1)}/10 · {formatTime(cand.startSeconds)} →{' '}
-                                {formatTime(cand.endSeconds)}
+                                Estimated {cand.score.toFixed(1)}/10
                               </span>
                             </div>
+
+                            <div className="flex items-center justify-between gap-2 flex-wrap pl-5 text-[11px] font-mono-tabular">
+                              <div className="flex items-center gap-1.5 flex-wrap text-slate-300">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateCandidateEdit(
+                                      rawCand,
+                                      { startSeconds: cand.startSeconds - 0.5 },
+                                      activeVideo.durationSeconds
+                                    )
+                                  }
+                                  className="rounded border border-slate-700 bg-[#0B0F17] px-1.5 py-0.5 text-slate-400 hover:text-white"
+                                >
+                                  -0.5s
+                                </button>
+                                <span>{formatTime(cand.startSeconds)}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateCandidateEdit(
+                                      rawCand,
+                                      { startSeconds: cand.startSeconds + 0.5 },
+                                      activeVideo.durationSeconds
+                                    )
+                                  }
+                                  className="rounded border border-slate-700 bg-[#0B0F17] px-1.5 py-0.5 text-slate-400 hover:text-white"
+                                >
+                                  +0.5s
+                                </button>
+                                <span className="text-slate-600">&rarr;</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateCandidateEdit(
+                                      rawCand,
+                                      { endSeconds: cand.endSeconds - 0.5 },
+                                      activeVideo.durationSeconds
+                                    )
+                                  }
+                                  className="rounded border border-slate-700 bg-[#0B0F17] px-1.5 py-0.5 text-slate-400 hover:text-white"
+                                >
+                                  -0.5s
+                                </button>
+                                <span>{formatTime(cand.endSeconds)}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateCandidateEdit(
+                                      rawCand,
+                                      { endSeconds: cand.endSeconds + 0.5 },
+                                      activeVideo.durationSeconds
+                                    )
+                                  }
+                                  className="rounded border border-slate-700 bg-[#0B0F17] px-1.5 py-0.5 text-slate-400 hover:text-white"
+                                >
+                                  +0.5s
+                                </button>
+                                <span className="text-slate-500">({spanSeconds.toFixed(1)}s)</span>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={snappingCandidateId === cand.id}
+                                onClick={() => handleSnapCandidateBounds(activeVideo, rawCand)}
+                                className="rounded border border-slate-700 bg-[#0B0F17] px-2 py-0.5 text-[11px] font-sans text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                              >
+                                {snappingCandidateId === cand.id ? 'Snapping...' : 'Snap Bounds'}
+                              </button>
+                            </div>
+
                             <p className="text-xs text-slate-400 leading-relaxed pl-5">{cand.reason}</p>
+                            {cand.selectionNotes && cand.selectionNotes.length > 0 && (
+                              <div className="pl-5 text-[11px] text-slate-500 font-mono-tabular">
+                                {cand.selectionNotes.slice(0, 2).join(' · ')}
+                              </div>
+                            )}
                             <div className="flex items-center gap-2 flex-wrap pl-5">
                               <button
                                 type="button"
                                 disabled={autoEditingCandidateId !== null || batchCreatingMode !== null}
-                                onClick={() => handleAutoEditCandidate(activeVideo, cand)}
+                                onClick={() => handleAutoEditCandidate(activeVideo, rawCand)}
                                 className="inline-flex items-center gap-1 rounded bg-blue-600/25 border border-blue-500/40 px-2.5 py-1 text-xs font-medium text-blue-200 hover:bg-blue-600/35 disabled:opacity-50 transition-colors"
                               >
                                 <Wand2 className="h-3 w-3" />
@@ -1647,11 +2066,11 @@ export function ClipStudioView({
                               <button
                                 type="button"
                                 disabled={batchCreatingMode !== null}
-                                onClick={() => handleCreateClipFromCandidate(activeVideo, cand)}
+                                onClick={() => handleCreateClipFromCandidate(activeVideo, rawCand)}
                                 className="inline-flex items-center gap-1 rounded bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 transition-colors"
                               >
                                 <Plus className="h-3 w-3" />
-                                <span>Use as Draft</span>
+                                <span>Approve Draft</span>
                               </button>
                             </div>
                           </div>
@@ -1683,6 +2102,9 @@ export function ClipStudioView({
                         <span className="text-xs font-medium text-slate-200">{seg.title}</span>
                         <span className="font-mono-tabular text-[11px] text-blue-400 shrink-0">
                           {formatTime(seg.startSeconds)} → {formatTime(seg.endSeconds)}
+                          {seg.confidence !== null && seg.confidence !== undefined
+                            ? ` · ${Math.round(seg.confidence * 100)}% conf`
+                            : ''}
                         </span>
                       </div>
                       <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
@@ -1992,16 +2414,11 @@ export function ClipStudioView({
                                     }
                                   }}
                                   onEnded={() => setIsPlaying(false)}
-                                  className={`h-full w-full object-cover ${
-                                    draftCropFocus === 'left'
-                                      ? 'object-left'
-                                      : draftCropFocus === 'right'
-                                        ? 'object-right'
-                                        : 'object-center'
-                                  }`}
+                                  style={{ objectPosition: `${Math.round(draftCropFocusX * 100)}% 50%` }}
+                                  className="h-full w-full object-cover"
                                 />
                                 <span className="pointer-events-none absolute bottom-1.5 left-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
-                                  CAM ({draftCropFocus})
+                                  CAM ({Math.round(draftCropFocusX * 100)}%)
                                 </span>
                               </div>
                               <div className="relative h-1/2 w-full overflow-hidden bg-slate-950">
@@ -2036,13 +2453,8 @@ export function ClipStudioView({
                                 }
                               }}
                               onEnded={() => setIsPlaying(false)}
-                              className={`h-full w-full object-cover ${
-                                draftCropFocus === 'left'
-                                  ? 'object-left'
-                                  : draftCropFocus === 'right'
-                                    ? 'object-right'
-                                    : 'object-center'
-                              }`}
+                              style={{ objectPosition: `${Math.round(draftCropFocusX * 100)}% 50%` }}
+                              className="h-full w-full object-cover"
                             />
                           )}
                         </div>
@@ -2215,9 +2627,29 @@ export function ClipStudioView({
                           )}
                         </div>
                       )}
+                      {/* Platform Safe-Zone Overlay (TikTok / Reels / Shorts) */}
+                      {showSafeZoneOverlay && (
+                        <div className="pointer-events-none absolute inset-0 z-10">
+                          <div className="absolute top-0 inset-x-0 h-[9%] border-b border-dashed border-rose-400/70 bg-rose-500/15 flex items-center justify-center">
+                            <span className="text-[8px] font-mono-tabular font-semibold text-rose-200 tracking-wide">
+                              TOP UI SAFE ZONE
+                            </span>
+                          </div>
+                          <div className="absolute right-0 top-[42%] bottom-[17%] w-[14%] border-l border-dashed border-rose-400/70 bg-rose-500/15 flex items-center justify-center">
+                            <span className="text-[8px] font-mono-tabular font-semibold text-rose-200 -rotate-90">
+                              UI
+                            </span>
+                          </div>
+                          <div className="absolute bottom-0 inset-x-0 h-[15.5%] border-t border-dashed border-rose-400/70 bg-rose-500/15 flex items-end justify-center pb-1">
+                            <span className="text-[8px] font-mono-tabular font-semibold text-rose-200 tracking-wide">
+                              BOTTOM SAFE ZONE
+                            </span>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
-                    {/* Playback Controls */}
+                    {/* Playback Controls + Safe-Zone & 3-Frame Preview Actions */}
                     <div className="w-56 sm:w-60 space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <button
@@ -2242,6 +2674,29 @@ export function ClipStudioView({
                         aria-label="Seek video playhead"
                         className="w-full accent-blue-500"
                       />
+                      <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowSafeZoneOverlay((v) => !v)}
+                          className={`flex-1 inline-flex items-center justify-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition-colors ${
+                            showSafeZoneOverlay
+                              ? 'border-rose-500/50 bg-rose-500/15 text-rose-200'
+                              : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          <Eye className="h-3 w-3" />
+                          <span>Safe Zones</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loadingFramingPreview}
+                          onClick={handlePreviewFraming}
+                          className="flex-1 inline-flex items-center justify-center gap-1 rounded border border-slate-700 bg-[#0B0F17] px-2 py-1 text-[11px] font-medium text-blue-300 hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          <SlidersHorizontal className="h-3 w-3" />
+                          <span>{loadingFramingPreview ? 'Rendering...' : '3 Frames'}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -2427,15 +2882,21 @@ export function ClipStudioView({
                       </div>
 
                       <div>
-                        <span className="block text-xs font-medium text-slate-300 mb-1.5">
-                          9:16 Crop Focus
-                        </span>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <span className="text-xs font-medium text-slate-300">9:16 Crop Focus</span>
+                          <span className="font-mono-tabular text-[11px] text-slate-400">
+                            X: {Math.round(draftCropFocusX * 100)}%
+                          </span>
+                        </div>
                         <div className="grid grid-cols-3 rounded-md border border-slate-700 bg-[#0B0F17] p-0.5">
                           {(['left', 'center', 'right'] as const).map((focus) => (
                             <button
                               key={focus}
                               type="button"
-                              onClick={() => setDraftCropFocus(focus)}
+                              onClick={() => {
+                                setDraftCropFocus(focus);
+                                setDraftCropFocusX(focus === 'left' ? 0 : focus === 'right' ? 1 : 0.5);
+                              }}
                               className={`rounded py-1.5 text-xs font-medium capitalize transition-colors ${
                                 draftCropFocus === focus
                                   ? 'bg-blue-600 text-white'
@@ -2446,6 +2907,20 @@ export function ClipStudioView({
                             </button>
                           ))}
                         </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.02}
+                          value={draftCropFocusX}
+                          aria-label="Continuous horizontal crop focus"
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            setDraftCropFocusX(val);
+                            setDraftCropFocus(val <= 0.33 ? 'left' : val >= 0.67 ? 'right' : 'center');
+                          }}
+                          className="mt-2 w-full accent-blue-500"
+                        />
                       </div>
 
                       <div>
@@ -2469,10 +2944,85 @@ export function ClipStudioView({
                       </div>
                     </div>
 
+                    {/* 3-Frame Cropped Framing Preview Grid */}
+                    {framingPreview && (
+                      <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
+                          <span className="font-semibold text-slate-200">
+                            Cropped 9:16 Framing Preview (X: {Math.round(framingPreview.cropFocusX * 100)}%)
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setShowSafeZoneOverlay((v) => !v)}
+                              className="text-[11px] text-blue-400 hover:underline"
+                            >
+                              {showSafeZoneOverlay ? 'Hide Safe Zones' : 'Show Safe Zones'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setFramingPreview(null)}
+                              className="text-[11px] text-slate-500 hover:text-slate-300"
+                            >
+                              Close
+                            </button>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2.5">
+                          {framingPreview.frames.map((frame) => (
+                            <div
+                              key={frame.label}
+                              className="relative aspect-[9/16] rounded overflow-hidden border border-slate-700 bg-black flex flex-col items-center justify-center"
+                            >
+                              {frame.imageDataUrl ? (
+                                <img
+                                  src={frame.imageDataUrl}
+                                  alt={`${frame.label} 9:16 framing preview`}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <span className="px-2 text-center text-[10px] text-slate-500">
+                                  {frame.label} ({formatTime(frame.timestampSeconds)})
+                                </span>
+                              )}
+                              <span className="pointer-events-none absolute top-1 left-1 rounded bg-black/75 px-1 py-0.5 font-mono-tabular text-[9px] text-slate-200">
+                                {frame.label} · {formatTime(frame.timestampSeconds)}
+                              </span>
+                              {showSafeZoneOverlay && (
+                                <div className="pointer-events-none absolute inset-0 border-y-[10px] border-rose-500/25" />
+                              )}
+                              {frame.sampleCaption && (
+                                <span className="pointer-events-none absolute bottom-3 inset-x-1 text-center text-[8px] font-bold text-white drop-shadow">
+                                  {frame.sampleCaption}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                        {framingPreview.warnings.length > 0 && (
+                          <div className="space-y-1 text-[11px] text-amber-300">
+                            {framingPreview.warnings.map((w, idx) => (
+                              <div key={idx} className="flex items-start gap-1.5">
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                                <span>{w}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     <div>
-                      <label htmlFor="clip-transcript" className="block text-xs font-medium text-slate-300 mb-1.5">
-                        Caption Transcript Text
-                      </label>
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label htmlFor="clip-transcript" className="text-xs font-medium text-slate-300">
+                          Caption Transcript Text
+                        </label>
+                        {lowConfidenceCount > 0 && (
+                          <span className="font-mono-tabular text-[11px] text-amber-300">
+                            {lowConfidenceCount} word{lowConfidenceCount === 1 ? '' : 's'} &lt;60% confidence below
+                          </span>
+                        )}
+                      </div>
                       <textarea
                         id="clip-transcript"
                         rows={4}
@@ -2481,6 +3031,84 @@ export function ClipStudioView({
                         placeholder="Edit spoken caption text burned into the 9:16 export..."
                         className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 leading-relaxed placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                       />
+
+                      {/* Phase 2 Transcript Proofreader */}
+                      {proofreadTokens.length > 0 && lowConfidenceCount > 0 && (
+                        <div className="mt-2 rounded-md border border-slate-800 bg-[#0B0F17] p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap">
+                            <span className="font-semibold text-slate-300">
+                              Transcript Proofreader (click amber &lt;60% words to fix)
+                            </span>
+                            <span className="text-slate-500">
+                              Saves directly or adds to Campaign Dictionary
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1 leading-relaxed text-xs">
+                            {proofreadTokens.map((tok) => (
+                              <button
+                                key={`${tok.wordIndex}-${tok.text}`}
+                                type="button"
+                                onClick={() => {
+                                  setActiveFixToken({
+                                    wordIndex: tok.wordIndex,
+                                    originalWord: tok.text,
+                                    probability: tok.probability,
+                                  });
+                                  setReplacementWordInput(tok.text);
+                                }}
+                                title={
+                                  tok.probability !== undefined
+                                    ? `Confidence: ${Math.round(tok.probability * 100)}% — click to edit`
+                                    : 'Click to edit word'
+                                }
+                                className={`rounded px-1 py-0.5 transition-colors ${
+                                  tok.isLowConfidence
+                                    ? 'bg-amber-500/15 text-amber-200 underline decoration-amber-400/80 decoration-dotted hover:bg-amber-500/25'
+                                    : 'text-slate-300 hover:bg-slate-800'
+                                }`}
+                              >
+                                {tok.text}
+                              </button>
+                            ))}
+                          </div>
+
+                          {activeFixToken && (
+                            <div className="border-t border-slate-800 pt-2.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                              <div className="text-[11px] text-slate-400 shrink-0 font-mono-tabular">
+                                Replace <span className="text-amber-300">{activeFixToken.originalWord}</span>
+                                {activeFixToken.probability !== undefined
+                                  ? ` (${Math.round(activeFixToken.probability * 100)}%)`
+                                  : ''}
+                                :
+                              </div>
+                              <input
+                                type="text"
+                                value={replacementWordInput}
+                                onChange={(e) => setReplacementWordInput(e.target.value)}
+                                aria-label="Corrected word"
+                                className="flex-1 rounded border border-slate-700 bg-[#111827] px-2.5 py-1 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
+                              />
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleApplyProofreadFix(false)}
+                                  className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                                >
+                                  Fix Clip
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingDictionaryFix}
+                                  onClick={() => handleApplyProofreadFix(true)}
+                                  className="rounded bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                                >
+                                  {savingDictionaryFix ? 'Saving...' : 'Fix + Save to Dictionary'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div>
@@ -2551,9 +3179,19 @@ export function ClipStudioView({
 
                           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                             <div>
-                              <span className="block text-xs font-medium text-slate-300 mb-1.5">
-                                Silence Trimming
-                              </span>
+                              <div className="flex items-center justify-between gap-1 mb-1.5">
+                                <span className="text-xs font-medium text-slate-300">
+                                  Silence Trimming
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={loadingSilencePreview}
+                                  onClick={handlePreviewSilence}
+                                  className="text-[11px] text-blue-400 hover:underline disabled:opacity-50"
+                                >
+                                  {loadingSilencePreview ? 'Scanning...' : 'Preview Removals'}
+                                </button>
+                              </div>
                               <button
                                 type="button"
                                 onClick={() => setDraftTrimSilence((v) => !v)}
@@ -2565,6 +3203,12 @@ export function ClipStudioView({
                               >
                                 {draftTrimSilence ? 'Trim Pauses (FFmpeg)' : 'Keep Original Timing'}
                               </button>
+                              {(activeClipResolvedType === 'sports' ||
+                                activeClipResolvedType === 'gaming') && (
+                                <p className="mt-1 text-[10px] text-amber-300">
+                                  Keep Off for {activeClipResolvedType} / music-heavy action.
+                                </p>
+                              )}
                             </div>
 
                             <div>
@@ -2619,6 +3263,47 @@ export function ClipStudioView({
                               </div>
                             </div>
                           </div>
+
+                          {/* Silence Removal Preview Box */}
+                          {silencePreview && (
+                            <div className="rounded border border-slate-800 bg-[#111827] p-3 space-y-2 text-xs">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="font-semibold text-slate-200 font-mono-tabular">
+                                  Silence Trim Preview: -{silencePreview.totalRemovedSeconds.toFixed(1)}s ({silencePreview.percentRemoved}%) · {silencePreview.estimatedWpmAfter} WPM
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setSilencePreview(null)}
+                                  className="text-[11px] text-slate-500 hover:text-slate-300"
+                                >
+                                  Close
+                                </button>
+                              </div>
+                              <p className="text-[11px] text-slate-400">{silencePreview.notes}</p>
+                              {silencePreview.warningReasons.length > 0 && (
+                                <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200 space-y-1">
+                                  {silencePreview.warningReasons.map((reason, idx) => (
+                                    <div key={idx} className="flex items-start gap-1.5">
+                                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-400" />
+                                      <span>{reason}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              {silencePreview.removals.length > 0 && (
+                                <div className="max-h-28 overflow-y-auto flex flex-wrap gap-1.5 font-mono-tabular text-[11px]">
+                                  {silencePreview.removals.map((rem, idx) => (
+                                    <span
+                                      key={idx}
+                                      className="rounded border border-slate-700 bg-[#0B0F17] px-2 py-0.5 text-slate-300"
+                                    >
+                                      {formatTime(rem.startSeconds)}–{formatTime(rem.endSeconds)} (-{rem.savedSeconds}s)
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
 
                           {/* Campaign Logo / Watermark Overlay */}
                           <div>
@@ -2956,11 +3641,28 @@ export function ClipStudioView({
                         )}
                       </div>
 
-                      <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5 space-y-2 text-xs">
+                      <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5 space-y-3 text-xs">
                         <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <span className="font-medium text-slate-300">
-                            Final AI Frame Check (Warnings Only)
-                          </span>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <ShieldCheck className="h-4 w-4 text-blue-400 shrink-0" />
+                            <span className="font-medium text-slate-200">
+                              Export QA: Deterministic Checks + Vision Review
+                            </span>
+                            {finalCheck?.layer2Status && (
+                              <span className="font-mono-tabular text-[11px] text-slate-400">
+                                · Layer 2:{' '}
+                                {finalCheck.layer2Status === 'ran'
+                                  ? `Ran (${finalCheck.modelUsed})`
+                                  : finalCheck.layer2Status === 'skipped_offline'
+                                    ? 'Skipped (Ollama offline)'
+                                    : finalCheck.layer2Status === 'skipped_no_vision'
+                                      ? 'Skipped (no vision model)'
+                                      : finalCheck.layer2Status === 'skipped_preview'
+                                        ? 'Skipped (preview mode)'
+                                        : 'Error'}
+                              </span>
+                            )}
+                          </div>
                           <button
                             type="button"
                             disabled={runningFinalCheck || exportingClip}
@@ -2968,9 +3670,39 @@ export function ClipStudioView({
                             className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
                           >
                             <Sparkles className="h-3 w-3 text-blue-400" />
-                            <span>{runningFinalCheck ? 'Checking Frames...' : 'Re-run Final Check'}</span>
+                            <span>{runningFinalCheck ? 'Checking...' : 'Re-run Final Check'}</span>
                           </button>
                         </div>
+
+                        {finalCheck?.layer1Checks && finalCheck.layer1Checks.length > 0 && (
+                          <ul className="divide-y divide-slate-800/70 rounded border border-slate-800 bg-[#111827]">
+                            {finalCheck.layer1Checks.map((item) => (
+                              <li key={item.id} className="flex items-start justify-between gap-3 px-3 py-2 text-[11px]">
+                                <div className="flex items-center gap-2">
+                                  {item.status === 'pass' ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                                  ) : item.status === 'warn' ? (
+                                    <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                                  ) : (
+                                    <Clock className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                  )}
+                                  <span className="font-medium text-slate-200">{item.label}</span>
+                                </div>
+                                <span
+                                  className={`font-mono-tabular text-right ${
+                                    item.status === 'warn'
+                                      ? 'text-amber-300'
+                                      : item.status === 'pass'
+                                        ? 'text-emerald-300'
+                                        : 'text-slate-400'
+                                  }`}
+                                >
+                                  {item.detail}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
 
                         {finalCheck ? (
                           finalCheck.warnings.length > 0 ? (
@@ -2991,17 +3723,19 @@ export function ClipStudioView({
                                 </li>
                               ))}
                             </ul>
-                          ) : finalCheck.checked ? (
-                            <div className="flex items-center gap-1.5 text-emerald-400 text-[11px]">
-                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          ) : (
+                            <div className="flex items-center gap-1.5 text-slate-300 text-[11px]">
+                              <CheckCircle2
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  finalCheck.layer1Passed !== false ? 'text-emerald-400' : 'text-amber-400'
+                                }`}
+                              />
                               <span>{finalCheck.notes}</span>
                             </div>
-                          ) : (
-                            <div className="text-[11px] text-slate-400">{finalCheck.notes}</div>
                           )
                         ) : (
                           <div className="text-[11px] text-slate-500">
-                            Click Re-run Final Check (or export again) to scan frames for visibility, overlapping text, missing required text, or weak openings.
+                            Click Re-run Final Check (or export again) to run Layer 1 technical verification and Layer 2 vision checks.
                           </div>
                         )}
                       </div>
@@ -3009,6 +3743,15 @@ export function ClipStudioView({
                   );
                 })()}
               </div>
+
+              {lowConfidenceCount > 0 && (
+                <div className="border-t border-amber-500/30 bg-amber-500/8 px-5 py-2.5 flex items-center gap-2 text-xs text-amber-200">
+                  <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+                  <span>
+                    {lowConfidenceCount} low-confidence caption word{lowConfidenceCount === 1 ? '' : 's'} (&lt;60%) detected — review in Transcript Proofreader above or export anyway.
+                  </span>
+                </div>
+              )}
 
               {/* Editor Footer Actions */}
               <div className="flex items-center justify-between gap-3 border-t border-slate-800 bg-[#0E131D] px-5 py-4 flex-wrap">

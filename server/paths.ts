@@ -30,3 +30,11 @@ export function getSettingsPath(): string {
 export function getDefaultOutputDir(): string {
   return path.join(os.homedir(), 'Videos', 'WhopClipper');
 }
+
+export function getWhisperCacheDir(): string {
+  const dir = path.join(getDataDir(), 'models', 'whisper');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}

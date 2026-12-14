@@ -7,13 +7,16 @@ import type {
   AutoEditResult,
   AutoFindClipsResult,
   AutoFindJobStatus,
+  BoundarySnapResult,
   Campaign,
   CampaignBriefParseInput,
   CampaignBriefParseResult,
   CampaignInput,
+  CaptionStyle,
   Clip,
   ClipCreateInput,
   ClipUpdateInput,
+  CropFocus,
   DashboardSummary,
   DownloadFootageInput,
   DownloadFootageResult,
@@ -23,6 +26,7 @@ import type {
   EarningsSubmissionUpdateInput,
   ExportManifest,
   FinalCheckResult,
+  FramingPreviewResult,
   KeyMomentSuggestion,
   LocalSettingsPublic,
   LocalSettingsUpdate,
@@ -39,10 +43,12 @@ import type {
   PublishQueueItem,
   PublishQueueUpdateInput,
   ResolvedVideoType,
+  SilenceTrimPreviewResult,
   SourceVideo,
   SourceVideoImportInput,
   SubmissionStatus,
   TranscriptionPreviewResult,
+  VideoLayoutMode,
   VideoTypeOption,
   WhopApiSyncResult,
   WhopUrlInspectResult,
@@ -154,12 +160,30 @@ export function getVideoStreamUrl(videoId: string): string {
   return `/api/videos/${encodeURIComponent(videoId)}/stream`;
 }
 
-export async function transcribeSourceVideoApi(videoId: string): Promise<{
+export async function updateSourceVideoTermsApi(
+  videoId: string,
+  termsJargon: string
+): Promise<SourceVideo> {
+  const data = await requestJson<{ video: SourceVideo }>(
+    `/api/videos/${encodeURIComponent(videoId)}/terms`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ termsJargon }),
+    }
+  );
+  return data.video;
+}
+
+export async function transcribeSourceVideoApi(
+  videoId: string,
+  opts?: { termsJargon?: string; videoType?: VideoTypeOption }
+): Promise<{
   video: SourceVideo;
   transcription: TranscriptionPreviewResult;
 }> {
   return requestJson(`/api/videos/${encodeURIComponent(videoId)}/transcribe`, {
     method: 'POST',
+    body: JSON.stringify(opts ?? {}),
   });
 }
 
@@ -322,6 +346,56 @@ export async function runFinalCheckApi(clipId: string): Promise<FinalCheckResult
     { method: 'POST' }
   );
   return data.finalCheck;
+}
+
+export async function snapBoundaryApi(input: {
+  videoId?: string;
+  startSeconds: number;
+  endSeconds: number;
+  sourceDuration?: number;
+}): Promise<BoundarySnapResult> {
+  const data = await requestJson<{ snapped: BoundarySnapResult }>('/api/clips/snap-boundary', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.snapped;
+}
+
+export async function previewClipFramingApi(
+  clipId: string,
+  opts?: {
+    cropFocus?: CropFocus;
+    cropFocusX?: number;
+    layoutMode?: VideoLayoutMode;
+    startSeconds?: number;
+    endSeconds?: number;
+    captionsEnabled?: boolean;
+    captionStyle?: CaptionStyle;
+    transcriptText?: string;
+  }
+): Promise<FramingPreviewResult> {
+  const data = await requestJson<{ preview: FramingPreviewResult }>(
+    `/api/clips/${encodeURIComponent(clipId)}/framing-preview`,
+    {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    }
+  );
+  return data.preview;
+}
+
+export async function previewClipSilenceApi(
+  clipId: string,
+  opts?: { startSeconds?: number; endSeconds?: number; transcriptText?: string }
+): Promise<SilenceTrimPreviewResult> {
+  const data = await requestJson<{ preview: SilenceTrimPreviewResult }>(
+    `/api/clips/${encodeURIComponent(clipId)}/silence-preview`,
+    {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    }
+  );
+  return data.preview;
 }
 
 export async function deleteClipApi(clipId: string): Promise<void> {

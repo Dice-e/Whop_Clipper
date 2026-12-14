@@ -22,6 +22,7 @@ import type {
   CampaignRuleInput,
   CampaignStatus,
   Platform,
+  TranscriptCorrectionEntry,
 } from '../types/clipper';
 import { ALL_PLATFORMS } from '../types/clipper';
 
@@ -96,6 +97,10 @@ export function CampaignFormModal({
   const [deadline, setDeadline] = useState('');
   const [sourceFootageLink, setSourceFootageLink] = useState('');
   const [requiredOverlayText, setRequiredOverlayText] = useState('');
+  const [termsJargon, setTermsJargon] = useState('');
+  const [correctionsDictionary, setCorrectionsDictionary] = useState<TranscriptCorrectionEntry[]>([]);
+  const [newHeardTerm, setNewHeardTerm] = useState('');
+  const [newCorrectTerm, setNewCorrectTerm] = useState('');
   const [status, setStatus] = useState<CampaignStatus>('active');
   const [rules, setRules] = useState<CampaignRuleInput[]>([]);
   const [materials, setMaterials] = useState<CampaignMaterialInput[]>([]);
@@ -119,6 +124,8 @@ export function CampaignFormModal({
     setBriefPasteText('');
     setNewRuleText('');
     setNewRuleRequired(true);
+    setNewHeardTerm('');
+    setNewCorrectTerm('');
 
     if (editingCampaign) {
       setName(editingCampaign.name);
@@ -129,6 +136,13 @@ export function CampaignFormModal({
       setDeadline(editingCampaign.deadline);
       setSourceFootageLink(editingCampaign.sourceFootageLink);
       setRequiredOverlayText(editingCampaign.requiredOverlayText || '');
+      setTermsJargon(editingCampaign.termsJargon || '');
+      setCorrectionsDictionary(
+        (editingCampaign.correctionsDictionary ?? []).map((entry) => ({
+          heard: entry.heard,
+          correct: entry.correct,
+        }))
+      );
       setStatus(editingCampaign.status);
       setRules(
         editingCampaign.rules.map((r) => ({
@@ -156,6 +170,8 @@ export function CampaignFormModal({
       setDeadline('');
       setSourceFootageLink('');
       setRequiredOverlayText('');
+      setTermsJargon('');
+      setCorrectionsDictionary([]);
       setStatus('active');
       setRules([]);
       setMaterials([]);
@@ -347,6 +363,25 @@ export function CampaignFormModal({
     );
   }
 
+  function handleAddCorrectionPair() {
+    const heard = newHeardTerm.trim();
+    const correct = newCorrectTerm.trim();
+    if (!heard || !correct) return;
+    setCorrectionsDictionary((prev) => {
+      const idx = prev.findIndex((p) => p.heard.toLowerCase() === heard.toLowerCase());
+      if (idx >= 0) {
+        return prev.map((p, i) => (i === idx ? { heard, correct } : p));
+      }
+      return [...prev, { heard, correct }];
+    });
+    setNewHeardTerm('');
+    setNewCorrectTerm('');
+  }
+
+  function removeCorrectionPair(index: number) {
+    setCorrectionsDictionary((prev) => prev.filter((_, idx) => idx !== index));
+  }
+
   async function handlePrefillFromUrl() {
     setError(null);
     setInspectNotice(null);
@@ -413,6 +448,10 @@ export function CampaignFormModal({
           deadline: finalDeadline,
           sourceFootageLink: sourceFootageLink.trim(),
           requiredOverlayText: requiredOverlayText.trim(),
+          termsJargon: termsJargon.trim(),
+          correctionsDictionary: correctionsDictionary
+            .map((c) => ({ heard: c.heard.trim(), correct: c.correct.trim() }))
+            .filter((c) => c.heard && c.correct),
           status,
           rules,
           materials,
@@ -724,6 +763,24 @@ export function CampaignFormModal({
               </p>
             </div>
 
+            <div className="sm:col-span-2">
+              <label htmlFor="camp-terms-jargon" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Names &amp; Jargon (Transcription Hints)
+              </label>
+              <input
+                id="camp-terms-jargon"
+                type="text"
+                maxLength={500}
+                value={termsJargon}
+                onChange={(e) => setTermsJargon(e.target.value)}
+                placeholder="Comma-separated names, brands, or slang (e.g. Chalamet, Arrakis, Whop, Bene Gesserit)"
+                className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">
+                Passed directly into faster-whisper prompts so unusual names and campaign slang transcribe accurately.
+              </p>
+            </div>
+
             {/* Allowed Platforms */}
             <div className="sm:col-span-2">
               <span className="block text-xs font-medium text-slate-300 mb-2">
@@ -749,6 +806,74 @@ export function CampaignFormModal({
                 })}
               </div>
             </div>
+          </div>
+
+          {/* Transcript Corrections Dictionary */}
+          <div className="border-t border-slate-800 pt-5 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-xs font-medium text-slate-300">
+                Corrections Dictionary ({correctionsDictionary.length})
+              </span>
+              <span className="text-xs text-slate-500">
+                Heard &rarr; right spelling, auto-applied on future clips
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+              <input
+                type="text"
+                value={newHeardTerm}
+                onChange={(e) => setNewHeardTerm(e.target.value)}
+                placeholder="Heard / wrong (e.g. Arakas)"
+                aria-label="Misheard term"
+                className="sm:col-span-5 rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+              <input
+                type="text"
+                value={newCorrectTerm}
+                onChange={(e) => setNewCorrectTerm(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddCorrectionPair();
+                  }
+                }}
+                placeholder="Correct spelling (e.g. Arrakis)"
+                aria-label="Correct spelling"
+                className="sm:col-span-5 rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+              <button
+                type="button"
+                onClick={handleAddCorrectionPair}
+                disabled={!newHeardTerm.trim() || !newCorrectTerm.trim()}
+                className="sm:col-span-2 inline-flex items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-45 transition-colors whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add</span>
+              </button>
+            </div>
+
+            {correctionsDictionary.length > 0 && (
+              <ul className="divide-y divide-slate-800 border border-slate-800 rounded-md bg-[#0B0F17]">
+                {correctionsDictionary.map((pair, idx) => (
+                  <li key={`${pair.heard}-${idx}`} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0 font-mono-tabular">
+                      <span className="text-amber-300 truncate">{pair.heard}</span>
+                      <span className="text-slate-500">&rarr;</span>
+                      <span className="text-emerald-300 font-semibold truncate">{pair.correct}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeCorrectionPair(idx)}
+                      aria-label={`Remove correction ${pair.heard}`}
+                      className="rounded p-1 text-slate-500 hover:bg-red-500/15 hover:text-red-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
           {/* Checklist Rules Builder */}

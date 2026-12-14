@@ -46,7 +46,7 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
   const [ffmpegPath, setFfmpegPath] = useState('');
   const [ytdlpPath, setYtdlpPath] = useState('');
   const [whisperCommand, setWhisperCommand] = useState('');
-  const [whisperModel, setWhisperModel] = useState<WhisperModelSize>('medium');
+  const [whisperModel, setWhisperModel] = useState<WhisperModelSize>('small');
   const [whisperDevice, setWhisperDevice] = useState<WhisperDevice>('auto');
   const [outputDir, setOutputDir] = useState('');
   const [newWhopApiKey, setNewWhopApiKey] = useState('');
@@ -334,6 +334,12 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
                     <span className="text-slate-400 shrink-0">Local Settings File</span>
                     <span className="font-mono-tabular text-slate-300 truncate">{settings.settingsPath}</span>
                   </div>
+                  {settings.whisperCacheDir && (
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="text-slate-400 shrink-0">Whisper Model Cache</span>
+                      <span className="font-mono-tabular text-slate-300 truncate">{settings.whisperCacheDir}</span>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -391,11 +397,11 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
                     onChange={(e) => setWhisperModel(e.target.value as WhisperModelSize)}
                     className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   >
-                    <option value="tiny">tiny (fastest)</option>
-                    <option value="base">base</option>
-                    <option value="small">small</option>
-                    <option value="medium">medium (recommended for 6 GB VRAM)</option>
-                    <option value="large-v3">large-v3</option>
+                    <option value="tiny">tiny (fastest, lower accuracy)</option>
+                    <option value="base">base (fast, light English)</option>
+                    <option value="small">small (default — fast CPU &amp; 6GB GPU)</option>
+                    <option value="medium">medium (CUDA recommended)</option>
+                    <option value="large-v3">large-v3 (CUDA recommended, &gt;6GB VRAM)</option>
                   </select>
                 </div>
 

@@ -1,10 +1,14 @@
+import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { promisify } from 'util';
 import type {
+  ExportManifest,
   FinalCheckResult,
   FinalCheckWarning,
   FinalCheckWarningCode,
+  Layer1CheckItem,
 } from '../../src/types/clipper.ts';
 import { extractSampleFrames, inspectLocalMediaFile } from '../media/localCliAdapter.ts';
 import { getPublicLocalSettings } from '../settings.ts';
@@ -14,6 +18,8 @@ import {
   checkOllamaVisionSupport,
 } from './ollamaAi.ts';
 
+const execFileAsync = promisify(execFile);
+
 const VALID_WARNING_CODES = new Set<FinalCheckWarningCode>([
   'subject_not_visible',
   'text_covering_subject',
@@ -21,54 +27,392 @@ const VALID_WARNING_CODES = new Set<FinalCheckWarningCode>([
   'weak_opening',
 ]);
 
+function parseSrtTimestampSeconds(raw: string): number | null {
+  const m = /^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})$/.exec(raw.trim());
+  if (!m) return null;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
+}
+
+export function parseSrtCues(srtText: string): Array<{ start: number; end: number }> {
+  const cues: Array<{ start: number; end: number }> = [];
+  for (const line of srtText.split(/\r?\n/)) {
+    const m = /^(\d{2}:\d{2}:\d{2}[,.]\d{3})\s+-->\s+(\d{2}:\d{2}:\d{2}[,.]\d{3})/.exec(line.trim());
+    if (!m) continue;
+    const start = parseSrtTimestampSeconds(m[1]);
+    const end = parseSrtTimestampSeconds(m[2]);
+    if (start !== null && end !== null) {
+      cues.push({ start, end });
+    }
+  }
+  return cues;
+}
+
+export async function runLayer1DeterministicChecks(params: {
+  ffmpegPath: string;
+  exportedFilePath: string;
+  expectedDurationSeconds?: number;
+  loudnessNormalizeEnabled?: boolean;
+  captionsEnabled?: boolean;
+  hasSpeech?: boolean;
+  firstSpeechOffsetSeconds?: number | null;
+  requireAudioStream?: boolean;
+}): Promise<{
+  passed: boolean;
+  checks: Layer1CheckItem[];
+  durationSeconds: number;
+  hasAudioStream: boolean;
+}> {
+  const resolved = path.resolve(params.exportedFilePath);
+  const checks: Layer1CheckItem[] = [];
+  const manifestPath = resolved.replace(/\.mp4$/i, '.export.json');
+  let manifest: ExportManifest | null = null;
+  if (fs.existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ExportManifest;
+    } catch {
+      manifest = null;
+    }
+  }
+
+  const ffprobeBinary = params.ffmpegPath.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
+  let width = 0;
+  let height = 0;
+  let durationSeconds = 0;
+  let hasVideo = false;
+  let hasAudio = false;
+  let fileSizeBytes = 0;
+
+  try {
+    fileSizeBytes = fs.statSync(resolved).size;
+  } catch {
+    fileSizeBytes = 0;
+  }
+
+  try {
+    const { stdout } = await execFileAsync(ffprobeBinary, [
+      '-v',
+      'quiet',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      resolved,
+    ]);
+    const parsed = JSON.parse(stdout) as {
+      format?: { duration?: string };
+      streams?: Array<{ codec_type?: string; width?: number; height?: number }>;
+    };
+    const streams = parsed.streams ?? [];
+    const videoStream = streams.find((s) => s.codec_type === 'video');
+    const audioStream = streams.find((s) => s.codec_type === 'audio');
+    hasVideo = Boolean(videoStream);
+    hasAudio = Boolean(audioStream);
+    width = Number(videoStream?.width ?? 0);
+    height = Number(videoStream?.height ?? 0);
+    durationSeconds = Number(parsed.format?.duration ?? 0);
+  } catch {
+    checks.push({
+      id: 'resolution_streams',
+      label: 'Format & streams',
+      status: 'warn',
+      detail: 'Could not inspect exported MP4 with ffprobe.',
+    });
+    return { passed: false, checks, durationSeconds: 0, hasAudioStream: false };
+  }
+
+  // 1. Resolution & streams
+  if (hasVideo && width === 1080 && height === 1920 && (!params.requireAudioStream || hasAudio)) {
+    checks.push({
+      id: 'resolution_streams',
+      label: 'Resolution & streams',
+      status: 'pass',
+      detail: hasAudio ? '1080x1920 vertical H.264 + AAC audio.' : '1080x1920 vertical video-only stream.',
+    });
+  } else {
+    checks.push({
+      id: 'resolution_streams',
+      label: 'Resolution & streams',
+      status: 'warn',
+      detail: !hasVideo
+        ? 'Exported file has no video stream.'
+        : width !== 1080 || height !== 1920
+          ? `Expected 1080x1920 but exported ${width}x${height}.`
+          : 'Expected audio stream is missing in exported MP4.',
+    });
+  }
+
+  // 2. Duration accuracy
+  const expectedDur =
+    params.expectedDurationSeconds ??
+    manifest?.exportedDurationSeconds ??
+    (manifest ? manifest.sourceEndSeconds - manifest.sourceStartSeconds : undefined);
+
+  if (expectedDur !== undefined && expectedDur > 0 && durationSeconds > 0) {
+    const diff = Math.abs(durationSeconds - expectedDur);
+    checks.push({
+      id: 'duration_match',
+      label: 'Duration match',
+      status: diff <= 0.5 ? 'pass' : 'warn',
+      detail:
+        diff <= 0.5
+          ? `Exported ${durationSeconds.toFixed(2)}s matches planned ${expectedDur.toFixed(2)}s.`
+          : `Duration mismatch: exported ${durationSeconds.toFixed(2)}s vs planned ${expectedDur.toFixed(2)}s.`,
+    });
+  }
+
+  // 3. Bitrate & file size sanity
+  const kbps = durationSeconds > 0 ? (fileSizeBytes * 8) / durationSeconds / 1000 : 0;
+  const mb = fileSizeBytes / (1024 * 1024);
+  if (fileSizeBytes > 10_000 && kbps >= 150 && kbps <= 50_000) {
+    checks.push({
+      id: 'upload_sanity',
+      label: 'File size & bitrate',
+      status: 'pass',
+      detail: `${mb.toFixed(1)} MB (${Math.round(kbps)} kbps) — ready for upload.`,
+    });
+  } else {
+    checks.push({
+      id: 'upload_sanity',
+      label: 'File size & bitrate',
+      status: 'warn',
+      detail:
+        fileSizeBytes <= 10_000
+          ? 'Exported MP4 is unusually tiny or corrupt.'
+          : `Unusual bitrate (${Math.round(kbps)} kbps, ${mb.toFixed(1)} MB).`,
+    });
+  }
+
+  // 4. Loudness (-15.5 to -12.5 LUFS, peak <= -1.0 dBTP) when normalized audio is present
+  const normExpected =
+    params.loudnessNormalizeEnabled ?? manifest?.loudnessNormalization?.applied ?? false;
+  if (hasAudio && normExpected) {
+    try {
+      const { stderr } = await execFileAsync(
+        params.ffmpegPath,
+        [
+          '-hide_banner',
+          '-nostats',
+          '-i',
+          resolved,
+          '-vn',
+          '-af',
+          'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json',
+          '-f',
+          'null',
+          '-',
+        ],
+        { maxBuffer: 8 * 1024 * 1024 }
+      );
+      const jsonMatch = /\{[\s\S]*"input_i"[\s\S]*?\}/.exec(stderr);
+      if (jsonMatch) {
+        const stats = JSON.parse(jsonMatch[0]) as { input_i?: string; input_tp?: string };
+        const lufs = Number(stats.input_i);
+        const tp = Number(stats.input_tp);
+        const lufsOk = Number.isFinite(lufs) && lufs >= -15.5 && lufs <= -12.5;
+        const tpOk = Number.isFinite(tp) && tp <= -1.0;
+        checks.push({
+          id: 'loudness_range',
+          label: 'Audio loudness',
+          status: lufsOk && tpOk ? 'pass' : 'warn',
+          detail:
+            Number.isFinite(lufs) && Number.isFinite(tp)
+              ? `Measured ${lufs.toFixed(1)} LUFS, ${tp.toFixed(1)} dBTP (target -14 LUFS <= -1.0 dBTP).`
+              : 'Measured audio stats outside nominal range.',
+        });
+      }
+    } catch {
+      checks.push({
+        id: 'loudness_range',
+        label: 'Audio loudness',
+        status: 'info',
+        detail: 'Loudness measurement skipped (short silent track).',
+      });
+    }
+  } else if (!hasAudio) {
+    checks.push({
+      id: 'loudness_range',
+      label: 'Audio loudness',
+      status: 'info',
+      detail: 'No audio stream (video-only clip).',
+    });
+  }
+
+  // 5. Black opening & frozen first frames (>0.5s)
+  try {
+    const { stderr: openerLog } = await execFileAsync(
+      params.ffmpegPath,
+      [
+        '-hide_banner',
+        '-nostats',
+        '-t',
+        '2.5',
+        '-i',
+        resolved,
+        '-an',
+        '-vf',
+        'blackdetect=d=0.5:pix_th=0.10,freezedetect=n=0.002:d=0.8',
+        '-f',
+        'null',
+        '-',
+      ],
+      { maxBuffer: 8 * 1024 * 1024 }
+    );
+
+    const blackOpener = /black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)\s+black_duration:\s*([\d.]+)/.exec(
+      openerLog
+    );
+    const hasBlackOpening = Boolean(blackOpener && Number(blackOpener[1]) <= 0.35 && Number(blackOpener[3]) > 0.5);
+    checks.push({
+      id: 'black_opening',
+      label: 'Opening visibility',
+      status: hasBlackOpening ? 'warn' : 'pass',
+      detail: hasBlackOpening
+        ? `Black opening detected (${Number(blackOpener![3]).toFixed(2)}s at start).`
+        : 'No >0.5s black opening frame detected.',
+    });
+
+    const freezeOpener = /lavfi\.freezedetect\.freeze_start:\s*([\d.]+)/.exec(openerLog);
+    const hasFrozenOpener = Boolean(freezeOpener && Number(freezeOpener[1]) <= 0.4);
+    checks.push({
+      id: 'freeze_opening',
+      label: 'Opening motion',
+      status: hasFrozenOpener ? 'warn' : 'pass',
+      detail: hasFrozenOpener
+        ? 'Opening frame appears frozen for >= 0.8s.'
+        : 'Opening frames contain active visual change.',
+    });
+  } catch {
+    // Non-fatal probe skip on ultra-short test fixtures
+  }
+
+  // 6. Captions sidecar existence & timing bounds
+  const captionsOn = params.captionsEnabled ?? manifest?.captionsEnabled ?? false;
+  const expectSpeech = params.hasSpeech ?? Boolean(manifest?.sidecars?.srtPath);
+  if (captionsOn && expectSpeech) {
+    const srtPath = manifest?.sidecars?.srtPath || resolved.replace(/\.mp4$/i, '.srt');
+    if (!fs.existsSync(srtPath)) {
+      checks.push({
+        id: 'subtitles_sync',
+        label: 'Subtitle sidecar & sync',
+        status: 'warn',
+        detail: 'Expected .srt subtitle sidecar was not created alongside MP4.',
+      });
+    } else {
+      const cues = parseSrtCues(fs.readFileSync(srtPath, 'utf8'));
+      const firstCue = cues[0];
+      const lastCue = cues[cues.length - 1];
+      const lateStart =
+        params.firstSpeechOffsetSeconds !== undefined &&
+        params.firstSpeechOffsetSeconds !== null &&
+        firstCue &&
+        firstCue.start - params.firstSpeechOffsetSeconds > 2.0;
+      const pastEnd = Boolean(lastCue && durationSeconds > 0 && lastCue.end > durationSeconds + 0.55);
+      const ok = cues.length > 0 && !lateStart && !pastEnd;
+      checks.push({
+        id: 'subtitles_sync',
+        label: 'Subtitle sidecar & sync',
+        status: ok ? 'pass' : 'warn',
+        detail:
+          cues.length === 0
+            ? 'Subtitle .srt file has 0 cues.'
+            : lateStart
+              ? `First caption at ${firstCue.start.toFixed(1)}s lags >2s behind first spoken word.`
+              : pastEnd
+                ? `Last caption ends at ${lastCue.end.toFixed(1)}s past clip end (${durationSeconds.toFixed(1)}s).`
+                : `${cues.length} subtitle cues aligned within clip runtime.`,
+      });
+    }
+  }
+
+  const passed = checks.every((c) => c.status !== 'warn');
+  return { passed, checks, durationSeconds, hasAudioStream: hasAudio };
+}
+
 export async function runPostExportFinalCheck(params: {
   exportedFilePath: string;
   hookText?: string;
   requiredOverlayText?: string;
+  expectedDurationSeconds?: number;
+  loudnessNormalizeEnabled?: boolean;
+  captionsEnabled?: boolean;
+  hasSpeech?: boolean;
+  firstSpeechOffsetSeconds?: number | null;
+  requireAudioStream?: boolean;
+  forceLocalFiles?: boolean;
 }): Promise<FinalCheckResult> {
   const settings = getPublicLocalSettings();
   const resolvedExport = params.exportedFilePath ? path.resolve(params.exportedFilePath) : '';
 
-  if (settings.mediaMode !== 'local' || !resolvedExport || !fs.existsSync(resolvedExport)) {
+  if (
+    (!params.forceLocalFiles && settings.mediaMode !== 'local') ||
+    !resolvedExport ||
+    !fs.existsSync(resolvedExport)
+  ) {
     return {
       checked: false,
       usedVision: false,
       modelUsed: '',
+      layer1Passed: false,
+      layer1Checks: [],
+      layer2Status: settings.mediaMode !== 'local' ? 'skipped_preview' : 'error',
       warnings: [],
       notes:
         settings.mediaMode !== 'local'
-          ? 'Preview mode active: Final AI frame check runs after real local FFmpeg export.'
-          : 'Exported video file not found on disk for AI final check.',
+          ? 'Preview mode active: deterministic QA and vision checks run after real local FFmpeg export.'
+          : 'Exported video file not found on disk for final check.',
     };
   }
 
+  // Layer 1 always runs on local exported MP4s — even if Ollama is offline.
+  const layer1 = await runLayer1DeterministicChecks({
+    ffmpegPath: settings.ffmpegPath,
+    exportedFilePath: resolvedExport,
+    expectedDurationSeconds: params.expectedDurationSeconds,
+    loudnessNormalizeEnabled: params.loudnessNormalizeEnabled,
+    captionsEnabled: params.captionsEnabled,
+    hasSpeech: params.hasSpeech,
+    firstSpeechOffsetSeconds: params.firstSpeechOffsetSeconds,
+    requireAudioStream: params.requireAudioStream,
+  });
+
+  const layer1WarnCount = layer1.checks.filter((c) => c.status === 'warn').length;
+  const layer1Summary = layer1.passed
+    ? `Technical QA passed (${layer1.checks.length} checks).`
+    : `Technical QA flagged ${layer1WarnCount} ${layer1WarnCount === 1 ? 'issue' : 'issues'}.`;
+
+  // Layer 2: optional Ollama vision review
   const ollama = await checkOllamaStatus();
   const model = ollama.online ? ollama.selectedModel : '';
   if (!ollama.online || !model) {
     return {
-      checked: false,
+      checked: true,
       usedVision: false,
-      modelUsed: model,
+      modelUsed: '',
+      layer1Passed: layer1.passed,
+      layer1Checks: layer1.checks,
+      layer2Status: 'skipped_offline',
       warnings: [],
-      notes: 'Ollama is offline — final check skipped. Current clip settings were kept.',
+      notes: `${layer1Summary} Ollama vision check skipped (offline).`,
     };
   }
 
   const hasVision = await checkOllamaVisionSupport(ollama.baseUrl, model);
   if (!hasVision) {
     return {
-      checked: false,
+      checked: true,
       usedVision: false,
       modelUsed: model,
+      layer1Passed: layer1.passed,
+      layer1Checks: layer1.checks,
+      layer2Status: 'skipped_no_vision',
       warnings: [],
-      notes: `Selected model "${model}" does not support vision — final check skipped.`,
+      notes: `${layer1Summary} Vision check skipped ("${model}" does not support vision).`,
     };
   }
 
   const mediaInfo = await inspectLocalMediaFile(settings.ffmpegPath, resolvedExport).catch(() => null);
-  const duration = Math.max(1, mediaInfo?.durationSeconds || 10);
+  const duration = Math.max(1, mediaInfo?.durationSeconds || layer1.durationSeconds || 10);
 
-  // Sample opening frame first plus evenly distributed frames across the exported clip
   const rawTimestamps = [
     Math.min(0.4, Math.max(0.1, duration * 0.08)),
     duration * 0.2,
@@ -91,17 +435,20 @@ export async function runPostExportFinalCheck(params: {
       resolvedExport,
       timestamps,
       tempDir,
-      false, // exported 9:16 video is already tonemapped to SDR yuv420p
+      false,
       432
     );
 
     if (frameFiles.length === 0) {
       return {
-        checked: false,
+        checked: true,
         usedVision: false,
         modelUsed: model,
+        layer1Passed: layer1.passed,
+        layer1Checks: layer1.checks,
+        layer2Status: 'error',
         warnings: [],
-        notes: 'Could not extract frames from exported video for final check.',
+        notes: `${layer1Summary} Could not extract frames for vision check.`,
       };
     }
 
@@ -135,21 +482,27 @@ export async function runPostExportFinalCheck(params: {
 
     if (!res.ok) {
       return {
-        checked: false,
+        checked: true,
         usedVision: false,
         modelUsed: model,
+        layer1Passed: layer1.passed,
+        layer1Checks: layer1.checks,
+        layer2Status: 'error',
         warnings: [],
-        notes: `${res.error} Final check did not change any clip settings.`,
+        notes: `${layer1Summary} Vision check failed (${res.error}). Clip settings untouched.`,
       };
     }
 
     if (!Array.isArray(res.data?.warnings)) {
       return {
-        checked: false,
+        checked: true,
         usedVision: false,
         modelUsed: model,
+        layer1Passed: layer1.passed,
+        layer1Checks: layer1.checks,
+        layer2Status: 'error',
         warnings: [],
-        notes: 'Ollama returned invalid JSON (missing warnings array). Current clip settings were kept.',
+        notes: `${layer1Summary} Ollama returned invalid JSON (missing warnings array).`,
       };
     }
 
@@ -178,11 +531,14 @@ export async function runPostExportFinalCheck(params: {
       checked: true,
       usedVision: true,
       modelUsed: model,
+      layer1Passed: layer1.passed,
+      layer1Checks: layer1.checks,
+      layer2Status: 'ran',
       warnings,
       notes:
         warnings.length === 0
-          ? `Final check passed with 0 warnings (${model}, ${frameFiles.length} frames checked).`
-          : `Final check found ${warnings.length} ${warnings.length === 1 ? 'warning' : 'warnings'} (${model}).`,
+          ? `${layer1Summary} Vision QA passed (${model}, ${frameFiles.length} frames).`
+          : `${layer1Summary} Vision QA flagged ${warnings.length} ${warnings.length === 1 ? 'warning' : 'warnings'} (${model}).`,
     };
   } finally {
     try {

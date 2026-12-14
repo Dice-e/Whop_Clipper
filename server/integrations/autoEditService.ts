@@ -10,6 +10,7 @@ import type {
   PostingPackResult,
   ResolvedVideoType,
   SourceVideo,
+  TranscriptCorrectionEntry,
   TranscriptSegmentSuggestion,
 } from '../../src/types/clipper.ts';
 import {
@@ -35,6 +36,8 @@ const COMMON_STOPWORDS = new Set([
   'have', 'include', 'into', 'keep', 'link', 'make', 'minimum', 'maximum', 'must', 'never',
   'only', 'other', 'over', 'payout', 'per', 'platform', 'post', 'posts', 'product', 'rules',
   'seconds', 'short', 'shorts', 'should', 'show', 'showing', 'start', 'still', 'tag', 'that',
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'his', 'our',
+  'out', 'off', 'she', 'was', 'has', 'did',
   'their', 'them', 'then', 'there', 'these', 'they', 'this', 'those', 'through', 'tiktok',
   'instagram', 'youtube', 'reels', 'under', 'use', 'using', 'video', 'videos', 'views',
   'what', 'when', 'where', 'which', 'while', 'with', 'without', 'your', 'christmas',
@@ -44,8 +47,8 @@ export function parseCampaignLengthBounds(rules: string[]): {
   minSeconds: number;
   maxSeconds: number;
 } {
-  let minSeconds = 10;
-  let maxSeconds = 60;
+  let minSeconds = 25;
+  let maxSeconds = 45;
   const text = rules.join('\n');
 
   const rangeMatch =
@@ -86,12 +89,22 @@ export function parseCampaignLengthBounds(rules: string[]): {
   };
 }
 
+export function splitJargonTermsList(raw?: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(/[,;\n]+/)
+    .map((part) => part.replace(/^["'`\s]+|["'`\s]+$/g, '').trim())
+    .filter((part) => part.length >= 2 && part.length <= 50)
+    .slice(0, 40);
+}
+
 export function extractCampaignGlossary(campaign: Campaign | null): string[] {
   if (!campaign) return [];
   const terms = new Map<string, string>();
-  const addTerm = (raw: string) => {
+  const addTerm = (raw: string, allowLower = false) => {
     const clean = raw.replace(/^["'`.,!?;:()[\]]+|["'`.,!?;:()[\]]+$/g, '').trim();
-    if (clean.length < 3 || clean.length > 40) return;
+    if (clean.length < 2 || clean.length > 50) return;
+    if (!allowLower && clean.length < 3) return;
     if (/^\d+$/.test(clean)) return;
     const lower = clean.toLowerCase();
     if (COMMON_STOPWORDS.has(lower)) return;
@@ -100,7 +113,12 @@ export function extractCampaignGlossary(campaign: Campaign | null): string[] {
     }
   };
 
-  // Extract explicit @handles and #hashtags first
+  // Explicit Names & Jargon entered by the user come first
+  for (const jargon of splitJargonTermsList(campaign.termsJargon)) {
+    addTerm(jargon, true);
+  }
+
+  // Extract explicit @handles and #hashtags
   const fullPool = [campaign.name, ...campaign.rules.map((r) => r.ruleText)].join(' ');
   for (const m of fullPool.matchAll(/[@#][A-Za-z0-9_]{2,32}/g)) {
     addTerm(m[0]);
@@ -122,7 +140,7 @@ export function extractCampaignGlossary(campaign: Campaign | null): string[] {
     addTerm(word);
   }
 
-  return [...terms.values()].slice(0, 24);
+  return [...terms.values()].slice(0, 32);
 }
 
 function levenshtein(a: string, b: string): number {
@@ -177,16 +195,21 @@ export function correctTranscriptBrandNames(transcript: string, glossary: string
     const coreNorm = normalizeLetters(core);
 
     // Check 2-word split mishearings (e.g. "pop darts" or "pop darks" -> "Popdarts")
-    if (i + 1 < tokens.length) {
+    if (i + 1 < tokens.length && coreNorm.length >= 3 && !COMMON_STOPWORDS.has(coreNorm)) {
       const nextToken = tokens[i + 1];
       const nextMatch = /^([^A-Za-z0-9@#]*)([A-Za-z0-9@#'.-]+)([^A-Za-z0-9]*)$/.exec(nextToken);
       if (nextMatch) {
-        const pairNorm = coreNorm + normalizeLetters(nextMatch[2]);
-        const pairHit = singleTerms.find((t) => {
-          if (Math.abs(t.norm.length - pairNorm.length) > 2) return false;
-          const dist = levenshtein(pairNorm, t.norm);
-          return dist <= (t.norm.length >= 7 ? 2 : 1);
-        });
+        const nextNorm = normalizeLetters(nextMatch[2]);
+        const pairNorm = coreNorm + nextNorm;
+        const pairHit =
+          nextNorm.length >= 2 && !COMMON_STOPWORDS.has(nextNorm)
+            ? singleTerms.find((t) => {
+                if (coreNorm[0] !== t.norm[0]) return false;
+                if (Math.abs(t.norm.length - pairNorm.length) > 2) return false;
+                const dist = levenshtein(pairNorm, t.norm);
+                return dist <= (t.norm.length >= 7 ? 2 : 1);
+              })
+            : undefined;
         if (pairHit) {
           out.push(`${prefix}${pairHit.canonical}${nextMatch[3]}`);
           i += 1;
@@ -228,6 +251,42 @@ export function correctTranscriptBrandNames(transcript: string, glossary: string
   }
 
   return out.join(' ');
+}
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Applies explicit "heard -> correct" replacements from a campaign's corrections dictionary
+ * at word/phrase boundaries without touching surrounding words or timing anchors.
+ */
+export function applyCorrectionsDictionary(
+  transcript: string,
+  dictionary: TranscriptCorrectionEntry[] | undefined
+): string {
+  if (!transcript.trim() || !dictionary || dictionary.length === 0) return transcript;
+  let result = transcript;
+  const sorted = [...dictionary]
+    .filter((entry) => entry.heard.trim() && entry.correct.trim())
+    .sort((a, b) => b.heard.trim().length - a.heard.trim().length);
+
+  for (const entry of sorted) {
+    const heard = entry.heard.trim();
+    const correct = entry.correct.trim();
+    const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegExp(heard)}(?![\\p{L}\\p{N}])`, 'giu');
+    result = result.replace(pattern, correct);
+  }
+  return result;
+}
+
+export function applyTranscriptCorrections(
+  transcript: string,
+  glossary: string[],
+  dictionary?: TranscriptCorrectionEntry[]
+): string {
+  const afterDict = applyCorrectionsDictionary(transcript, dictionary);
+  return correctTranscriptBrandNames(afterDict, glossary);
 }
 
 function collectTranscriptForWindow(
@@ -602,7 +661,11 @@ export async function autoEditFromCandidate(input: {
     ai.ok && ai.correctedTranscript
       ? ai.correctedTranscript
       : collectTranscriptForWindow(video.segments, finalStart, finalEnd) || input.transcriptText || '';
-  const finalTranscript = correctTranscriptBrandNames(finalTranscriptRaw, glossary);
+  const finalTranscript = applyTranscriptCorrections(
+    finalTranscriptRaw,
+    glossary,
+    campaign.correctionsDictionary
+  );
   const finalHook = clampText((ai.ok && ai.hookText) || input.hook || '', 70);
   const finalPostCaption =
     (ai.ok && ai.postCaption) || buildFallbackPostCaption(campaign, finalHook, finalTranscript);
@@ -705,7 +768,11 @@ export async function autoEditExistingClip(clipId: string): Promise<AutoEditResu
     ai.correctedTranscript ||
     (video ? collectTranscriptForWindow(video.segments, nextStart, nextEnd) : '') ||
     existing.transcriptText;
-  const nextTranscript = correctTranscriptBrandNames(baseTranscript, glossary);
+  const nextTranscript = applyTranscriptCorrections(
+    baseTranscript,
+    glossary,
+    campaign?.correctionsDictionary
+  );
 
   const suggestedHookNote =
     ai.hookText && ai.hookText !== existing.hookText

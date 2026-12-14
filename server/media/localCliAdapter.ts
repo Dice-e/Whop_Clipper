@@ -1,3 +1,4 @@
+import os from 'os';
 import { execFile, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
@@ -7,12 +8,18 @@ import type {
   CropFocus,
   DownloadFootageResult,
   ExportManifest,
+  FramingPreviewFrame,
+  FramingPreviewResult,
   MediaProbeResult,
+  SilenceTrimPreviewResult,
+  SilenceTrimRemoval,
   TranscriptSegmentSuggestion,
   TranscriptWordTiming,
   TranscriptionPreviewResult,
+  VideoTypeOption,
   VideoZoomMode,
 } from '../../src/types/clipper.ts';
+import { getWhisperCacheDir } from '../paths.ts';
 import { assertSafePublicMediaUrl } from '../security.ts';
 import { readRawLocalSettings } from '../settings.ts';
 import {
@@ -268,16 +275,27 @@ export function buildStyledAss(
   return [...header, ...events].join('\n');
 }
 
-function getCropFilter(cropFocus?: CropFocus, height = 1920): string {
+export function resolveCropFocusX(cropFocus?: CropFocus, cropFocusX?: number): number {
+  if (cropFocusX !== undefined && cropFocusX !== null && Number.isFinite(Number(cropFocusX))) {
+    return Math.round(Math.max(0, Math.min(1, Number(cropFocusX))) * 1000) / 1000;
+  }
   switch (cropFocus) {
     case 'left':
-      return `crop=1080:${height}:0:0`;
+      return 0;
     case 'right':
-      return `crop=1080:${height}:iw-1080:0`;
+      return 1;
     case 'center':
     default:
-      return `crop=1080:${height}:(iw-1080)/2:0`;
+      return 0.5;
   }
+}
+
+export function getCropFilter(cropFocus?: CropFocus, height = 1920, cropFocusX?: number): string {
+  const xNorm = resolveCropFocusX(cropFocus, cropFocusX);
+  if (xNorm <= 0.001) return `crop=1080:${height}:0:0`;
+  if (xNorm >= 0.999) return `crop=1080:${height}:iw-1080:0`;
+  if (Math.abs(xNorm - 0.5) < 0.001) return `crop=1080:${height}:(iw-1080)/2:0`;
+  return `crop=1080:${height}:(iw-1080)*${xNorm.toFixed(4)}:0`;
 }
 
 function getZoomFilters(
@@ -766,6 +784,264 @@ export async function extractSampleFrames(
   return savedPaths;
 }
 
+export async function renderCroppedFramingPreview(params: {
+  ffmpegPath: string;
+  inputPath: string;
+  hasLocalFile: boolean;
+  startSeconds: number;
+  endSeconds: number;
+  cropFocus: CropFocus;
+  cropFocusX?: number;
+  isHdr: boolean;
+  durationSeconds: number;
+  captionStyle: CaptionStyle;
+  captionsEnabled: boolean;
+  transcriptText: string;
+  layoutMode?: 'single' | 'split-screen';
+}): Promise<FramingPreviewResult> {
+  const xNorm = resolveCropFocusX(params.cropFocus, params.cropFocusX);
+  const start = Math.max(0, params.startSeconds);
+  const end = Math.max(start + 1, params.endSeconds);
+  const span = Math.max(1, end - start);
+  const samplePoints: Array<{ label: string; ratio: number }> = [
+    { label: 'Start (15%)', ratio: 0.15 },
+    { label: 'Middle (50%)', ratio: 0.5 },
+    { label: 'End (85%)', ratio: 0.85 },
+  ];
+  const timestamps = samplePoints.map((pt) =>
+    Math.round(
+      Math.max(0.05, Math.min(Math.max(0.1, params.durationSeconds - 0.1), start + span * pt.ratio)) *
+        10
+    ) / 10
+  );
+
+  const sampleWords = params.transcriptText
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const sampleCaption =
+    params.captionsEnabled && sampleWords.length > 0
+      ? sampleWords.slice(0, 6).join(' ')
+      : '';
+
+  const warnings: string[] = [];
+  if (xNorm <= 0.12 || xNorm >= 0.88) {
+    warnings.push(
+      `Crop position (${xNorm.toFixed(2)}) sits near the frame edge — verify subject heads and arms aren't clipped.`
+    );
+  }
+  if (params.captionsEnabled && params.captionStyle !== 'center-highlight' && sampleWords.length > 0) {
+    warnings.push(
+      'Captions render in the bottom 15–20% safe zone (1080x1920). Ensure key visuals sit above the subtitle band.'
+    );
+  }
+  if (params.layoutMode === 'split-screen') {
+    warnings.push(
+      'Split-screen stacks 960px top crop over center 960px bottom crop — toggle off unless using facecam + gameplay.'
+    );
+  }
+
+  if (!params.hasLocalFile) {
+    const frames: FramingPreviewFrame[] = samplePoints.map((pt, idx) => ({
+      label: pt.label,
+      timestampSeconds: timestamps[idx],
+      imageDataUrl: null,
+      sampleCaption,
+    }));
+    return {
+      cropFocusX: xNorm,
+      cropFocus: params.cropFocus,
+      frames,
+      warnings,
+      notes: 'Preview sandbox active: crop focus and safe-zone overlay simulated without local FFmpeg frames.',
+    };
+  }
+
+  const resolved = path.resolve(params.inputPath);
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whop-clipper-frameprev-'));
+  try {
+    const hdrPrefix = params.isHdr ? `${HDR_TO_SDR_TONEMAP_FILTER},` : '';
+    const cropChain =
+      params.layoutMode === 'split-screen'
+        ? `split=2[vtop][vbot];[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(params.cropFocus, 960, xNorm)}[top];[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot];[top][bot]vstack=inputs=2,scale=270:480,format=yuv420p`
+        : `scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(params.cropFocus, 1920, xNorm)},scale=270:480,format=yuv420p`;
+
+    const frames: FramingPreviewFrame[] = [];
+    for (let i = 0; i < timestamps.length; i++) {
+      const ts = timestamps[i];
+      const outFile = path.join(tempDir, `preview_${i}.jpg`);
+      const filterExpr =
+        params.layoutMode === 'split-screen'
+          ? `${hdrPrefix}${cropChain}`
+          : `${hdrPrefix}${cropChain}`;
+      const args = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-ss',
+        String(ts),
+        '-i',
+        resolved,
+        '-frames:v',
+        '1',
+        ...(params.layoutMode === 'split-screen'
+          ? ['-filter_complex', `[0:v]${filterExpr}[vout]`, '-map', '[vout]']
+          : ['-vf', filterExpr]),
+        '-q:v',
+        '4',
+        outFile,
+      ];
+      await execFileAsync(params.ffmpegPath, args, { maxBuffer: 10 * 1024 * 1024 });
+      const b64 = fs.existsSync(outFile) ? fs.readFileSync(outFile).toString('base64') : '';
+      frames.push({
+        label: samplePoints[i].label,
+        timestampSeconds: ts,
+        imageDataUrl: b64 ? `data:image/jpeg;base64,${b64}` : null,
+        sampleCaption,
+      });
+    }
+
+    return {
+      cropFocusX: xNorm,
+      cropFocus: params.cropFocus,
+      frames,
+      warnings,
+      notes: `Rendered 3 cropped 9:16 preview frames at crop X=${xNorm.toFixed(2)}.`,
+    };
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+export async function previewSilenceTrim(params: {
+  ffmpegPath: string;
+  inputPath: string;
+  hasLocalFile: boolean;
+  startSeconds: number;
+  endSeconds: number;
+  transcriptText: string;
+  mediaInfo?: ExportMediaInspection;
+}): Promise<SilenceTrimPreviewResult> {
+  const duration = Math.max(1, params.endSeconds - params.startSeconds);
+  const wordCount = params.transcriptText.trim().split(/\s+/).filter(Boolean).length;
+
+  if (!params.hasLocalFile || !params.mediaInfo?.audioStreamSpecifier) {
+    const wpm = duration > 0 ? Math.round((wordCount / duration) * 60) : 0;
+    return {
+      removals: [],
+      totalRemovedSeconds: 0,
+      originalDurationSeconds: Math.round(duration * 10) / 10,
+      trimmedDurationSeconds: Math.round(duration * 10) / 10,
+      percentRemoved: 0,
+      estimatedWpmAfter: wpm,
+      shouldWarn: !params.mediaInfo?.audioStreamSpecifier && params.hasLocalFile,
+      warningReasons:
+        !params.mediaInfo?.audioStreamSpecifier && params.hasLocalFile
+          ? ['No decodable audio stream found; silence trimming cannot detect pauses.']
+          : [],
+      notes: params.hasLocalFile
+        ? 'No decodable audio track found.'
+        : 'Preview sandbox active: silence-trim removal preview runs on local video files.',
+    };
+  }
+
+  const { stderr } = await execFileAsync(
+    params.ffmpegPath,
+    [
+      '-hide_banner',
+      '-nostats',
+      '-ss',
+      String(params.startSeconds),
+      '-to',
+      String(params.endSeconds),
+      '-i',
+      path.resolve(params.inputPath),
+      '-map',
+      params.mediaInfo.audioStreamSpecifier,
+      '-vn',
+      '-af',
+      'silencedetect=noise=-38dB:d=0.7',
+      '-f',
+      'null',
+      '-',
+    ],
+    { maxBuffer: 20 * 1024 * 1024 }
+  );
+
+  const fps = [24, 25, 30, 50, 60].reduce((best, rate) =>
+    Math.abs(rate - (params.mediaInfo?.fps || 30)) < Math.abs(best - (params.mediaInfo?.fps || 30)) ? rate : best
+  );
+  const keeps = parseKeepRanges(stderr, duration, fps, 0.15, 0.4);
+  const removals: SilenceTrimRemoval[] = [];
+  for (let i = 1; i < keeps.length; i++) {
+    const cutStart = keeps[i - 1].end;
+    const cutEnd = keeps[i].start;
+    const saved = Math.round((cutEnd - cutStart) * 100) / 100;
+    if (saved >= 0.4) {
+      removals.push({
+        startSeconds: Math.round((params.startSeconds + cutStart) * 100) / 100,
+        endSeconds: Math.round((params.startSeconds + cutEnd) * 100) / 100,
+        savedSeconds: saved,
+      });
+    }
+  }
+  if (keeps.length > 0 && keeps[0].start >= 0.4) {
+    removals.unshift({
+      startSeconds: Math.round(params.startSeconds * 100) / 100,
+      endSeconds: Math.round((params.startSeconds + keeps[0].start) * 100) / 100,
+      savedSeconds: Math.round(keeps[0].start * 100) / 100,
+    });
+  }
+  if (keeps.length > 0 && duration - keeps[keeps.length - 1].end >= 0.4) {
+    const tailStart = keeps[keeps.length - 1].end;
+    removals.push({
+      startSeconds: Math.round((params.startSeconds + tailStart) * 100) / 100,
+      endSeconds: Math.round(params.endSeconds * 100) / 100,
+      savedSeconds: Math.round((duration - tailStart) * 100) / 100,
+    });
+  }
+
+  const trimmedDuration = Math.max(
+    1,
+    Math.round(keeps.reduce((acc, k) => acc + (k.end - k.start), 0) * 100) / 100
+  );
+  const totalRemoved = Math.max(0, Math.round((duration - trimmedDuration) * 100) / 100);
+  const percentRemoved = Math.round((totalRemoved / duration) * 1000) / 10;
+  const estimatedWpmAfter = wordCount > 0 ? Math.round((wordCount / trimmedDuration) * 60) : 0;
+
+  const warningReasons: string[] = [];
+  if (percentRemoved > 25) {
+    warningReasons.push(
+      `Removes ${percentRemoved}% of clip runtime (>25%) — may erase dramatic pacing or comedic beats.`
+    );
+  }
+  if (estimatedWpmAfter > 190) {
+    warningReasons.push(
+      `Resulting pace is ${estimatedWpmAfter} WPM (>190 WPM) — viewers may struggle to keep up.`
+    );
+  }
+
+  return {
+    removals,
+    totalRemovedSeconds: totalRemoved,
+    originalDurationSeconds: Math.round(duration * 10) / 10,
+    trimmedDurationSeconds: trimmedDuration,
+    percentRemoved,
+    estimatedWpmAfter,
+    shouldWarn: warningReasons.length > 0,
+    warningReasons,
+    notes:
+      removals.length > 0
+        ? `Found ${removals.length} pause${removals.length === 1 ? '' : 's'} >0.7s (total ${totalRemoved}s saved, ~0.3s beat preserved).`
+        : 'No pauses longer than 0.7s saving >= 0.4s were detected.',
+  };
+}
+
 const ALLOWED_OVERLAY_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 
 function resolveValidOverlayImage(rawPath?: string): string | null {
@@ -1044,6 +1320,9 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     const hdrPrefix = mediaInfo.isHdr ? `${HDR_TO_SDR_TONEMAP_FILTER},` : '';
     const graphParts: string[] = [];
     let videoIn = '[0:v]';
+    const resolvedCropX = resolveCropFocusX(options.cropFocus, options.cropFocusX);
+    const resolvedCropLabel: CropFocus =
+      resolvedCropX < 0.33 ? 'left' : resolvedCropX > 0.67 ? 'right' : 'center';
 
     if (trim && mediaInfo.audioStreamSpecifier) {
       const keep = selectExpression(trim.keeps, trim.fps);
@@ -1063,13 +1342,13 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       if (isSplitScreen) {
         graphParts.push(
           `${videoIn}${hdrPrefix}split=2[vtop][vbot]`,
-          `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 960)}[top]`,
+          `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(resolvedCropLabel, 960, resolvedCropX)}[top]`,
           `[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot]`,
           `[top][bot]vstack=inputs=2${postChain}[vbase]`
         );
       } else {
         graphParts.push(
-          `${videoIn}${hdrPrefix}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)}${postChain}[vbase]`
+          `${videoIn}${hdrPrefix}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(resolvedCropLabel, 1920, resolvedCropX)}${postChain}[vbase]`
         );
       }
     } else {
@@ -1077,13 +1356,13 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       if (isSplitScreen) {
         graphParts.push(
           `${videoIn}${hdrPrefix}split=2[vtop][vbot]`,
-          `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 960)}[top]`,
+          `[vtop]scale=1080:960:force_original_aspect_ratio=increase,${getCropFilter(resolvedCropLabel, 960, resolvedCropX)}[top]`,
           `[vbot]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960:(iw-1080)/2:(ih-960)/2[bot]`,
           `[top][bot]vstack=inputs=2,setsar=1${ptsReset}[vprekm]`
         );
       } else {
         graphParts.push(
-          `${videoIn}${hdrPrefix}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(options.cropFocus, 1920)},setsar=1${ptsReset}[vprekm]`
+          `${videoIn}${hdrPrefix}scale=1080:1920:force_original_aspect_ratio=increase,${getCropFilter(resolvedCropLabel, 1920, resolvedCropX)},setsar=1${ptsReset}[vprekm]`
         );
       }
 
@@ -1230,7 +1509,8 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       sourceStartSeconds: options.startSeconds,
       sourceEndSeconds: options.endSeconds,
       exportedDurationSeconds,
-      cropFocus: options.cropFocus || 'center',
+      cropFocus: resolvedCropLabel,
+      cropFocusX: resolvedCropX,
       layoutMode: options.layoutMode || 'single',
       captionStyle: options.captionStyle,
       captionsEnabled: Boolean(options.captionsEnabled),
@@ -1277,7 +1557,11 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
 
     const activeEffects = [
-      isSplitScreen ? 'split-screen' : `${options.cropFocus || 'center'} crop`,
+      isSplitScreen
+        ? 'split-screen'
+        : Math.abs(resolvedCropX - 0.5) < 0.001 || resolvedCropX <= 0.001 || resolvedCropX >= 0.999
+          ? `${resolvedCropLabel} crop`
+          : `crop X=${resolvedCropX.toFixed(2)}`,
       mediaInfo.isHdr ? 'HDR->SDR tonemapped' : '',
       options.zoomMode && options.zoomMode !== 'none' ? options.zoomMode : '',
       kmSlowActive ? `key-moment ${slowMoRate}x slow-mo` : '',
@@ -1335,14 +1619,14 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         '-hide_banner', '-nostats',
         '-ss', String(startSeconds), '-to', String(endSeconds), '-i', input,
         '-map', mediaInfo.audioStreamSpecifier,
-        '-vn', '-af', 'silencedetect=noise=-38dB:d=0.45', '-f', 'null', '-',
+        '-vn', '-af', 'silencedetect=noise=-38dB:d=0.7', '-f', 'null', '-',
       ],
       { maxBuffer: 20 * 1024 * 1024 }
     );
 
     const clipEnd = Math.min(endSeconds, mediaInfo.durationSeconds || endSeconds);
     const duration = Math.max(1, clipEnd - startSeconds);
-    const keeps = parseKeepRanges(stderr, duration, fps);
+    const keeps = parseKeepRanges(stderr, duration, fps, 0.15, 0.4);
     const kept = keeps.reduce((total, k) => total + k.end - k.start, 0);
     return kept >= 1 && kept < duration - 0.1 ? { keeps, fps } : null;
   }
@@ -1399,35 +1683,112 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
   }
 }
 
+export function buildWhisperInitialPrompt(params: {
+  terms?: string[];
+  termsJargon?: string;
+  videoType?: VideoTypeOption;
+}): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const addToken = (raw: string) => {
+    const clean = raw.replace(/[\r\n\t]+/g, ' ').trim();
+    if (clean.length < 2) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    parts.push(clean);
+  };
+
+  for (const t of (params.termsJargon || '').split(/[,;\n]+/)) {
+    addToken(t);
+  }
+  for (const t of params.terms || []) {
+    addToken(t);
+  }
+
+  let base = parts.slice(0, 32).join(', ');
+  if (params.videoType === 'talking') {
+    const fillerPrompt = 'Um, uh, like, you know, so basically,';
+    base = base ? `${base}. ${fillerPrompt}` : fillerPrompt;
+  }
+  return base.slice(0, 260);
+}
+
+export function formatWhisperExecutionError(rawMessage: string, model: string, cacheDir: string): string {
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes('no module named') && lower.includes('faster_whisper')) {
+    return 'faster-whisper is not installed in this Python environment. Install faster-whisper in Local Settings or switch Whisper command.';
+  }
+  if (lower.includes('enoent') || lower.includes('not recognized') || lower.includes('no such file')) {
+    return 'Python / Whisper command could not be launched. Check the Whisper Command path in Local Settings.';
+  }
+  if (
+    lower.includes('huggingface') ||
+    lower.includes('connectionerror') ||
+    lower.includes('timed out') ||
+    lower.includes('readtimeout') ||
+    lower.includes('could not reach') ||
+    lower.includes('offline')
+  ) {
+    return `Could not download Whisper model "${model}" into ${cacheDir}. Check your internet connection or try a smaller model (small/base).`;
+  }
+  if (lower.includes('cudnn') || lower.includes('cublas') || lower.includes('cuda out of memory') || lower.includes('out of memory')) {
+    return `GPU/CUDA error while running Whisper "${model}" — switch to "small" or set Whisper Device to "cpu" in Local Settings.`;
+  }
+  const cleanLine = rawMessage
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('File "') && !l.startsWith('Traceback'))
+    .pop();
+  return cleanLine ? `Whisper transcription failed: ${cleanLine.slice(0, 180)}` : 'Whisper transcription failed.';
+}
+
+export function computeMeanWordProbability(words?: TranscriptWordTiming[]): number | null {
+  if (!Array.isArray(words) || words.length === 0) return null;
+  const probs = words
+    .map((w) => w.probability)
+    .filter((p): p is number => typeof p === 'number' && Number.isFinite(p) && p >= 0 && p <= 1);
+  if (probs.length === 0) return null;
+  const mean = probs.reduce((acc, p) => acc + p, 0) / probs.length;
+  return Math.round(mean * 1000) / 1000;
+}
+
 /**
  * Local Windows / Desktop implementation backed by faster-whisper.
  * Attempts CUDA GPU acceleration first (RTX 4050) and falls back cleanly to CPU int8.
- * Groups raw speech segments into 20-55 second short-form clip suggestions with word timings.
+ * Groups raw speech segments into natural 25-45 second clip suggestions with word timings & probabilities.
  */
 export class LocalCliTranscriberAdapter implements TranscriberAdapter {
   public readonly mode = 'local' as const;
 
-  private buildInlineScript(): string {
+  public buildInlineScript(): string {
     return [
-      'import json, sys',
+      'import json, os, sys',
       'from faster_whisper import WhisperModel',
-      'video_path, model_size, device = sys.argv[1], sys.argv[2], sys.argv[3]',
-      'terms_prompt = sys.argv[4].strip() if len(sys.argv) > 4 else ""',
+      'video_path, model_size, device, terms_prompt, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].strip(), sys.argv[5].strip()',
+      'if cache_dir: os.makedirs(cache_dir, exist_ok=True)',
       'def run_model(dev):',
       '  compute = "float16" if dev == "cuda" else "int8"',
-      '  m = WhisperModel(model_size, device=dev, compute_type=compute)',
-      '  kwargs = {"vad_filter": True, "word_timestamps": True}',
+      '  kwargs_init = {"device": dev, "compute_type": compute}',
+      '  if cache_dir: kwargs_init["download_root"] = cache_dir',
+      '  m = WhisperModel(model_size, **kwargs_init)',
+      '  kwargs = {',
+      '    "vad_filter": True,',
+      '    "vad_parameters": {"min_silence_duration_ms": 500, "speech_pad_ms": 200},',
+      '    "condition_on_previous_text": False,',
+      '    "word_timestamps": True,',
+      '  }',
       '  if terms_prompt: kwargs["initial_prompt"] = terms_prompt',
       '  segs, info = m.transcribe(video_path, **kwargs)',
       '  raw = []',
       '  for s in segs:',
       '    if not s.text.strip(): continue',
-      '    wlist = [{"word": w.word.strip(), "start": float(w.start), "end": float(w.end)} for w in (s.words or []) if w.word.strip()]',
+      '    wlist = [{"word": w.word.strip(), "start": float(w.start), "end": float(w.end), "probability": round(float(getattr(w, "probability", 1.0) or 0.0), 4)} for w in (s.words or []) if w.word.strip()]',
       '    raw.append({"start": float(s.start), "end": float(s.end), "text": s.text.strip(), "words": wlist})',
       '  return {"deviceUsed": dev, "language": info.language, "raw": raw}',
       'try:',
       '  res = run_model("cuda" if device in ("auto", "cuda") else "cpu")',
-      'except Exception:',
+      'except Exception as cuda_err:',
       '  if device == "cpu": raise',
       '  res = run_model("cpu")',
       'print(json.dumps(res))',
@@ -1456,7 +1817,7 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
 
       const span = currentEnd - currentStart;
       const endsSentence = /[.!?]["')\]]*$/.test(seg.text.trim());
-      if ((span >= 24 && endsSentence) || span >= 44) {
+      if ((span >= 25 && endsSentence) || span >= 45) {
         const joined = buffer.join(' ');
         grouped.push({
           id: `seg_${grouped.length + 1}`,
@@ -1464,7 +1825,7 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
           endSeconds: Math.round(Math.min(currentEnd, currentStart + 55) * 10) / 10,
           title: joined.slice(0, 56) + (joined.length > 56 ? '...' : ''),
           transcript: joined,
-          confidence: 0.92,
+          confidence: computeMeanWordProbability(wordBuffer),
           words: wordBuffer,
         });
         buffer = [];
@@ -1480,7 +1841,7 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
         endSeconds: Math.round(currentEnd * 10) / 10,
         title: joined.slice(0, 56) + (joined.length > 56 ? '...' : ''),
         transcript: joined,
-        confidence: 0.9,
+        confidence: computeMeanWordProbability(wordBuffer),
         words: wordBuffer,
       });
     }
@@ -1509,17 +1870,30 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
       };
     }
 
-    const cleanTerms = (options.terms ?? [])
-      .map((t) => t.replace(/[\r\n\t]+/g, ' ').trim())
-      .filter((t) => t.length >= 2)
-      .slice(0, 24);
-    const termsPrompt = cleanTerms.length > 0 ? cleanTerms.join(', ').slice(0, 220) : '';
+    const cacheDir = options.cacheDir || getWhisperCacheDir();
+    const termsPrompt = buildWhisperInitialPrompt({
+      terms: options.terms,
+      termsJargon: options.termsJargon,
+      videoType: options.videoType,
+    });
 
-    const { stdout } = await execFileAsync(
-      pythonExe,
-      ['-c', this.buildInlineScript(), resolved, options.model, options.preferredDevice, termsPrompt],
-      { maxBuffer: 20 * 1024 * 1024 }
-    );
+    let stdout = '';
+    try {
+      const res = await execFileAsync(
+        pythonExe,
+        ['-c', this.buildInlineScript(), resolved, options.model, options.preferredDevice, termsPrompt, cacheDir],
+        { maxBuffer: 20 * 1024 * 1024 }
+      );
+      stdout = res.stdout;
+    } catch (err) {
+      const rawMsg =
+        err && typeof err === 'object' && 'stderr' in err && typeof err.stderr === 'string' && err.stderr.trim()
+          ? err.stderr
+          : err instanceof Error
+            ? err.message
+            : 'Whisper failed.';
+      throw new Error(formatWhisperExecutionError(rawMsg, options.model, cacheDir));
+    }
 
     const parsed = JSON.parse(stdout) as {
       deviceUsed: 'cuda' | 'cpu';
@@ -1536,8 +1910,8 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
       segments,
       notes:
         segments.length > 0
-          ? `Transcribed locally via faster-whisper on ${parsed.deviceUsed.toUpperCase()}.`
-          : `No spoken dialogue detected by faster-whisper (${parsed.deviceUsed.toUpperCase()}).`,
+          ? `Transcribed locally via faster-whisper (${options.model} on ${parsed.deviceUsed.toUpperCase()}).`
+          : `No spoken dialogue detected by faster-whisper (${options.model} on ${parsed.deviceUsed.toUpperCase()}).`,
     };
   }
 }

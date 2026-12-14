@@ -28,6 +28,7 @@ import type {
   PublishReviewStatus,
   SourceVideo,
   SubmissionStatus,
+  TranscriptCorrectionEntry,
   TranscriptSegmentSuggestion,
   VideoLayoutMode,
   VideoZoomMode,
@@ -75,6 +76,8 @@ export function getDb(): DatabaseSync {
       deadline TEXT NOT NULL,
       source_footage_link TEXT NOT NULL DEFAULT '',
       required_overlay_text TEXT NOT NULL DEFAULT '',
+      terms_jargon TEXT NOT NULL DEFAULT '',
+      corrections_json TEXT NOT NULL DEFAULT '[]',
       status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'completed')),
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -112,6 +115,7 @@ export function getDb(): DatabaseSync {
       fps REAL NOT NULL DEFAULT 30,
       transcript_json TEXT NOT NULL DEFAULT '[]',
       transcribed_device TEXT NOT NULL DEFAULT '',
+      terms_jargon TEXT NOT NULL DEFAULT '',
       adapter_mode TEXT NOT NULL DEFAULT 'mock',
       created_at TEXT NOT NULL,
       FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE SET NULL
@@ -132,6 +136,7 @@ export function getDb(): DatabaseSync {
       caption_style TEXT NOT NULL DEFAULT 'bold-bottom',
       captions_enabled INTEGER NOT NULL DEFAULT 1,
       crop_focus TEXT NOT NULL DEFAULT 'center',
+      crop_focus_x REAL NOT NULL DEFAULT 0.5,
       trim_silence INTEGER NOT NULL DEFAULT 0,
       hook_text TEXT NOT NULL DEFAULT '',
       post_caption TEXT NOT NULL DEFAULT '',
@@ -236,6 +241,10 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'submissions', 'notes', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'submissions', 'updated_at', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'campaigns', 'required_overlay_text', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'campaigns', 'terms_jargon', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'campaigns', 'corrections_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'source_videos', 'terms_jargon', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'clips', 'crop_focus_x', 'REAL NOT NULL DEFAULT 0.5');
 
   dbInstance = db;
   return db;
@@ -251,6 +260,8 @@ interface RawCampaignRow {
   deadline: string;
   source_footage_link: string;
   required_overlay_text?: string;
+  terms_jargon?: string;
+  corrections_json?: string;
   status: CampaignStatus;
   created_at: string;
   updated_at: string;
@@ -296,6 +307,60 @@ function parsePlatforms(jsonStr: string): Platform[] {
   } catch {
     return [];
   }
+}
+
+function parseCorrectionsJson(jsonStr?: string): TranscriptCorrectionEntry[] {
+  if (!jsonStr) return [];
+  try {
+    const parsed = JSON.parse(jsonStr);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const obj = item as Record<string, unknown>;
+        const heard = typeof obj.heard === 'string' ? obj.heard.trim() : '';
+        const correct = typeof obj.correct === 'string' ? obj.correct.trim() : '';
+        if (!heard || !correct) return null;
+        return { heard: heard.slice(0, 80), correct: correct.slice(0, 80) };
+      })
+      .filter((x): x is TranscriptCorrectionEntry => x !== null);
+  } catch {
+    return [];
+  }
+}
+
+function sanitizeCorrectionsList(raw: unknown): TranscriptCorrectionEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: TranscriptCorrectionEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const heard = typeof obj.heard === 'string' ? obj.heard.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80) : '';
+    const correct = typeof obj.correct === 'string' ? obj.correct.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80) : '';
+    if (!heard || !correct) continue;
+    const key = heard.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ heard, correct });
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
+function resolveCropFocusPair(
+  cropFocus?: CropFocus,
+  cropFocusX?: number
+): { cropFocus: CropFocus; cropFocusX: number } {
+  if (cropFocusX !== undefined && cropFocusX !== null && Number.isFinite(Number(cropFocusX))) {
+    const clampedX = Math.round(Math.max(0, Math.min(1, Number(cropFocusX))) * 1000) / 1000;
+    const label: CropFocus = clampedX < 0.33 ? 'left' : clampedX > 0.67 ? 'right' : 'center';
+    return { cropFocus: label, cropFocusX: clampedX };
+  }
+  const safeFocus: CropFocus =
+    cropFocus === 'left' || cropFocus === 'right' ? cropFocus : 'center';
+  const mappedX = safeFocus === 'left' ? 0 : safeFocus === 'right' ? 1 : 0.5;
+  return { cropFocus: safeFocus, cropFocusX: mappedX };
 }
 
 export function listCampaigns(): Campaign[] {
@@ -388,6 +453,8 @@ export function listCampaigns(): Campaign[] {
       deadline: row.deadline,
       sourceFootageLink: row.source_footage_link,
       requiredOverlayText: row.required_overlay_text ?? '',
+      termsJargon: row.terms_jargon ?? '',
+      correctionsDictionary: parseCorrectionsJson(row.corrections_json),
       status: row.status,
       rules: rulesByCampaign.get(row.id) ?? [],
       materials: materialsByCampaign.get(row.id) ?? [],
@@ -483,6 +550,11 @@ export function validateCampaignInput(payload: unknown): { ok: true; data: Campa
     typeof p.requiredOverlayText === 'string'
       ? p.requiredOverlayText.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240)
       : '';
+  const termsJargon =
+    typeof p.termsJargon === 'string'
+      ? p.termsJargon.replace(/[\r\n\t\x00-\x1f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 600)
+      : '';
+  const correctionsDictionary = sanitizeCorrectionsList(p.correctionsDictionary);
 
   const payPer1kViews = Number(p.payPer1kViews);
   if (!Number.isFinite(payPer1kViews) || payPer1kViews < 0 || payPer1kViews > 10000) {
@@ -563,6 +635,8 @@ export function validateCampaignInput(payload: unknown): { ok: true; data: Campa
       deadline,
       sourceFootageLink,
       requiredOverlayText,
+      termsJargon,
+      correctionsDictionary,
       status,
       rules,
       materials,
@@ -578,8 +652,8 @@ export function createCampaign(input: CampaignInput): Campaign {
   const insertCampaign = db.prepare(`
     INSERT INTO campaigns (
       id, name, link, pay_per_1k_views, budget, allowed_platforms,
-      deadline, source_footage_link, required_overlay_text, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      deadline, source_footage_link, required_overlay_text, terms_jargon, corrections_json, status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertRule = db.prepare(`
     INSERT INTO campaign_rules (id, campaign_id, rule_text, is_required, sort_order)
@@ -602,6 +676,8 @@ export function createCampaign(input: CampaignInput): Campaign {
       input.deadline,
       input.sourceFootageLink,
       (input.requiredOverlayText ?? '').trim().slice(0, 240),
+      (input.termsJargon ?? '').trim().slice(0, 600),
+      JSON.stringify(sanitizeCorrectionsList(input.correctionsDictionary)),
       input.status,
       now,
       now
@@ -650,6 +726,16 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
 
   const now = new Date().toISOString();
 
+  const existingFull = getCampaignById(id);
+  const nextTermsJargon =
+    input.termsJargon !== undefined
+      ? input.termsJargon.trim().slice(0, 600)
+      : existingFull?.termsJargon ?? '';
+  const nextCorrections =
+    input.correctionsDictionary !== undefined
+      ? sanitizeCorrectionsList(input.correctionsDictionary)
+      : existingFull?.correctionsDictionary ?? [];
+
   const updateStmt = db.prepare(`
     UPDATE campaigns
     SET name = ?,
@@ -660,6 +746,8 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
         deadline = ?,
         source_footage_link = ?,
         required_overlay_text = ?,
+        terms_jargon = ?,
+        corrections_json = ?,
         status = ?,
         updated_at = ?
     WHERE id = ?
@@ -691,6 +779,8 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
       input.deadline,
       input.sourceFootageLink,
       (input.requiredOverlayText ?? '').trim().slice(0, 240),
+      nextTermsJargon,
+      JSON.stringify(nextCorrections),
       input.status,
       now,
       id
@@ -769,6 +859,7 @@ interface RawSourceVideoRow {
   fps: number;
   transcript_json: string;
   transcribed_device: string;
+  terms_jargon?: string;
   adapter_mode: 'mock' | 'local';
   created_at: string;
 }
@@ -792,6 +883,7 @@ function mapSourceVideoRow(row: RawSourceVideoRow): SourceVideo {
     fps: Number(row.fps),
     segments,
     transcribedDevice: row.transcribed_device,
+    termsJargon: row.terms_jargon ?? '',
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     createdAt: row.created_at,
   };
@@ -821,6 +913,7 @@ export function createSourceVideo(input: {
   width: number;
   height: number;
   fps: number;
+  termsJargon?: string;
   adapterMode: 'mock' | 'local';
 }): SourceVideo {
   const db = getDb();
@@ -830,8 +923,8 @@ export function createSourceVideo(input: {
   db.prepare(`
     INSERT INTO source_videos (
       id, campaign_id, file_name, file_path, duration_seconds, width, height, fps,
-      transcript_json, transcribed_device, adapter_mode, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', '', ?, ?)
+      transcript_json, transcribed_device, terms_jargon, adapter_mode, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', '', ?, ?, ?)
   `).run(
     id,
     input.campaignId,
@@ -841,6 +934,7 @@ export function createSourceVideo(input: {
     input.width,
     input.height,
     input.fps,
+    (input.termsJargon ?? '').trim().slice(0, 600),
     input.adapterMode,
     now
   );
@@ -854,16 +948,35 @@ export function saveSourceVideoTranscript(
   id: string,
   segments: TranscriptSegmentSuggestion[],
   deviceUsed: string,
-  adapterMode: 'mock' | 'local'
+  adapterMode: 'mock' | 'local',
+  termsJargon?: string
 ): SourceVideo | null {
   const db = getDb();
+  const res =
+    termsJargon !== undefined
+      ? db
+          .prepare(`
+            UPDATE source_videos
+            SET transcript_json = ?, transcribed_device = ?, adapter_mode = ?, terms_jargon = ?
+            WHERE id = ?
+          `)
+          .run(JSON.stringify(segments), deviceUsed, adapterMode, termsJargon.trim().slice(0, 600), id)
+      : db
+          .prepare(`
+            UPDATE source_videos
+            SET transcript_json = ?, transcribed_device = ?, adapter_mode = ?
+            WHERE id = ?
+          `)
+          .run(JSON.stringify(segments), deviceUsed, adapterMode, id);
+  if (res.changes === 0) return null;
+  return getSourceVideoById(id);
+}
+
+export function updateSourceVideoTerms(id: string, termsJargon: string): SourceVideo | null {
+  const db = getDb();
   const res = db
-    .prepare(`
-      UPDATE source_videos
-      SET transcript_json = ?, transcribed_device = ?, adapter_mode = ?
-      WHERE id = ?
-    `)
-    .run(JSON.stringify(segments), deviceUsed, adapterMode, id);
+    .prepare('UPDATE source_videos SET terms_jargon = ? WHERE id = ?')
+    .run(termsJargon.trim().slice(0, 600), id);
   if (res.changes === 0) return null;
   return getSourceVideoById(id);
 }
@@ -890,6 +1003,7 @@ interface RawClipRow {
   caption_style: CaptionStyle;
   captions_enabled: number;
   crop_focus: CropFocus;
+  crop_focus_x?: number;
   trim_silence: number;
   hook_text: string;
   post_caption: string;
@@ -957,42 +1071,49 @@ export function listClips(campaignId?: string): Clip[] {
       : db.prepare(baseQuery).all()
   ) as unknown as RawClipRow[];
 
-  return rows.map((row) => ({
-    id: row.id,
-    campaignId: row.campaign_id,
-    campaignName: row.campaign_name,
-    sourceVideoId: row.source_video_id,
-    title: row.title,
-    status: row.status,
-    sourceFileName: row.source_file_name,
-    sourceFilePath: row.source_file_path,
-    sourceDuration: Number(row.source_duration),
-    startSeconds: Number(row.start_seconds),
-    endSeconds: Number(row.end_seconds),
-    transcriptText: row.transcript_text,
-    captionStyle: (row.caption_style || 'bold-bottom') as CaptionStyle,
-    captionsEnabled: row.captions_enabled === 1,
-    cropFocus: (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
-    trimSilence: row.trim_silence === 1,
-    hookText: row.hook_text || '',
-    postCaption: row.post_caption || '',
-    zoomMode: (row.zoom_mode === 'slow-push' || row.zoom_mode === 'punch-in' ? row.zoom_mode : 'none') as VideoZoomMode,
-    layoutMode: (row.layout_mode === 'split-screen' ? 'split-screen' : 'single') as VideoLayoutMode,
-    overlayAssetPath: row.overlay_asset_path || '',
-    keyMomentStart: row.key_moment_start !== null && row.key_moment_start !== undefined ? Number(row.key_moment_start) : null,
-    keyMomentEnd: row.key_moment_end !== null && row.key_moment_end !== undefined ? Number(row.key_moment_end) : null,
-    keyMomentSlowMo: (row.key_moment_slow_mo === 0.75 || row.key_moment_slow_mo === 0.5 ? row.key_moment_slow_mo : 1) as KeyMomentSlowMo,
-    keyMomentZoom: row.key_moment_zoom === 1,
-    zoomCenterX: Number.isFinite(Number(row.zoom_center_x)) ? Number(row.zoom_center_x) : 0.5,
-    zoomCenterY: Number.isFinite(Number(row.zoom_center_y)) ? Number(row.zoom_center_y) : 0.5,
-    loudnessNormalize: row.loudness_normalize === undefined || row.loudness_normalize === null ? true : row.loudness_normalize === 1,
-    outputFilePath: row.output_file_path,
-    adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
-    exportNotes: row.export_notes,
-    ruleChecklist: getChecklistForClip(db, row.id, row.campaign_id),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at || row.created_at,
-  }));
+  return rows.map((row) => {
+    const resolvedCrop = resolveCropFocusPair(
+      (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
+      row.crop_focus_x
+    );
+    return {
+      id: row.id,
+      campaignId: row.campaign_id,
+      campaignName: row.campaign_name,
+      sourceVideoId: row.source_video_id,
+      title: row.title,
+      status: row.status,
+      sourceFileName: row.source_file_name,
+      sourceFilePath: row.source_file_path,
+      sourceDuration: Number(row.source_duration),
+      startSeconds: Number(row.start_seconds),
+      endSeconds: Number(row.end_seconds),
+      transcriptText: row.transcript_text,
+      captionStyle: (row.caption_style || 'bold-bottom') as CaptionStyle,
+      captionsEnabled: row.captions_enabled === 1,
+      cropFocus: resolvedCrop.cropFocus,
+      cropFocusX: resolvedCrop.cropFocusX,
+      trimSilence: row.trim_silence === 1,
+      hookText: row.hook_text || '',
+      postCaption: row.post_caption || '',
+      zoomMode: (row.zoom_mode === 'slow-push' || row.zoom_mode === 'punch-in' ? row.zoom_mode : 'none') as VideoZoomMode,
+      layoutMode: (row.layout_mode === 'split-screen' ? 'split-screen' : 'single') as VideoLayoutMode,
+      overlayAssetPath: row.overlay_asset_path || '',
+      keyMomentStart: row.key_moment_start !== null && row.key_moment_start !== undefined ? Number(row.key_moment_start) : null,
+      keyMomentEnd: row.key_moment_end !== null && row.key_moment_end !== undefined ? Number(row.key_moment_end) : null,
+      keyMomentSlowMo: (row.key_moment_slow_mo === 0.75 || row.key_moment_slow_mo === 0.5 ? row.key_moment_slow_mo : 1) as KeyMomentSlowMo,
+      keyMomentZoom: row.key_moment_zoom === 1,
+      zoomCenterX: Number.isFinite(Number(row.zoom_center_x)) ? Number(row.zoom_center_x) : 0.5,
+      zoomCenterY: Number.isFinite(Number(row.zoom_center_y)) ? Number(row.zoom_center_y) : 0.5,
+      loudnessNormalize: row.loudness_normalize === undefined || row.loudness_normalize === null ? true : row.loudness_normalize === 1,
+      outputFilePath: row.output_file_path,
+      adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
+      exportNotes: row.export_notes,
+      ruleChecklist: getChecklistForClip(db, row.id, row.campaign_id),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at || row.created_at,
+    };
+  });
 }
 
 export function getClipById(id: string): Clip | null {
@@ -1007,6 +1128,11 @@ export function getClipById(id: string): Clip | null {
     .get(id) as unknown as RawClipRow | undefined;
 
   if (!row) return null;
+
+  const resolvedCrop = resolveCropFocusPair(
+    (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
+    row.crop_focus_x
+  );
 
   return {
     id: row.id,
@@ -1023,7 +1149,8 @@ export function getClipById(id: string): Clip | null {
     transcriptText: row.transcript_text,
     captionStyle: (row.caption_style || 'bold-bottom') as CaptionStyle,
     captionsEnabled: row.captions_enabled === 1,
-    cropFocus: (row.crop_focus === 'left' || row.crop_focus === 'right' ? row.crop_focus : 'center') as CropFocus,
+    cropFocus: resolvedCrop.cropFocus,
+    cropFocusX: resolvedCrop.cropFocusX,
     trimSilence: row.trim_silence === 1,
     hookText: row.hook_text || '',
     postCaption: row.post_caption || '',
@@ -1081,16 +1208,18 @@ export function createClip(input: ClipCreateInput): Clip {
     ? Math.max(0.05, Math.min(0.95, Number(input.zoomCenterY)))
     : 0.5;
 
+  const resolvedCrop = resolveCropFocusPair(input.cropFocus, input.cropFocusX);
+
   db.prepare(`
     INSERT INTO clips (
       id, campaign_id, source_video_id, title, status,
       source_file_name, source_file_path, source_duration,
       start_seconds, end_seconds, transcript_text,
-      caption_style, captions_enabled, crop_focus, trim_silence,
+      caption_style, captions_enabled, crop_focus, crop_focus_x, trim_silence,
       hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path,
       key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y,
       loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
+    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
   `).run(
     id,
     input.campaignId,
@@ -1104,7 +1233,8 @@ export function createClip(input: ClipCreateInput): Clip {
     input.transcriptText.trim(),
     input.captionStyle ?? 'bold-bottom',
     input.captionsEnabled === false ? 0 : 1,
-    input.cropFocus ?? 'center',
+    resolvedCrop.cropFocus,
+    resolvedCrop.cropFocusX,
     input.trimSilence ? 1 : 0,
     typeof input.hookText === 'string' ? input.hookText.trim().slice(0, 90) : '',
     typeof input.postCaption === 'string' ? input.postCaption.trim().slice(0, 800) : '',
@@ -1141,7 +1271,14 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
   const nextTranscript = patch.transcriptText !== undefined ? patch.transcriptText : existing.transcriptText;
   const nextStyle = patch.captionStyle ?? existing.captionStyle;
   const nextCaptionsEnabled = patch.captionsEnabled !== undefined ? patch.captionsEnabled : existing.captionsEnabled;
-  const nextCropFocus = patch.cropFocus ?? existing.cropFocus;
+  const resolvedCrop =
+    patch.cropFocusX !== undefined
+      ? resolveCropFocusPair(patch.cropFocus, patch.cropFocusX)
+      : patch.cropFocus !== undefined
+        ? resolveCropFocusPair(patch.cropFocus, undefined)
+        : resolveCropFocusPair(existing.cropFocus, existing.cropFocusX);
+  const nextCropFocus = resolvedCrop.cropFocus;
+  const nextCropFocusX = resolvedCrop.cropFocusX;
   const nextTrimSilence = patch.trimSilence !== undefined ? patch.trimSilence : existing.trimSilence;
   const nextHookText = patch.hookText !== undefined ? patch.hookText.trim().slice(0, 90) : existing.hookText;
   const nextPostCaption = patch.postCaption !== undefined ? patch.postCaption.trim().slice(0, 800) : existing.postCaption;
@@ -1195,6 +1332,7 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
         caption_style = ?,
         captions_enabled = ?,
         crop_focus = ?,
+        crop_focus_x = ?,
         trim_silence = ?,
         hook_text = ?,
         post_caption = ?,
@@ -1219,6 +1357,7 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
     nextStyle,
     nextCaptionsEnabled ? 1 : 0,
     nextCropFocus,
+    nextCropFocusX,
     nextTrimSilence ? 1 : 0,
     nextHookText,
     nextPostCaption,
@@ -1990,8 +2129,8 @@ export function restoreWorkspaceBackup(raw: unknown): {
     `);
 
     const insCampaign = db.prepare(`
-      INSERT INTO campaigns (id, name, link, pay_per_1k_views, budget, allowed_platforms, deadline, source_footage_link, required_overlay_text, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO campaigns (id, name, link, pay_per_1k_views, budget, allowed_platforms, deadline, source_footage_link, required_overlay_text, terms_jargon, corrections_json, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.campaigns) {
       insCampaign.run(
@@ -2004,6 +2143,8 @@ export function restoreWorkspaceBackup(raw: unknown): {
         String(r.deadline ?? ''),
         String(r.source_footage_link ?? ''),
         String(r.required_overlay_text ?? ''),
+        String(r.terms_jargon ?? ''),
+        String(r.corrections_json ?? '[]'),
         String(r.status ?? 'active'),
         String(r.created_at ?? new Date().toISOString()),
         String(r.updated_at ?? new Date().toISOString())
@@ -2038,8 +2179,8 @@ export function restoreWorkspaceBackup(raw: unknown): {
     }
 
     const insVideo = db.prepare(`
-      INSERT INTO source_videos (id, campaign_id, file_name, file_path, duration_seconds, width, height, fps, transcript_json, transcribed_device, adapter_mode, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO source_videos (id, campaign_id, file_name, file_path, duration_seconds, width, height, fps, transcript_json, transcribed_device, terms_jargon, adapter_mode, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.source_videos) {
       insVideo.run(
@@ -2053,16 +2194,19 @@ export function restoreWorkspaceBackup(raw: unknown): {
         Number(r.fps ?? 30),
         String(r.transcript_json ?? '[]'),
         String(r.transcribed_device ?? ''),
+        String(r.terms_jargon ?? ''),
         String(r.adapter_mode ?? 'mock'),
         String(r.created_at ?? new Date().toISOString())
       );
     }
 
     const insClip = db.prepare(`
-      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, trim_silence, hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path, key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y, loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, crop_focus_x, trim_silence, hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path, key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y, loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.clips) {
+      const legacyCrop = String(r.crop_focus ?? 'center');
+      const fallbackCropX = legacyCrop === 'left' ? 0 : legacyCrop === 'right' ? 1 : 0.5;
       insClip.run(
         String(r.id),
         String(r.campaign_id),
@@ -2077,7 +2221,8 @@ export function restoreWorkspaceBackup(raw: unknown): {
         String(r.transcript_text ?? ''),
         String(r.caption_style ?? 'bold-bottom'),
         Number(r.captions_enabled ?? 1),
-        String(r.crop_focus ?? 'center'),
+        legacyCrop,
+        r.crop_focus_x !== undefined && r.crop_focus_x !== null ? Number(r.crop_focus_x) : fallbackCropX,
         Number(r.trim_silence ?? 0),
         String(r.hook_text ?? ''),
         String(r.post_caption ?? ''),

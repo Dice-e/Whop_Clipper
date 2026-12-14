@@ -20,7 +20,8 @@ import {
   scanAudioLoudnessPeaks,
 } from '../media/localCliAdapter.ts';
 import { getPublicLocalSettings } from '../settings.ts';
-import { extractCampaignGlossary } from './autoEditService.ts';
+import { extractCampaignGlossary, parseCampaignLengthBounds } from './autoEditService.ts';
+import { refineClipBoundaries } from './boundaryService.ts';
 import {
   callOllamaChatJson,
   checkOllamaStatus,
@@ -192,83 +193,216 @@ function collectTranscriptInRange(
   return overlapping.map((s) => s.transcript.trim()).filter(Boolean).join(' ').trim();
 }
 
-function scoreTranscriptWindowDeterministic(text: string, campaignKeywords: string[]): number {
-  const words = text.trim().split(/\s+/).filter(Boolean);
-  if (words.length < 8) return 1.5;
+export interface EditorialScoreBreakdown {
+  score: number;
+  reason: string;
+  notes: string[];
+}
 
+/**
+ * Evaluates a transcript candidate against editorial short-form rules (Phase 3.1):
+ * standalone sense, hook in first 3s, one idea coherence, natural sentence endings,
+ * campaign length bounds, and avoiding long dead-space gaps without payoff.
+ */
+export function evaluateEditorialCandidate(params: {
+  text: string;
+  startSeconds: number;
+  endSeconds: number;
+  minSeconds: number;
+  maxSeconds: number;
+  campaignKeywords: string[];
+  longestSilenceGapSeconds?: number;
+  hasLoudnessPeakInWindow?: boolean;
+}): EditorialScoreBreakdown {
+  const trimmed = params.text.trim();
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  const duration = Math.max(1, params.endSeconds - params.startSeconds);
+  const notes: string[] = [];
+
+  if (words.length < 6) {
+    return { score: 2.0, reason: 'Very little spoken dialogue', notes: ['short_speech'] };
+  }
+
+  let score = 4.5;
+
+  // 1. Standalone opening check (penalize orphan pronouns / conjunction starts)
+  const lowerStart = trimmed.toLowerCase();
+  const badOpenerMatch =
+    /^(and|but|so|or|because|however|then|also|meanwhile|anyway|furthermore|therefore|which|these|those|they|them|he|she|it|this|that)\b/i.exec(
+      lowerStart
+    );
+  const selfResolvedPronoun = /^(this is|that is|it is|they are|this was)\s+(why|how|what|when|the)/i.test(
+    lowerStart
+  );
+  if (badOpenerMatch && !selfResolvedPronoun) {
+    score -= 1.6;
+    notes.push(`contextless opener ("${badOpenerMatch[1]}")`);
+  }
+
+  // 2. Hook in first 3 seconds (~first 10 words)
+  const openingSnippet = words.slice(0, 10).join(' ');
+  const hookSignals =
+    openingSnippet.match(
+      /\b(why|how|what|never|always|secret|mistake|wait|stop|crazy|first|only|nobody|truth|problem|listen|watch|imagine|\d+)\b|\?/gi
+    ) ?? [];
+  if (hookSignals.length >= 1) {
+    score += 1.2;
+    notes.push('strong opening hook');
+  } else {
+    score -= 0.4;
+  }
+
+  // 3 & 4. Natural complete-sentence ending (penalize mid-thought / dangling endings)
+  const endsCleanly = /[.!?]["')\]]*$/.test(trimmed);
+  const danglingEnding = /\b(and|or|but|so|because|if|when|with|to|the|a|an|for|of|in|on|that|who|which)$/i.test(
+    trimmed.replace(/[.!?]+$/, '')
+  );
+  if (endsCleanly && !danglingEnding) {
+    score += 0.9;
+  } else {
+    score -= 1.5;
+    notes.push('incomplete trailing thought');
+  }
+
+  // 5. Length within campaign bounds
+  if (duration >= params.minSeconds && duration <= params.maxSeconds) {
+    score += 1.1;
+  } else if (duration >= params.minSeconds * 0.7 && duration <= params.maxSeconds * 1.2) {
+    score += 0.3;
+  } else {
+    score -= 1.1;
+    notes.push(`length ${Math.round(duration)}s outside ${params.minSeconds}-${params.maxSeconds}s`);
+  }
+
+  // 6. Speech-free dead-space penalty unless backed by an audio peak
+  if ((params.longestSilenceGapSeconds ?? 0) > 6 && !params.hasLoudnessPeakInWindow) {
+    score -= 1.2;
+    notes.push('long speech gap without payoff');
+  }
+
+  // Substantive editorial cues (story, opinion, surprise, actionable tip, campaign relevance)
   const opinionHits = (
-    text.match(
-      /\b(unpopular|honestly|truth|wrong|mistake|never|always|disagree|believe|problem|nobody|everyone|secret|actually|biggest|worst|best)\b/gi
+    trimmed.match(
+      /\b(unpopular|honestly|truth|wrong|mistake|disagree|believe|problem|nobody|everyone|secret|actually|biggest|worst|best)\b/gi
     ) ?? []
   ).length;
   const storyHits = (
-    text.match(/\b(when i|one day|remember|happened|story|suddenly|turned out|realized|asked me|told me)\b/gi) ??
+    trimmed.match(/\b(when i|one day|remember|happened|story|suddenly|turned out|realized|asked me|told me)\b/gi) ??
     []
   ).length;
   const tipHits = (
-    text.match(/\b(how to|step|tip|trick|rule|instead|avoid|make sure|here is|first|second|why you)\b/gi) ?? []
+    trimmed.match(/\b(how to|step|tip|trick|rule|instead|avoid|make sure|here is|first|second|why you)\b/gi) ?? []
   ).length;
   const surpriseHits = (
-    text.match(/\b(wait|what|crazy|insane|shocking|weird|turns out|surprised|no way|\?)\b/gi) ?? []
+    trimmed.match(/\b(wait|what|crazy|insane|shocking|weird|turns out|surprised|no way|\?)\b/gi) ?? []
   ).length;
-  const keywordHits = campaignKeywords.reduce(
-    (acc, kw) => (kw.length >= 3 && text.toLowerCase().includes(kw) ? acc + 1 : acc),
+  const keywordHits = params.campaignKeywords.reduce(
+    (acc, kw) => (kw.length >= 3 && trimmed.toLowerCase().includes(kw) ? acc + 1 : acc),
     0
   );
 
-  const lengthBonus = words.length >= 25 && words.length <= 130 ? 2 : 0.8;
-  const raw = 3.2 + lengthBonus + opinionHits * 0.9 + storyHits * 1.1 + tipHits * 0.9 + surpriseHits * 0.8 + keywordHits * 0.7;
-  return Math.round(Math.min(9.8, Math.max(1.0, raw)) * 10) / 10;
+  score += Math.min(2.6, opinionHits * 0.6 + storyHits * 0.8 + tipHits * 0.6 + surpriseHits * 0.55 + keywordHits * 0.45);
+  if (params.hasLoudnessPeakInWindow) {
+    score += 0.5;
+  }
+
+  const clamped = Math.round(Math.min(9.8, Math.max(1.0, score)) * 10) / 10;
+  let reason = 'Self-contained moment with clear hook and natural end';
+  if (storyHits > 0) reason = 'Self-contained story beat ending on complete thought';
+  else if (opinionHits > 0) reason = 'Strong opinion opening cleanly within campaign length';
+  else if (tipHits > 0) reason = 'Actionable tip starting cleanly and wrapping one idea';
+  else if (surpriseHits > 0) reason = 'High-interest reaction or surprise beat';
+  if (badOpenerMatch && !selfResolvedPronoun) {
+    reason = 'Solid insight (check opening phrase for standalone context)';
+  }
+
+  return { score: clamped, reason, notes };
+}
+
+function buildCandidateTitle(text: string, fallback: string): string {
+  const clean = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return fallback;
+  const firstSentence = clean.split(/[.!?]/)[0]?.trim() || clean;
+  if (firstSentence.length <= 54) return firstSentence;
+  const cut = firstSentence.slice(0, 54);
+  const sp = cut.lastIndexOf(' ');
+  return `${(sp >= 24 ? cut.slice(0, sp) : cut).trim()}...`;
 }
 
 function buildTranscriptWindows(
   units: SentenceUnit[],
   durationSeconds: number,
-  campaignKeywords: string[]
+  campaignKeywords: string[],
+  minSeconds = 25,
+  maxSeconds = 45
 ): Array<{
   startSeconds: number;
   endSeconds: number;
   text: string;
   baseScore: number;
+  reason: string;
+  selectionNotes: string[];
 }> {
   const windows: Array<{
     startSeconds: number;
     endSeconds: number;
     text: string;
     baseScore: number;
+    reason: string;
+    selectionNotes: string[];
   }> = [];
 
   for (let i = 0; i < units.length; i++) {
     const start = units[i].startSeconds;
     let end = units[i].endSeconds;
     const parts: string[] = [units[i].text];
+    let longestGap = 0;
     let j = i + 1;
-    while (j < units.length && end - start < 22) {
-      if (units[j].endSeconds - start > 58 && parts.length >= 1) break;
+
+    while (j < units.length && end - start < minSeconds) {
+      if (units[j].endSeconds - start > maxSeconds && parts.length >= 1) break;
+      const gap = Math.max(0, units[j].startSeconds - end);
+      if (gap > 4.5) break; // avoid chaining unrelated separated scenes
+      longestGap = Math.max(longestGap, gap);
       parts.push(units[j].text);
       end = units[j].endSeconds;
       j += 1;
     }
-    while (j < units.length && end - start < 40 && parts.length < 6) {
-      if (units[j].endSeconds - start > 56) break;
-      if (units[j].startSeconds - end > 3) break;
+
+    const idealMid = Math.min(maxSeconds, Math.round((minSeconds + maxSeconds) / 2));
+    while (j < units.length && end - start < idealMid && parts.length < 7) {
+      if (units[j].endSeconds - start > maxSeconds) break;
+      const gap = Math.max(0, units[j].startSeconds - end);
+      if (gap > 3.0) break;
+      longestGap = Math.max(longestGap, gap);
       parts.push(units[j].text);
       end = units[j].endSeconds;
       j += 1;
     }
 
     const paddedStart = Math.max(0, start - 0.4);
-    const paddedEnd = durationSeconds > 0 ? Math.min(durationSeconds, end + 0.3) : end + 0.3;
+    const paddedEnd = durationSeconds > 0 ? Math.min(durationSeconds, end + 0.35) : end + 0.35;
     if (paddedEnd - paddedStart < 6) continue;
     const text = parts.join(' ').replace(/\s+/g, ' ').trim();
+    const evaluation = evaluateEditorialCandidate({
+      text,
+      startSeconds: paddedStart,
+      endSeconds: paddedEnd,
+      minSeconds,
+      maxSeconds,
+      campaignKeywords,
+      longestSilenceGapSeconds: longestGap,
+    });
     windows.push({
       startSeconds: Math.round(paddedStart * 10) / 10,
       endSeconds: Math.round(paddedEnd * 10) / 10,
       text,
-      baseScore: scoreTranscriptWindowDeterministic(text, campaignKeywords),
+      baseScore: evaluation.score,
+      reason: evaluation.reason,
+      selectionNotes: evaluation.notes,
     });
 
-    // Advance by at least 2 sentences to create manageable, non-redundant windows across long videos.
+    // Advance by at least 1-2 units so we inspect varied openings without stalling
     i += Math.max(1, Math.floor((j - i) / 2) - 1);
   }
 
@@ -432,12 +566,15 @@ async function runAutoFindPipeline(
       try {
         const { transcriber } = getMediaServices();
         const glossaryTerms = extractCampaignGlossary(campaign);
+        const termsJargon = [campaign?.termsJargon || '', currentVideo.termsJargon || ''].filter(Boolean).join(', ');
         const tr = await transcriber.transcribeAndSuggestSegments({
           audioOrVideoPath: resolvedInput || currentVideo.fileName,
           model: settings.whisperModel,
           preferredDevice: settings.whisperDevice,
           durationHintSeconds: totalDuration,
           terms: glossaryTerms,
+          termsJargon,
+          videoType: videoTypeRequested,
         });
         const saved = saveSourceVideoTranscript(currentVideo.id, tr.segments, tr.deviceUsed, tr.adapter);
         if (saved) currentVideo = saved;
@@ -509,8 +646,12 @@ async function runAutoFindPipeline(
     // Step 2: Gather up to 30 non-overlapping candidates across the whole video
     const campaignKeywords = [
       ...(campaign?.name.toLowerCase().split(/\W+/) ?? []),
+      ...(campaign?.termsJargon?.toLowerCase().split(/\W+/) ?? []),
       ...(campaign?.rules.flatMap((r) => r.ruleText.toLowerCase().split(/\W+/)) ?? []),
     ].filter((w) => w.length >= 4);
+    const { minSeconds: targetMinSeconds, maxSeconds: targetMaxSeconds } = parseCampaignLengthBounds(
+      campaign?.rules.map((r) => r.ruleText) ?? []
+    );
 
     let baseCandidates: AutoFindCandidate[] = [];
 
@@ -527,13 +668,16 @@ async function runAutoFindPipeline(
         );
         baseCandidates = peaks.map((p, idx) => {
           const text = collectTranscriptInRange(currentVideo.segments, p.startSeconds, p.endSeconds);
+          const hook = buildFallbackHookFromText(text, resolvedType === 'sports' ? 'Watch this play' : 'Watch this moment');
           return {
             id: `cand_${idx + 1}`,
+            title: buildCandidateTitle(text, hook),
             startSeconds: p.startSeconds,
             endSeconds: p.endSeconds,
             score: p.score,
-            reason: `Audio peak +${p.surgeDb.toFixed(1)}dB above surrounding level`,
-            hook: buildFallbackHookFromText(text, resolvedType === 'sports' ? 'Watch this play' : 'Watch this moment'),
+            scoreIsEstimated: true,
+            reason: `Audio surge +${p.surgeDb.toFixed(1)}dB above surrounding baseline`,
+            hook,
             transcriptText: text,
             loudnessDb: p.peakDb,
             source: 'loudness',
@@ -544,7 +688,13 @@ async function runAutoFindPipeline(
       // Video without decodable audio or mock mode -> sample evenly across the whole video
       if (baseCandidates.length === 0) {
         const units = buildSentenceUnits(currentVideo.segments);
-        const windows = buildTranscriptWindows(units, totalDuration, campaignKeywords);
+        const windows = buildTranscriptWindows(
+          units,
+          totalDuration,
+          campaignKeywords,
+          targetMinSeconds,
+          targetMaxSeconds
+        );
         if (windows.length > 0) {
           const picked = selectNonOverlapping(
             windows.map((w) => ({ ...w, score: w.baseScore })),
@@ -553,26 +703,31 @@ async function runAutoFindPipeline(
           );
           baseCandidates = picked.map((w, idx) => ({
             id: `cand_${idx + 1}`,
+            title: buildCandidateTitle(w.text, 'Key moment'),
             startSeconds: w.startSeconds,
             endSeconds: w.endSeconds,
             score: w.score,
-            reason: 'Selected from transcript moment',
+            scoreIsEstimated: true,
+            reason: w.reason,
             hook: buildFallbackHookFromText(w.text, 'Key moment'),
             transcriptText: w.text,
             loudnessDb: null,
             source: 'transcript',
+            selectionNotes: w.selectionNotes,
           }));
         } else {
           const count = Math.min(30, Math.max(4, Math.floor(totalDuration / 15)));
           const step = totalDuration / count;
           baseCandidates = Array.from({ length: count }, (_, idx) => {
             const start = Math.round(idx * step * 10) / 10;
-            const end = Math.round(Math.min(totalDuration, start + 13) * 10) / 10;
+            const end = Math.round(Math.min(totalDuration, start + Math.min(targetMaxSeconds, 20)) * 10) / 10;
             return {
               id: `cand_${idx + 1}`,
+              title: `Visual window ${idx + 1}`,
               startSeconds: start,
               endSeconds: end,
               score: 5,
+              scoreIsEstimated: true,
               reason: mediaInfo.audioStreamSpecifier
                 ? 'Sampled window across timeline'
                 : 'No audio track — visual window sample',
@@ -585,27 +740,33 @@ async function runAutoFindPipeline(
         }
       }
     } else {
-      // Talking & Other: evaluate ALL transcript segments in chunks, complete sentences only.
+      // Talking & Other: evaluate ALL transcript segments in chunks against editorial tests, complete sentences only.
       const units = buildSentenceUnits(currentVideo.segments);
-      const allWindows = buildTranscriptWindows(units, totalDuration, campaignKeywords);
+      const allWindows = buildTranscriptWindows(
+        units,
+        totalDuration,
+        campaignKeywords,
+        targetMinSeconds,
+        targetMaxSeconds
+      );
 
       if (allWindows.length > 0) {
         snapshot.phase = `Scanning ${allWindows.length} sentence windows across full transcript...`;
-        const aiScores = new Map<number, { score: number; reason?: string }>();
+        const aiScores = new Map<number, { score: number; reason?: string; hook?: string }>();
         let transcriptJsonError = false;
 
         if (ollamaStatus.online && modelUsed) {
-          const chunkSize = 12;
+          const chunkSize = 10;
           for (let offset = 0; offset < allWindows.length; offset += chunkSize) {
             if (signal.aborted) throw new Error('Cancelled');
             const chunk = allWindows.slice(offset, offset + chunkSize);
             const res = await callOllamaChatJson<{
-              picks?: Array<{ id?: number; score?: number; reason?: string }>;
+              picks?: Array<{ id?: number; score?: number; reason?: string; hook?: string }>;
             }>({
               baseUrl: ollamaStatus.baseUrl,
               model: modelUsed,
               system:
-                'Rate each transcript window from 0 to 10 for strong opinions, compelling stories, surprises, or useful tips. Never invent quotes or stats. Reply strictly in JSON: {"picks":[{"id":0,"score":8.5,"reason":"under 10 words"}]}.',
+                `Evaluate each window against editorial short-form rules: standalone sense (no contextless openers), strong hook in first 3s, one clear idea, complete ending, target ${targetMinSeconds}-${targetMaxSeconds}s. Never invent quotes or stats. Reply strictly in JSON: {"picks":[{"id":0,"score":8.5,"reason":"one crisp sentence","hook":"under 40 chars"}]}.`,
               user: JSON.stringify({
                 videoType: resolvedType,
                 campaignName: campaign?.name || '',
@@ -613,7 +774,8 @@ async function runAutoFindPipeline(
                   id: offset + localIdx,
                   start: w.startSeconds,
                   end: w.endSeconds,
-                  text: w.text.slice(0, 340),
+                  duration: Math.round((w.endSeconds - w.startSeconds) * 10) / 10,
+                  text: w.text.slice(0, 380),
                 })),
               }),
               numCtx: 8192,
@@ -628,7 +790,8 @@ async function runAutoFindPipeline(
                 if (Number.isInteger(idx) && idx >= 0 && idx < allWindows.length && Number.isFinite(sc)) {
                   aiScores.set(idx, {
                     score: Math.max(0, Math.min(10, Math.round(sc * 10) / 10)),
-                    reason: typeof item.reason === 'string' ? clampWords(item.reason, 9, 65) : undefined,
+                    reason: typeof item.reason === 'string' ? clampWords(item.reason, 14, 100) : undefined,
+                    hook: typeof item.hook === 'string' ? clampHook(item.hook) : undefined,
                   });
                 }
               }
@@ -645,25 +808,30 @@ async function runAutoFindPipeline(
             endSeconds: w.endSeconds,
             text: w.text,
             score: ai ? ai.score : w.baseScore,
-            reason: ai?.reason || 'Strong talking point in transcript',
+            reason: ai?.reason || w.reason,
+            hook: ai?.hook || buildFallbackHookFromText(w.text, 'Key takeaway'),
+            selectionNotes: w.selectionNotes,
           };
         });
 
         const selected = selectNonOverlapping(scoredWindows, 30, totalDuration);
         baseCandidates = selected.map((w, idx) => ({
           id: `cand_${idx + 1}`,
+          title: buildCandidateTitle(w.text, `Clip ${idx + 1}`),
           startSeconds: w.startSeconds,
           endSeconds: w.endSeconds,
           score: w.score,
+          scoreIsEstimated: true,
           reason: w.reason,
-          hook: buildFallbackHookFromText(w.text, 'Key takeaway'),
+          hook: w.hook,
           transcriptText: w.text,
           loudnessDb: null,
           source: 'transcript',
+          selectionNotes: w.selectionNotes,
         }));
 
         if (transcriptJsonError && aiScores.size === 0) {
-          snapshot.notes = 'Ollama returned invalid JSON on transcript chunks; kept deterministic transcript scores.';
+          snapshot.notes = 'Ollama returned invalid JSON on transcript chunks; kept deterministic editorial scores.';
         }
       } else if (hasLocalFile && mediaInfo.audioStreamSpecifier) {
         snapshot.phase = 'No speech detected — scanning audio loudness peaks...';
@@ -677,9 +845,11 @@ async function runAutoFindPipeline(
         );
         baseCandidates = peaks.map((p, idx) => ({
           id: `cand_${idx + 1}`,
+          title: `Audio Peak ${idx + 1}`,
           startSeconds: p.startSeconds,
           endSeconds: p.endSeconds,
           score: p.score,
+          scoreIsEstimated: true,
           reason: `Audio peak +${p.surgeDb.toFixed(1)}dB above baseline`,
           hook: 'Watch this moment',
           transcriptText: '',
@@ -691,12 +861,14 @@ async function runAutoFindPipeline(
         const step = totalDuration / count;
         baseCandidates = Array.from({ length: count }, (_, idx) => {
           const start = Math.round(idx * step * 10) / 10;
-          const end = Math.round(Math.min(totalDuration, start + 18) * 10) / 10;
+          const end = Math.round(Math.min(totalDuration, start + Math.min(targetMaxSeconds, 25)) * 10) / 10;
           return {
             id: `cand_${idx + 1}`,
+            title: `Timeline Sample ${idx + 1}`,
             startSeconds: start,
             endSeconds: end,
             score: 5,
+            scoreIsEstimated: true,
             reason: 'Sampled timeline window',
             hook: 'Key moment',
             transcriptText: '',
@@ -801,10 +973,33 @@ async function runAutoFindPipeline(
 
     if (signal.aborted) throw new Error('Cancelled');
 
-    // Top 10 ranked candidates
-    const top10 = [...baseCandidates]
+    // Refine boundaries of top 10 so cuts breathe naturally and never chop mid-word or leave black lead-in
+    const top10Raw = [...baseCandidates]
       .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds)
       .slice(0, 10);
+
+    const unitsForSnap = buildSentenceUnits(currentVideo.segments);
+    const top10 = await Promise.all(
+      top10Raw.map(async (cand) => {
+        const snapped = await refineClipBoundaries({
+          startSeconds: cand.startSeconds,
+          endSeconds: cand.endSeconds,
+          sourceDuration: totalDuration,
+          segments: currentVideo.segments,
+          sentenceUnits: unitsForSnap,
+          ffmpegPath: hasLocalFile ? settings.ffmpegPath : undefined,
+          inputPath: hasLocalFile ? resolvedInput : undefined,
+          minDurationSeconds: 6,
+          maxDurationSeconds: Math.max(targetMaxSeconds, cand.endSeconds - cand.startSeconds + 2),
+        });
+        return {
+          ...cand,
+          startSeconds: snapped.startSeconds,
+          endSeconds: snapped.endSeconds,
+          scoreIsEstimated: true,
+        };
+      })
+    );
 
     snapshot.candidates = top10;
     snapshot.status = 'completed';
