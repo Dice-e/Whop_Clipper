@@ -6,6 +6,7 @@ import type {
   CaptionStyle,
   CropFocus,
   DownloadFootageResult,
+  ExportManifest,
   MediaProbeResult,
   TranscriptSegmentSuggestion,
   TranscriptWordTiming,
@@ -43,34 +44,105 @@ function formatSrtTimestamp(seconds: number): string {
   return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
 }
 
-function chunkWords(words: TranscriptWordTiming[], size: number) {
-  const chunks: TranscriptWordTiming[][] = [];
+export interface CaptionChunk {
+  words: TranscriptWordTiming[];
+  start: number;
+  end: number;
+}
+
+export function chunkWords(words: TranscriptWordTiming[], maxWords = 6): CaptionChunk[] {
+  const cleanWords = words.filter((w) => w.word && w.word.trim().length > 0);
+  if (cleanWords.length === 0) return [];
+
+  const rawChunks: TranscriptWordTiming[][] = [];
   let current: TranscriptWordTiming[] = [];
-  for (const word of words) {
+
+  for (const word of cleanWords) {
     const previous = current[current.length - 1];
-    // Start a new caption when it is full or the speaker pauses.
-    if (current.length === size || (previous && word.start - previous.end > 0.6)) {
-      chunks.push(current);
+    const token = word.word.trim();
+    const prevToken = previous?.word.trim() || '';
+    const gap = previous ? word.start - previous.end : 0;
+    const candidateLen =
+      current.reduce((acc, w) => acc + w.word.trim().length, 0) + current.length + token.length;
+
+    const shouldBreak =
+      current.length > 0 &&
+      (gap > 0.85 ||
+        /[.!?]["')\]]*$/.test(prevToken) ||
+        (/[,;:]$/.test(prevToken) && current.length >= 3) ||
+        current.length >= maxWords ||
+        candidateLen > 36);
+
+    if (shouldBreak) {
+      rawChunks.push(current);
       current = [];
     }
     current.push(word);
   }
-  if (current.length) chunks.push(current);
+  if (current.length) rawChunks.push(current);
 
-  return chunks.map((chunk, i) => {
+  // Merge lonely 1-2 word trailing fragments into the preceding caption when combined stays <= 7 words.
+  const merged: TranscriptWordTiming[][] = [];
+  for (const chunk of rawChunks) {
+    const prev = merged[merged.length - 1];
+    if (prev && chunk.length <= 2 && prev.length + chunk.length <= 7) {
+      const gap = chunk[0].start - prev[prev.length - 1].end;
+      const prevEndsHard = /[.!?]["')\]]*$/.test(prev[prev.length - 1].word.trim());
+      if (gap <= 0.85 && (!prevEndsHard || chunk.length === 1)) {
+        prev.push(...chunk);
+        continue;
+      }
+    }
+    merged.push([...chunk]);
+  }
+
+  return merged.map((chunk, i) => {
     const start = chunk[0].start;
-    const nextStart = chunks[i + 1]?.[0].start ?? Infinity;
-    const end = Math.max(start + 0.1, Math.min(nextStart, chunk[chunk.length - 1].end + 0.3));
+    const lastEnd = chunk[chunk.length - 1].end;
+    const nextStart = merged[i + 1]?.[0].start;
+    const hasNext = nextStart !== undefined;
+    const pauseToNext = hasNext ? nextStart - lastEnd : Infinity;
+    const end =
+      hasNext && pauseToNext <= 0.85
+        ? Math.max(start + 0.15, nextStart)
+        : Math.max(start + 0.15, lastEnd + 0.45);
     return { words: chunk, start, end };
   });
 }
 
-function buildSrt(words: TranscriptWordTiming[]): string {
-  return chunkWords(words, 5)
-    .map(
-      (c, i) =>
-        `${i + 1}\n${formatSrtTimestamp(c.start)} --> ${formatSrtTimestamp(c.end)}\n${c.words.map((w) => w.word).join(' ')}\n`
-    )
+export function splitCaptionWordsIntoBalancedLines(words: TranscriptWordTiming[]): TranscriptWordTiming[][] {
+  const joined = words.map((w) => w.word.trim()).join(' ');
+  if (words.length < 3 || joined.length <= 18) {
+    return [words];
+  }
+  let bestIdx = 1;
+  let bestDiff = Infinity;
+  for (let i = 1; i < words.length; i++) {
+    const l1 = words
+      .slice(0, i)
+      .map((w) => w.word.trim())
+      .join(' ').length;
+    const l2 = words
+      .slice(i)
+      .map((w) => w.word.trim())
+      .join(' ').length;
+    const diff = Math.abs(l1 - l2);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+    }
+  }
+  return [words.slice(0, bestIdx), words.slice(bestIdx)];
+}
+
+export function buildSrt(words: TranscriptWordTiming[]): string {
+  return chunkWords(words, 6)
+    .map((c, i) => {
+      const lines = splitCaptionWordsIntoBalancedLines(c.words)
+        .map((line) => line.map((w) => w.word.trim()).join(' '))
+        .join('\n');
+      return `${i + 1}\n${formatSrtTimestamp(c.start)} --> ${formatSrtTimestamp(c.end)}\n${lines}\n`;
+    })
     .join('\n');
 }
 
@@ -83,51 +155,117 @@ function formatAssTimestamp(seconds: number): string {
   return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
 }
 
-function escapeAssText(text: string): string {
-  return text.replace(/\\/g, '\\\\').replace(/\{/g, '(').replace(/\}/g, ')');
+export function escapeAssText(text: string): string {
+  return text
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/\{/g, '(')
+    .replace(/\}/g, ')');
 }
 
-function buildWordHighlightAss(words: TranscriptWordTiming[]): string {
-  if (words.length === 0) return '';
+export function resolveBundledFontsDir(): { dir: string | null; usingBundledFont: boolean; fontFamily: string } {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const candidates = [
+    process.env.WHOP_CLIPPER_FONTS_DIR?.trim() || '',
+    resourcesPath ? path.join(resourcesPath, 'fonts') : '',
+    path.resolve(process.cwd(), 'assets', 'fonts'),
+  ].filter(Boolean);
 
+  for (const dir of candidates) {
+    try {
+      const ttf = path.join(dir, 'Poppins-ExtraBold.ttf');
+      if (fs.existsSync(ttf) && fs.statSync(ttf).isFile()) {
+        return { dir, usingBundledFont: true, fontFamily: 'Poppins ExtraBold' };
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return { dir: null, usingBundledFont: false, fontFamily: 'Arial Bold' };
+}
+
+export function getAssStyleDefinition(
+  style: CaptionStyle,
+  fontName = 'Poppins ExtraBold',
+  boldFlag = 0
+): { name: string; line: string } {
+  switch (style) {
+    case 'center-highlight':
+      return {
+        name: 'CenterHighlight',
+        // BorderStyle=3 draws a box using OutlineColour (&H90000000 semi-transparent black)
+        line: `Style: CenterHighlight,${fontName},120,&H00FFFFFF,&H00FFFFFF,&H90000000,&H90000000,${boldFlag},0,0,0,100,100,0,0,3,8,2,5,60,60,0,1`,
+      };
+    case 'minimal-clean':
+      return {
+        name: 'MinimalClean',
+        line: `Style: MinimalClean,${fontName},96,&H00FFFFFF,&H00FFFFFF,&H00111111,&H64000000,${boldFlag},0,0,0,100,100,0,0,1,5,1,2,60,60,260,1`,
+      };
+    case 'word-highlight':
+      return {
+        name: 'WordHighlight',
+        // PrimaryColour is active spoken yellow (&H0000FFFF); SecondaryColour is upcoming white (&H00FFFFFF)
+        line: `Style: WordHighlight,${fontName},118,&H0000FFFF,&H00FFFFFF,&H00000000,&H64000000,${boldFlag},0,0,0,100,100,0,0,1,8,2,2,50,50,300,1`,
+      };
+    case 'bold-bottom':
+    default:
+      return {
+        name: 'BoldBottom',
+        line: `Style: BoldBottom,${fontName},132,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,${boldFlag},0,0,0,100,100,0,0,1,8,2,2,50,50,300,1`,
+      };
+  }
+}
+
+export function buildStyledAss(
+  words: TranscriptWordTiming[],
+  style: CaptionStyle,
+  options?: { fontName?: string; boldFlag?: number }
+): string {
+  const chunks = chunkWords(words, 6);
+  if (chunks.length === 0) return '';
+
+  const fontName = options?.fontName ?? 'Poppins ExtraBold';
+  const boldFlag = options?.boldFlag ?? (fontName === 'Poppins ExtraBold' ? 0 : -1);
+  const styleDef = getAssStyleDefinition(style, fontName, boldFlag);
   const header = [
     '[Script Info]',
     'ScriptType: v4.00+',
     'PlayResX: 1080',
     'PlayResY: 1920',
+    'WrapStyle: 2',
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    'Style: WordHighlight,Arial,62,&H0000FFFF,&H00FFFFFF,&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,4,2,2,48,48,260,1',
+    styleDef.line,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
   ];
 
-  const events = chunkWords(words, 4).map((c) => {
-    const karaokeLine = c.words
-      .map((w, i) => {
-        // Highlight each word until the next one begins.
-        const until = c.words[i + 1]?.start ?? c.end;
-        return `{\\kf${Math.max(1, Math.round((until - w.start) * 100))}}${escapeAssText(w.word)}`;
-      })
-      .join(' ');
-    return `Dialogue: 0,${formatAssTimestamp(c.start)},${formatAssTimestamp(c.end)},WordHighlight,,0,0,0,,${karaokeLine}`;
+  const events = chunks.map((c) => {
+    const balancedLines = splitCaptionWordsIntoBalancedLines(c.words);
+    if (style === 'word-highlight') {
+      let flatIdx = 0;
+      const lineStrings = balancedLines.map((lineWords) =>
+        lineWords
+          .map((w) => {
+            const until = c.words[flatIdx + 1]?.start ?? c.end;
+            flatIdx += 1;
+            return `{\\kf${Math.max(1, Math.round((until - w.start) * 100))}}${escapeAssText(w.word.trim())}`;
+          })
+          .join(' ')
+      );
+      return `Dialogue: 0,${formatAssTimestamp(c.start)},${formatAssTimestamp(c.end)},${styleDef.name},,0,0,0,,${lineStrings.join('\\N')}`;
+    }
+
+    const text = balancedLines
+      .map((lineWords) => lineWords.map((w) => escapeAssText(w.word.trim())).join(' '))
+      .join('\\N');
+    return `Dialogue: 0,${formatAssTimestamp(c.start)},${formatAssTimestamp(c.end)},${styleDef.name},,0,0,0,,${text}`;
   });
 
   return [...header, ...events].join('\n');
-}
-
-function getAssForceStyle(style: CaptionStyle): string {
-  switch (style) {
-    case 'center-highlight':
-      return 'FontName=Arial,FontSize=22,Bold=1,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BackColour=&H80000000,Outline=2,Shadow=1,Alignment=5';
-    case 'minimal-clean':
-      return 'FontName=Arial,FontSize=17,Bold=0,PrimaryColour=&H00FFFFFF,OutlineColour=&H00111111,Outline=1,Shadow=0,Alignment=2,MarginV=55';
-    case 'bold-bottom':
-    default:
-      return 'FontName=Arial,FontSize=21,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,Shadow=1,Alignment=2,MarginV=70';
-  }
 }
 
 function getCropFilter(cropFocus?: CropFocus, height = 1920): string {
@@ -142,18 +280,33 @@ function getCropFilter(cropFocus?: CropFocus, height = 1920): string {
   }
 }
 
-function getZoomFilters(zoomMode: VideoZoomMode | undefined, durationSeconds: number): string[] {
+function getZoomFilters(
+  zoomMode: VideoZoomMode | undefined,
+  durationSeconds: number,
+  zoomCenterX = 0.5,
+  zoomCenterY = 0.5,
+  resetPts = false
+): string[] {
+  if (!zoomMode || zoomMode === 'none') return [];
   const safeDur = Math.max(1, Math.round(durationSeconds * 10) / 10);
+  const zx = Math.max(0.05, Math.min(0.95, Number.isFinite(zoomCenterX) ? zoomCenterX : 0.5));
+  const zy = Math.max(0.05, Math.min(0.95, Number.isFinite(zoomCenterY) ? zoomCenterY : 0.5));
+  const prefix = resetPts ? ['setpts=PTS-STARTPTS'] : [];
+
   if (zoomMode === 'slow-push') {
     return [
-      `scale=w='trunc(1080*(1+0.12*min(t/${safeDur},1))/2)*2':h='trunc(1920*(1+0.12*min(t/${safeDur},1))/2)*2':eval=frame`,
-      'crop=1080:1920:(iw-1080)/2:(ih-1920)/2',
+      ...prefix,
+      `scale=w='trunc(1080*(1+0.18*min(t/${safeDur},1))/2)*2':h='trunc(1920*(1+0.18*min(t/${safeDur},1))/2)*2':eval=frame`,
+      `crop=1080:1920:'(iw-1080)*${zx.toFixed(3)}':'(ih-1920)*${zy.toFixed(3)}'`,
+      'setsar=1',
     ];
   }
   if (zoomMode === 'punch-in') {
     return [
-      `scale=w='trunc(1080*(1+0.12*lt(mod(t,6),3))/2)*2':h='trunc(1920*(1+0.12*lt(mod(t,6),3))/2)*2':eval=frame`,
-      'crop=1080:1920:(iw-1080)/2:(ih-1920)/2',
+      ...prefix,
+      `scale=w='trunc(1080*(1+0.15*lt(mod(t,6),3))/2)*2':h='trunc(1920*(1+0.15*lt(mod(t,6),3))/2)*2':eval=frame`,
+      `crop=1080:1920:'(iw-1080)*${zx.toFixed(3)}':'(ih-1920)*${zy.toFixed(3)}'`,
+      'setsar=1',
     ];
   }
   return [];
@@ -644,6 +797,25 @@ function resolveInsideDir(baseDir: string, fileName: string): string {
   return resolved;
 }
 
+function getAppVersion(): string {
+  const candidates = [
+    path.resolve(process.cwd(), 'package.json'),
+  ];
+  for (const pkgPath of candidates) {
+    try {
+      if (fs.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+        if (typeof parsed.version === 'string' && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return '1.0.0';
+}
+
 /**
  * Local Windows / Desktop implementation backed by FFmpeg CLI.
  * Invokes binaries directly via execFile (never shell: true).
@@ -776,8 +948,16 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     const tempFilesToCleanup: string[] = [];
     const postFilters: string[] = [];
 
-    // 1. Optional Dynamic Zoom
-    postFilters.push(...getZoomFilters(options.zoomMode, duration));
+    // 1. Optional Dynamic Zoom (respects zoomCenterX/Y and guarantees t starts at 0)
+    postFilters.push(
+      ...getZoomFilters(
+        options.zoomMode,
+        duration,
+        options.zoomCenterX,
+        options.zoomCenterY,
+        !trim && !kmActive
+      )
+    );
 
     // 2. Optional On-Screen Hook Banner (first 4.5s) & Required Campaign Text (whole clip)
     const wrappedHook = wrapHookTextForBanner(options.hookText || '');
@@ -808,27 +988,36 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       );
     }
 
-    // 3. Optional Burned-In Captions
+    // 3. Optional Burned-In Captions (1080x1920 ASS across all styles) + .srt sidecar
+    const fontInfo = resolveBundledFontsDir();
     let hasSubtitles = false;
+    let savedSrtPath: string | undefined;
+    let usedFallbackFont = false;
+    if (words.length > 0) {
+      const srtSidecarContent = buildSrt(words);
+      if (srtSidecarContent) {
+        const sidecarPath = resolveInsideDir(settings.outputDir, `${baseName}.srt`);
+        fs.writeFileSync(sidecarPath, srtSidecarContent, 'utf8');
+        savedSrtPath = sidecarPath;
+      }
+    }
+
     if (options.captionsEnabled && options.transcriptText.trim().length > 0) {
-      if (options.captionStyle === 'word-highlight') {
-        const assContent = buildWordHighlightAss(words);
-        if (assContent) {
-          const tempAssPath = resolveInsideDir(settings.outputDir, `${baseName}.ass`);
-          fs.writeFileSync(tempAssPath, assContent, 'utf8');
-          tempFilesToCleanup.push(tempAssPath);
-          postFilters.push(`ass='${escapeFfmpegFilterPath(tempAssPath)}'`);
-          hasSubtitles = true;
-        }
-      } else {
-        const srtContent = buildSrt(words);
-        if (srtContent) {
-          const tempSrtPath = resolveInsideDir(settings.outputDir, `${baseName}.srt`);
-          fs.writeFileSync(tempSrtPath, srtContent, 'utf8');
-          tempFilesToCleanup.push(tempSrtPath);
-          const forceStyle = getAssForceStyle(options.captionStyle);
-          postFilters.push(`subtitles='${escapeFfmpegFilterPath(tempSrtPath)}':force_style='${forceStyle}'`);
-          hasSubtitles = true;
+      const assContent = buildStyledAss(words, options.captionStyle, {
+        fontName: fontInfo.fontFamily,
+        boldFlag: fontInfo.usingBundledFont ? 0 : -1,
+      });
+      if (assContent) {
+        const tempAssPath = resolveInsideDir(settings.outputDir, `${baseName}.ass`);
+        fs.writeFileSync(tempAssPath, assContent, 'utf8');
+        tempFilesToCleanup.push(tempAssPath);
+        const assFilter = fontInfo.dir
+          ? `ass='${escapeFfmpegFilterPath(tempAssPath)}':fontsdir='${escapeFfmpegFilterPath(fontInfo.dir)}'`
+          : `ass='${escapeFfmpegFilterPath(tempAssPath)}'`;
+        postFilters.push(assFilter);
+        hasSubtitles = true;
+        if (!fontInfo.usingBundledFont) {
+          usedFallbackFont = true;
         }
       }
     }
@@ -995,6 +1184,21 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       graphParts.push(`[1:v]scale=160:-1[logo]`, `[vbase][logo]overlay=x=W-w-44:y=60[vout]`);
     }
 
+    // Normalize audio to -14 LUFS / -1.5 dBTP when enabled and a decodable audio stream exists
+    const loudnessEnabled = options.loudnessNormalize !== false;
+    const loudnessApplied = Boolean(mappedAudioSpec && loudnessEnabled);
+    if (mappedAudioSpec) {
+      const audioPadIn = mappedAudioSpec.startsWith('[') ? mappedAudioSpec : `[${mappedAudioSpec}]`;
+      if (loudnessEnabled) {
+        graphParts.push(
+          `${audioPadIn}aresample=48000:async=1,asetnsamples=n=1024:p=0,asetpts=N/SR/TB,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[anorm]`
+        );
+      } else {
+        graphParts.push(`${audioPadIn}aresample=48000[anorm]`);
+      }
+      mappedAudioSpec = '[anorm]';
+    }
+
     args.push('-filter_complex', graphParts.join(';'), '-map', validOverlay ? '[vout]' : '[vbase]');
 
     if (mappedAudioSpec) {
@@ -1003,7 +1207,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '20');
     if (mappedAudioSpec) {
-      args.push('-c:a', 'aac', '-b:a', '160k');
+      args.push('-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2');
     }
     args.push('-movflags', '+faststart', outputPath);
 
@@ -1019,6 +1223,59 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       }
     }
 
+    const exportedDurationSeconds = Math.round(duration * 100) / 100;
+    const manifestPath = resolveInsideDir(settings.outputDir, `${baseName}.export.json`);
+    const manifest: ExportManifest = {
+      sourceFileName: path.basename(resolvedInput),
+      sourceStartSeconds: options.startSeconds,
+      sourceEndSeconds: options.endSeconds,
+      exportedDurationSeconds,
+      cropFocus: options.cropFocus || 'center',
+      layoutMode: options.layoutMode || 'single',
+      captionStyle: options.captionStyle,
+      captionsEnabled: Boolean(options.captionsEnabled),
+      advancedEdits: {
+        trimSilence: Boolean(trim),
+        zoomMode: options.zoomMode || 'none',
+        keyMomentZoom: kmZoomActive,
+        keyMomentSlowMo: kmSlowActive ? slowMoRate : 1,
+        keyMomentStart: kmActive ? Math.round(activeKmStart * 100) / 100 : null,
+        keyMomentEnd: kmActive ? Math.round(activeKmEnd * 100) / 100 : null,
+        hookText: wrappedHook,
+        splitScreen: isSplitScreen,
+        logoOverlay: Boolean(validOverlay),
+        requiredOverlayText: wrappedRequiredText,
+      },
+      loudnessNormalization: {
+        enabled: loudnessEnabled,
+        applied: loudnessApplied,
+        targetLufs: -14,
+        targetTruePeakDbTp: -1.5,
+        lra: 11,
+      },
+      encoder: {
+        videoCodec: 'libx264',
+        crf: 20,
+        preset: 'fast',
+        pixFmt: 'yuv420p',
+        audioCodec: mappedAudioSpec ? 'aac' : null,
+        audioBitrate: mappedAudioSpec ? '160k' : null,
+        sampleRate: mappedAudioSpec ? 48000 : null,
+        channels: mappedAudioSpec ? 2 : null,
+      },
+      resolution: '1080x1920',
+      fps: Math.round((mediaInfo.fps || 30) * 100) / 100,
+      finalCheckWarnings: [],
+      appVersion: getAppVersion(),
+      exportedAt: new Date().toISOString(),
+      sidecars: {
+        mp4Path: outputPath,
+        srtPath: savedSrtPath ?? null,
+        manifestPath,
+      },
+    };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
     const activeEffects = [
       isSplitScreen ? 'split-screen' : `${options.cropFocus || 'center'} crop`,
       mediaInfo.isHdr ? 'HDR->SDR tonemapped' : '',
@@ -1027,7 +1284,15 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       kmZoomActive ? 'key-moment 1.3x zoom' : '',
       wrappedHook ? 'hook banner' : '',
       wrappedRequiredText ? 'required campaign text' : '',
-      hasSubtitles ? `${options.captionStyle} captions` : '',
+      hasSubtitles ? `${options.captionStyle} captions (${fontInfo.fontFamily})` : '',
+      usedFallbackFont ? 'Fallback font: Arial Bold (bundled Poppins ExtraBold missing)' : '',
+      savedSrtPath ? '.srt sidecar' : '',
+      '.export.json manifest',
+      !mappedAudioSpec
+        ? 'no audio stream (video-only)'
+        : loudnessApplied
+          ? '-14 LUFS audio (48kHz stereo)'
+          : 'raw audio (48kHz stereo, loudness norm off)',
       validOverlay ? 'logo overlay' : '',
       trim ? 'silence-trimmed' : '',
     ].filter(Boolean);
@@ -1035,7 +1300,10 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     return {
       adapter: 'local',
       outputPath,
-      durationSeconds: Math.round(duration * 100) / 100,
+      srtPath: savedSrtPath,
+      manifestPath,
+      manifest,
+      durationSeconds: exportedDurationSeconds,
       notes: `Exported locally to 1080x1920 MP4 (${activeEffects.join(', ')}) via FFmpeg.`,
     };
   }
@@ -1144,10 +1412,13 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
       'import json, sys',
       'from faster_whisper import WhisperModel',
       'video_path, model_size, device = sys.argv[1], sys.argv[2], sys.argv[3]',
+      'terms_prompt = sys.argv[4].strip() if len(sys.argv) > 4 else ""',
       'def run_model(dev):',
       '  compute = "float16" if dev == "cuda" else "int8"',
       '  m = WhisperModel(model_size, device=dev, compute_type=compute)',
-      '  segs, info = m.transcribe(video_path, vad_filter=True, word_timestamps=True)',
+      '  kwargs = {"vad_filter": True, "word_timestamps": True}',
+      '  if terms_prompt: kwargs["initial_prompt"] = terms_prompt',
+      '  segs, info = m.transcribe(video_path, **kwargs)',
       '  raw = []',
       '  for s in segs:',
       '    if not s.text.strip(): continue',
@@ -1184,7 +1455,8 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
       currentEnd = seg.end;
 
       const span = currentEnd - currentStart;
-      if (span >= 24) {
+      const endsSentence = /[.!?]["')\]]*$/.test(seg.text.trim());
+      if ((span >= 24 && endsSentence) || span >= 44) {
         const joined = buffer.join(' ');
         grouped.push({
           id: `seg_${grouped.length + 1}`,
@@ -1237,9 +1509,15 @@ export class LocalCliTranscriberAdapter implements TranscriberAdapter {
       };
     }
 
+    const cleanTerms = (options.terms ?? [])
+      .map((t) => t.replace(/[\r\n\t]+/g, ' ').trim())
+      .filter((t) => t.length >= 2)
+      .slice(0, 24);
+    const termsPrompt = cleanTerms.length > 0 ? cleanTerms.join(', ').slice(0, 220) : '';
+
     const { stdout } = await execFileAsync(
       pythonExe,
-      ['-c', this.buildInlineScript(), resolved, options.model, options.preferredDevice],
+      ['-c', this.buildInlineScript(), resolved, options.model, options.preferredDevice, termsPrompt],
       { maxBuffer: 20 * 1024 * 1024 }
     );
 

@@ -32,6 +32,7 @@ import {
   validateCampaignInput,
 } from '../db.ts';
 import { getMediaServices } from '../media/index.ts';
+import { getRequiredLogoOverlayPath } from '../media/naming.ts';
 import { getPublicLocalSettings } from '../settings.ts';
 import { parseCampaignBrief } from './campaignParser.ts';
 import { autoSuggestBestClips, checkOllamaStatus, generateClipHooksAndCaption } from './ollamaAi.ts';
@@ -366,6 +367,11 @@ async function executeAssistantAction(
         captionsEnabled: args.captionsEnabled !== false,
         cropFocus,
         trimSilence: Boolean(args.trimSilence),
+        hookText: '',
+        zoomMode: 'none',
+        layoutMode: 'single',
+        overlayAssetPath: getRequiredLogoOverlayPath(campaign),
+        loudnessNormalize: true,
       });
 
       return {
@@ -622,9 +628,7 @@ async function executeAssistantAction(
         maxClips: 3,
       });
 
-      const defaultLogo = campaign.materials.find(
-        (m) => m.materialType === 'asset' && /\.(png|jpe?g|webp)$/i.test(m.filePath || m.fileName)
-      );
+      const defaultLogoPath = getRequiredLogoOverlayPath(campaign);
 
       for (const pick of suggestions.picks) {
         createClip({
@@ -640,11 +644,12 @@ async function executeAssistantAction(
           captionStyle: 'bold-bottom',
           captionsEnabled: true,
           cropFocus: 'center',
-          trimSilence: true,
-          hookText: pick.hookText,
-          zoomMode: pick.zoomMode,
+          trimSilence: false,
+          hookText: '',
+          zoomMode: 'none',
           layoutMode: 'single',
-          overlayAssetPath: defaultLogo?.filePath || '',
+          overlayAssetPath: defaultLogoPath,
+          loudnessNormalize: true,
         });
       }
 

@@ -42,7 +42,12 @@ import {
   validateCampaignInput,
 } from './server/db.ts';
 import { runScopedAppAssistant } from './server/integrations/appAssistant.ts';
-import { autoEditExistingClip, autoEditFromCandidate } from './server/integrations/autoEditService.ts';
+import {
+  autoEditExistingClip,
+  autoEditFromCandidate,
+  buildPostingPackForClips,
+  extractCampaignGlossary,
+} from './server/integrations/autoEditService.ts';
 import {
   cancelAutoFindJob,
   getAutoFindJob,
@@ -60,6 +65,11 @@ import {
 } from './server/integrations/ollamaAi.ts';
 import { inspectWhopCampaignUrl, syncWhopApiCampaigns } from './server/integrations/whopApi.ts';
 import { getMediaServices } from './server/media/index.ts';
+import {
+  buildExportBaseName,
+  getRequiredLogoOverlayPath,
+  resolvePublishQueueArtifactPaths,
+} from './server/media/naming.ts';
 import { isLoopbackHostHeader, isLoopbackRemoteAddress, isValidOverlayImageExtension } from './server/security.ts';
 import { getPublicLocalSettings, updateLocalSettings } from './server/settings.ts';
 import {
@@ -70,10 +80,12 @@ import {
   type Clip,
   type ClipStatus,
   type CropFocus,
+  type ExportManifest,
   type KeyMomentSlowMo,
   type LocalSettingsUpdate,
   type McpInstallTarget,
   type Platform,
+  type PublishQueueArtifactsResult,
   type SubmissionStatus,
   type VideoLayoutMode,
   type VideoTypeOption,
@@ -312,12 +324,14 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       }
 
       const settings = getPublicLocalSettings();
+      const campaign = video.campaignId ? getCampaignById(video.campaignId) : null;
       const { transcriber } = getMediaServices();
       const result = await transcriber.transcribeAndSuggestSegments({
         audioOrVideoPath: video.filePath || video.fileName,
         model: settings.whisperModel,
         preferredDevice: settings.whisperDevice,
         durationHintSeconds: video.durationSeconds,
+        terms: extractCampaignGlossary(campaign),
       });
 
       const updated = saveSourceVideoTranscript(
@@ -363,6 +377,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
           model: settings.whisperModel,
           preferredDevice: settings.whisperDevice,
           durationHintSeconds: currentVideo.durationSeconds,
+          terms: extractCampaignGlossary(campaign),
         });
         const saved = saveSourceVideoTranscript(
           currentVideo.id,
@@ -380,10 +395,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         maxClips: typeof body.maxClips === 'number' ? body.maxClips : 3,
       });
 
-      const matchedLogo = campaign.materials.find((m) =>
-        /\.(png|jpe?g|webp)$/i.test(m.filePath || m.fileName)
-      );
-      const defaultOverlayAsset = matchedLogo ? matchedLogo.filePath || matchedLogo.fileName : '';
+      const defaultOverlayAsset = getRequiredLogoOverlayPath(campaign);
 
       const createdClips: Clip[] = [];
       for (const pick of suggested.picks) {
@@ -397,14 +409,15 @@ export function createApp(options: { localOnly?: boolean } = {}) {
           startSeconds: pick.startSeconds,
           endSeconds: pick.endSeconds,
           transcriptText: pick.transcriptText,
-          captionStyle: 'word-highlight',
+          captionStyle: 'bold-bottom',
           captionsEnabled: true,
           cropFocus: 'center',
           trimSilence: false,
-          hookText: pick.hookText,
-          zoomMode: pick.zoomMode,
+          hookText: '',
+          zoomMode: 'none',
           layoutMode: 'single',
           overlayAssetPath: defaultOverlayAsset,
+          loudnessNormalize: true,
         });
         createdClips.push(clip);
       }
@@ -642,6 +655,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         zoomMode,
         layoutMode,
         overlayAssetPath,
+        loudnessNormalize: body.loudnessNormalize !== false,
         keyMomentStart: body.keyMomentStart !== undefined && body.keyMomentStart !== null ? Number(body.keyMomentStart) : null,
         keyMomentEnd: body.keyMomentEnd !== undefined && body.keyMomentEnd !== null ? Number(body.keyMomentEnd) : null,
         keyMomentSlowMo: kmSlowMo,
@@ -697,6 +711,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
           ? (body.layoutMode as VideoLayoutMode)
           : undefined,
         overlayAssetPath: nextOverlayAssetPath,
+        loudnessNormalize: typeof body.loudnessNormalize === 'boolean' ? body.loudnessNormalize : undefined,
         keyMomentStart:
           body.keyMomentStart === null
             ? null
@@ -805,8 +820,11 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         return;
       }
 
-      const safeTitle = clip.title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'clip';
-      const outputFileName = `${safeTitle}_${clip.id.slice(-6)}_9x16.mp4`;
+      const settings = getPublicLocalSettings();
+      const campaignClips = listClips(clip.campaignId);
+      const allClips = listClips();
+      const baseName = buildExportBaseName(clip, campaignClips, allClips, settings.outputDir);
+      const outputFileName = `${baseName}.mp4`;
 
       const campaign = getCampaignById(clip.campaignId);
       const { mediaProcessor } = getMediaServices();
@@ -828,6 +846,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         zoomMode: clip.zoomMode,
         layoutMode: clip.layoutMode,
         overlayAssetPath: clip.overlayAssetPath,
+        loudnessNormalize: clip.loudnessNormalize,
         keyMomentStart: clip.keyMomentStart,
         keyMomentEnd: clip.keyMomentEnd,
         keyMomentSlowMo: clip.keyMomentSlowMo,
@@ -858,6 +877,15 @@ export function createApp(options: { localOnly?: boolean } = {}) {
             : 'Final check skipped. Current clip settings were kept.',
       }));
 
+      if (exportRes.manifest && exportRes.manifestPath && fs.existsSync(exportRes.manifestPath)) {
+        exportRes.manifest.finalCheckWarnings = finalCheck.warnings;
+        try {
+          fs.writeFileSync(exportRes.manifestPath, JSON.stringify(exportRes.manifest, null, 2), 'utf8');
+        } catch {
+          // Non-fatal: manifest stays intact even if warning append fails
+        }
+      }
+
       res.json({ clip: updated, exportResult: exportRes, finalCheck });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to export vertical clip.' });
@@ -881,6 +909,31 @@ export function createApp(options: { localOnly?: boolean } = {}) {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to run final AI check.',
+      });
+    }
+  });
+
+  app.post('/api/clips/posting-pack', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { clipIds?: unknown };
+      const ids = Array.isArray(body.clipIds)
+        ? body.clipIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 30)
+        : [];
+      if (ids.length === 0) {
+        res.status(400).json({ error: 'Select at least one clip to build a posting pack.' });
+        return;
+      }
+      const clips = ids.map((id) => getClipById(id)).filter((c): c is Clip => Boolean(c));
+      if (clips.length === 0) {
+        res.status(404).json({ error: 'No matching clips found.' });
+        return;
+      }
+      const campaign = clips[0]?.campaignId ? getCampaignById(clips[0].campaignId) : null;
+      const postingPack = buildPostingPackForClips(clips, campaign);
+      res.json({ postingPack });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to build posting pack.',
       });
     }
   });
@@ -975,7 +1028,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
     }
   });
 
-  app.post('/api/publish-queue/:id/open-folder', async (req, res) => {
+  app.get('/api/publish-queue/:id/artifacts', (req, res) => {
     try {
       const item = getPublishQueueItemById(req.params.id);
       if (!item) {
@@ -984,27 +1037,96 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       }
 
       const settings = getPublicLocalSettings();
-      const filePath = item.outputFilePath || path.join(settings.outputDir, item.sourceFileName || '');
-      const folderPath = item.outputFilePath ? path.dirname(item.outputFilePath) : settings.outputDir;
+      const { mp4Path, srtPath, manifestPath } = resolvePublishQueueArtifactPaths(item, settings.outputDir);
+      const mp4Exists = Boolean(item.outputFilePath) && fs.existsSync(mp4Path);
+      const srtExists = Boolean(item.outputFilePath) && fs.existsSync(srtPath);
+      const manifestExists = Boolean(item.outputFilePath) && fs.existsSync(manifestPath);
+
+      let srtPreview: string | null = null;
+      if (srtExists) {
+        try {
+          srtPreview = fs.readFileSync(srtPath, 'utf8').slice(0, 4000);
+        } catch {
+          srtPreview = null;
+        }
+      }
+
+      let manifest: ExportManifest | null = null;
+      if (manifestExists) {
+        try {
+          manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ExportManifest;
+        } catch {
+          manifest = null;
+        }
+      }
+
+      const payload: PublishQueueArtifactsResult = {
+        mp4Path,
+        srtPath,
+        manifestPath,
+        mp4Exists,
+        srtExists,
+        manifestExists,
+        srtPreview,
+        manifest,
+      };
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to inspect clip artifacts.' });
+    }
+  });
+
+  app.post('/api/publish-queue/:id/open-folder', async (req, res) => {
+    try {
+      const item = getPublishQueueItemById(req.params.id);
+      if (!item) {
+        res.status(404).json({ error: 'Queue item not found.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { target?: unknown };
+      const target =
+        body.target === 'mp4' ||
+        body.target === 'srt' ||
+        body.target === 'manifest' ||
+        body.target === 'folder'
+          ? body.target
+          : 'mp4';
+
+      const settings = getPublicLocalSettings();
+      const { folderPath, mp4Path, srtPath, manifestPath } = resolvePublishQueueArtifactPaths(
+        item,
+        settings.outputDir
+      );
+      const targetFile =
+        target === 'srt' ? srtPath : target === 'manifest' ? manifestPath : mp4Path;
 
       if (settings.mediaMode === 'local') {
         const resolvedFolder = path.resolve(folderPath);
-        const resolvedFile = path.resolve(filePath);
+        const resolvedTarget = path.resolve(targetFile);
         if (!fs.existsSync(resolvedFolder)) {
           fs.mkdirSync(resolvedFolder, { recursive: true });
         }
 
         try {
           if (process.platform === 'win32') {
-            if (item.outputFilePath && fs.existsSync(resolvedFile)) {
-              await execFileAsync('explorer.exe', ['/select,', resolvedFile]);
+            if (target !== 'folder' && item.outputFilePath && fs.existsSync(resolvedTarget)) {
+              await execFileAsync('explorer.exe', ['/select,', resolvedTarget]);
             } else {
               await execFileAsync('explorer.exe', [resolvedFolder]);
             }
           } else if (process.platform === 'darwin') {
-            await execFileAsync('open', [resolvedFolder]);
+            if (target !== 'folder' && item.outputFilePath && fs.existsSync(resolvedTarget)) {
+              await execFileAsync('open', ['-R', resolvedTarget]);
+            } else {
+              await execFileAsync('open', [resolvedFolder]);
+            }
           } else {
-            await execFileAsync('xdg-open', [resolvedFolder]);
+            if ((target === 'srt' || target === 'manifest') && item.outputFilePath && fs.existsSync(resolvedTarget)) {
+              await execFileAsync('xdg-open', [resolvedTarget]);
+            } else {
+              await execFileAsync('xdg-open', [resolvedFolder]);
+            }
           }
         } catch {
           // explorer.exe on Windows often returns exit code 1 even after opening the folder
@@ -1014,8 +1136,13 @@ export function createApp(options: { localOnly?: boolean } = {}) {
           adapter: 'local',
           opened: true,
           folderPath: resolvedFolder,
-          filePath: resolvedFile,
-          notes: 'Opened clip folder locally.',
+          filePath: resolvedTarget,
+          notes:
+            target === 'srt'
+              ? 'Opened subtitle sidecar (.srt) location locally.'
+              : target === 'manifest'
+                ? 'Opened export manifest (.export.json) location locally.'
+                : 'Opened clip folder locally.',
         });
         return;
       }
@@ -1024,7 +1151,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         adapter: 'mock',
         opened: false,
         folderPath,
-        filePath,
+        filePath: targetFile,
         notes: 'Preview sandbox cannot open Windows File Explorer. Run locally on Windows to launch Explorer directly, or copy the folder path.',
       });
     } catch (err) {

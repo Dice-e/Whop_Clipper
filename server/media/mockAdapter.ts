@@ -66,13 +66,72 @@ export class MockMediaProcessorAdapter implements MediaProcessorAdapter {
         : '';
     const kmZoomLabel = hasKm && options.keyMomentZoom ? ', key-moment 1.3x zoom' : '';
 
+    const loudnessEnabled = options.loudnessNormalize !== false;
+    const loudnessLabel = loudnessEnabled ? '-14 LUFS audio' : 'raw audio (loudness norm off)';
+    const srtPath =
+      options.transcriptText?.trim().length > 0
+        ? outputPath.replace(/\.mp4$/i, '.srt')
+        : undefined;
+    const manifestPath = outputPath.replace(/\.mp4$/i, '.export.json');
+
     return {
       adapter: 'mock',
       outputPath,
+      srtPath,
+      manifestPath,
+      manifest: {
+        sourceFileName: path.basename(options.inputPath || 'imported_video.mp4'),
+        sourceStartSeconds: options.startSeconds,
+        sourceEndSeconds: options.endSeconds,
+        exportedDurationSeconds: duration,
+        cropFocus: options.cropFocus || 'center',
+        layoutMode: options.layoutMode || 'single',
+        captionStyle: options.captionStyle,
+        captionsEnabled: options.captionsEnabled,
+        advancedEdits: {
+          trimSilence: Boolean(options.trimSilence),
+          zoomMode: options.zoomMode || 'none',
+          keyMomentZoom: Boolean(hasKm && options.keyMomentZoom),
+          keyMomentSlowMo: hasKm && options.keyMomentSlowMo ? options.keyMomentSlowMo : 1,
+          keyMomentStart: hasKm ? options.keyMomentStart ?? null : null,
+          keyMomentEnd: hasKm ? options.keyMomentEnd ?? null : null,
+          hookText: options.hookText?.trim() || '',
+          splitScreen: options.layoutMode === 'split-screen',
+          logoOverlay: Boolean(options.overlayAssetPath?.trim()),
+          requiredOverlayText: options.requiredOverlayText?.trim() || '',
+        },
+        loudnessNormalization: {
+          enabled: loudnessEnabled,
+          applied: loudnessEnabled,
+          targetLufs: -14,
+          targetTruePeakDbTp: -1.5,
+          lra: 11,
+        },
+        encoder: {
+          videoCodec: 'libx264',
+          crf: 20,
+          preset: 'fast',
+          pixFmt: 'yuv420p',
+          audioCodec: 'aac',
+          audioBitrate: '160k',
+          sampleRate: 48000,
+          channels: 2,
+        },
+        resolution: '1080x1920',
+        fps: 60,
+        finalCheckWarnings: [],
+        appVersion: '1.0.0',
+        exportedAt: new Date().toISOString(),
+        sidecars: {
+          mp4Path: outputPath,
+          srtPath: srtPath ?? null,
+          manifestPath,
+        },
+      },
       durationSeconds: duration,
       notes: options.captionsEnabled
-        ? `Preview export recorded (${options.captionStyle} captions, ${layoutLabel}${zoomLabel}${hookLabel}${requiredTextLabel}${logoLabel}${silenceNote}${kmSlowLabel}${kmZoomLabel}). Run locally on Windows for real FFmpeg encoding.`
-        : `Preview export recorded (${layoutLabel}${zoomLabel}${hookLabel}${requiredTextLabel}${logoLabel}${silenceNote}${kmSlowLabel}${kmZoomLabel}, no captions). Run locally on Windows for real FFmpeg encoding.`,
+        ? `Preview export recorded (${options.captionStyle} captions, ${loudnessLabel}, ${layoutLabel}${zoomLabel}${hookLabel}${requiredTextLabel}${logoLabel}${silenceNote}${kmSlowLabel}${kmZoomLabel}). Run locally on Windows for real FFmpeg encoding.`
+        : `Preview export recorded (${loudnessLabel}, ${layoutLabel}${zoomLabel}${hookLabel}${requiredTextLabel}${logoLabel}${silenceNote}${kmSlowLabel}${kmZoomLabel}, no captions). Run locally on Windows for real FFmpeg encoding.`,
     };
   }
 

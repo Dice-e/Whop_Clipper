@@ -144,6 +144,7 @@ export function getDb(): DatabaseSync {
       key_moment_zoom INTEGER NOT NULL DEFAULT 0,
       zoom_center_x REAL NOT NULL DEFAULT 0.5,
       zoom_center_y REAL NOT NULL DEFAULT 0.5,
+      loudness_normalize INTEGER NOT NULL DEFAULT 1,
       output_file_path TEXT NOT NULL DEFAULT '',
       adapter_mode TEXT NOT NULL DEFAULT 'mock',
       export_notes TEXT NOT NULL DEFAULT '',
@@ -223,6 +224,7 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'clips', 'key_moment_zoom', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'clips', 'zoom_center_x', 'REAL NOT NULL DEFAULT 0.5');
   ensureColumn(db, 'clips', 'zoom_center_y', 'REAL NOT NULL DEFAULT 0.5');
+  ensureColumn(db, 'clips', 'loudness_normalize', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'clips', 'output_file_path', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'adapter_mode', "TEXT NOT NULL DEFAULT 'mock'");
   ensureColumn(db, 'clips', 'export_notes', "TEXT NOT NULL DEFAULT ''");
@@ -900,6 +902,7 @@ interface RawClipRow {
   key_moment_zoom: number;
   zoom_center_x: number;
   zoom_center_y: number;
+  loudness_normalize?: number;
   output_file_path: string;
   adapter_mode: 'mock' | 'local';
   export_notes: string;
@@ -982,6 +985,7 @@ export function listClips(campaignId?: string): Clip[] {
     keyMomentZoom: row.key_moment_zoom === 1,
     zoomCenterX: Number.isFinite(Number(row.zoom_center_x)) ? Number(row.zoom_center_x) : 0.5,
     zoomCenterY: Number.isFinite(Number(row.zoom_center_y)) ? Number(row.zoom_center_y) : 0.5,
+    loudnessNormalize: row.loudness_normalize === undefined || row.loudness_normalize === null ? true : row.loudness_normalize === 1,
     outputFilePath: row.output_file_path,
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     exportNotes: row.export_notes,
@@ -1032,6 +1036,7 @@ export function getClipById(id: string): Clip | null {
     keyMomentZoom: row.key_moment_zoom === 1,
     zoomCenterX: Number.isFinite(Number(row.zoom_center_x)) ? Number(row.zoom_center_x) : 0.5,
     zoomCenterY: Number.isFinite(Number(row.zoom_center_y)) ? Number(row.zoom_center_y) : 0.5,
+    loudnessNormalize: row.loudness_normalize === undefined || row.loudness_normalize === null ? true : row.loudness_normalize === 1,
     outputFilePath: row.output_file_path,
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     exportNotes: row.export_notes,
@@ -1084,8 +1089,8 @@ export function createClip(input: ClipCreateInput): Clip {
       caption_style, captions_enabled, crop_focus, trim_silence,
       hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path,
       key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y,
-      output_file_path, adapter_mode, export_notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
+      loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
   `).run(
     id,
     input.campaignId,
@@ -1112,6 +1117,7 @@ export function createClip(input: ClipCreateInput): Clip {
     input.keyMomentZoom ? 1 : 0,
     Math.round(zoomCenterX * 1000) / 1000,
     Math.round(zoomCenterY * 1000) / 1000,
+    input.loudnessNormalize === false ? 0 : 1,
     now,
     now
   );
@@ -1175,6 +1181,8 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
     patch.zoomCenterY !== undefined && Number.isFinite(Number(patch.zoomCenterY))
       ? Math.round(Math.max(0.05, Math.min(0.95, Number(patch.zoomCenterY))) * 1000) / 1000
       : existing.zoomCenterY;
+  const nextLoudnessNormalize =
+    patch.loudnessNormalize !== undefined ? Boolean(patch.loudnessNormalize) : existing.loudnessNormalize;
   const nextStatus = patch.status ?? existing.status;
   const now = new Date().toISOString();
 
@@ -1199,6 +1207,7 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
         key_moment_zoom = ?,
         zoom_center_x = ?,
         zoom_center_y = ?,
+        loudness_normalize = ?,
         status = ?,
         updated_at = ?
     WHERE id = ?
@@ -1222,6 +1231,7 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
     nextKmZoom ? 1 : 0,
     nextZoomCenterX,
     nextZoomCenterY,
+    nextLoudnessNormalize ? 1 : 0,
     nextStatus,
     now,
     id
@@ -2049,8 +2059,8 @@ export function restoreWorkspaceBackup(raw: unknown): {
     }
 
     const insClip = db.prepare(`
-      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, trim_silence, hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path, key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y, output_file_path, adapter_mode, export_notes, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, trim_silence, hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path, key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y, loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.clips) {
       insClip.run(
@@ -2080,6 +2090,7 @@ export function restoreWorkspaceBackup(raw: unknown): {
         Number(r.key_moment_zoom ?? 0),
         Number(r.zoom_center_x ?? 0.5),
         Number(r.zoom_center_y ?? 0.5),
+        r.loudness_normalize === undefined || r.loudness_normalize === null ? 1 : Number(r.loudness_normalize),
         String(r.output_file_path ?? ''),
         String(r.adapter_mode ?? 'mock'),
         String(r.export_notes ?? ''),

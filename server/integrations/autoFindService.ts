@@ -20,6 +20,7 @@ import {
   scanAudioLoudnessPeaks,
 } from '../media/localCliAdapter.ts';
 import { getPublicLocalSettings } from '../settings.ts';
+import { extractCampaignGlossary } from './autoEditService.ts';
 import {
   callOllamaChatJson,
   checkOllamaStatus,
@@ -256,12 +257,13 @@ function buildTranscriptWindows(
       j += 1;
     }
 
-    const clampedEnd = durationSeconds > 0 ? Math.min(durationSeconds, end) : end;
-    if (clampedEnd - start < 6) continue;
+    const paddedStart = Math.max(0, start - 0.4);
+    const paddedEnd = durationSeconds > 0 ? Math.min(durationSeconds, end + 0.3) : end + 0.3;
+    if (paddedEnd - paddedStart < 6) continue;
     const text = parts.join(' ').replace(/\s+/g, ' ').trim();
     windows.push({
-      startSeconds: Math.round(start * 10) / 10,
-      endSeconds: Math.round(clampedEnd * 10) / 10,
+      startSeconds: Math.round(paddedStart * 10) / 10,
+      endSeconds: Math.round(paddedEnd * 10) / 10,
       text,
       baseScore: scoreTranscriptWindowDeterministic(text, campaignKeywords),
     });
@@ -429,11 +431,13 @@ async function runAutoFindPipeline(
       snapshot.phase = 'Transcribing spoken audio with faster-whisper...';
       try {
         const { transcriber } = getMediaServices();
+        const glossaryTerms = extractCampaignGlossary(campaign);
         const tr = await transcriber.transcribeAndSuggestSegments({
           audioOrVideoPath: resolvedInput || currentVideo.fileName,
           model: settings.whisperModel,
           preferredDevice: settings.whisperDevice,
           durationHintSeconds: totalDuration,
+          terms: glossaryTerms,
         });
         const saved = saveSourceVideoTranscript(currentVideo.id, tr.segments, tr.deviceUsed, tr.adapter);
         if (saved) currentVideo = saved;

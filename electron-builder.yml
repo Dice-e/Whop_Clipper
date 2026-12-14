@@ -10,6 +10,9 @@ files:
   - electron/icon.png
   - package.json
   - "!**/*.map"
+extraResources:
+  - from: assets/fonts
+    to: fonts
 win:
   icon: electron/icon.png
   target:

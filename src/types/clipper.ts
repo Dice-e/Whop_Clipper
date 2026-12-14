@@ -227,6 +227,7 @@ export interface Clip {
   keyMomentZoom: boolean;
   zoomCenterX: number;
   zoomCenterY: number;
+  loudnessNormalize: boolean;
   outputFilePath: string;
   adapterMode: 'mock' | 'local';
   exportNotes: string;
@@ -260,6 +261,7 @@ export interface ClipCreateInput {
   keyMomentZoom?: boolean;
   zoomCenterX?: number;
   zoomCenterY?: number;
+  loudnessNormalize?: boolean;
 }
 
 export interface ClipUpdateInput {
@@ -282,6 +284,7 @@ export interface ClipUpdateInput {
   keyMomentZoom?: boolean;
   zoomCenterX?: number;
   zoomCenterY?: number;
+  loudnessNormalize?: boolean;
   status?: ClipStatus;
 }
 
@@ -368,6 +371,24 @@ export interface FinalCheckResult {
   notes: string;
 }
 
+export interface PostingPackItem {
+  clipId: string;
+  orderIndex: number;
+  title: string;
+  hookText: string;
+  caption: string;
+  hashtags: string;
+  durationSeconds: number;
+  outputFilePath: string;
+}
+
+export interface PostingPackResult {
+  campaignName: string;
+  suggestedOrderNote: string;
+  items: PostingPackItem[];
+  formattedText: string;
+}
+
 // Stage 3: Publishing Queue types
 
 export type PublishReviewStatus = 'pending_review' | 'approved' | 'posted';
@@ -410,6 +431,67 @@ export interface PublishQueueUpdateInput {
   hashtags?: string;
   platform?: Platform;
   plannedDate?: string;
+}
+
+export interface ExportManifest {
+  sourceFileName: string;
+  sourceStartSeconds: number;
+  sourceEndSeconds: number;
+  exportedDurationSeconds: number;
+  cropFocus: CropFocus;
+  layoutMode: VideoLayoutMode;
+  captionStyle: CaptionStyle;
+  captionsEnabled: boolean;
+  advancedEdits: {
+    trimSilence: boolean;
+    zoomMode: VideoZoomMode;
+    keyMomentZoom: boolean;
+    keyMomentSlowMo: KeyMomentSlowMo;
+    keyMomentStart: number | null;
+    keyMomentEnd: number | null;
+    hookText: string;
+    splitScreen: boolean;
+    logoOverlay: boolean;
+    requiredOverlayText: string;
+  };
+  loudnessNormalization: {
+    enabled: boolean;
+    applied: boolean;
+    targetLufs: number;
+    targetTruePeakDbTp: number;
+    lra: number;
+  };
+  encoder: {
+    videoCodec: string;
+    crf: number;
+    preset: string;
+    pixFmt: string;
+    audioCodec: string | null;
+    audioBitrate: string | null;
+    sampleRate: number | null;
+    channels: number | null;
+  };
+  resolution: string;
+  fps: number;
+  finalCheckWarnings: FinalCheckWarning[];
+  appVersion: string;
+  exportedAt: string;
+  sidecars: {
+    mp4Path: string;
+    srtPath: string | null;
+    manifestPath: string;
+  };
+}
+
+export interface PublishQueueArtifactsResult {
+  mp4Path: string;
+  srtPath: string;
+  manifestPath: string;
+  mp4Exists: boolean;
+  srtExists: boolean;
+  manifestExists: boolean;
+  srtPreview: string | null;
+  manifest: ExportManifest | null;
 }
 
 export interface OpenFolderResult {

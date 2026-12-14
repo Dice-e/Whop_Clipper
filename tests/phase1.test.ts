@@ -1,0 +1,682 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { promisify } from 'node:util';
+import type { Campaign, Clip, ExportManifest, TranscriptWordTiming } from '../src/types/clipper.ts';
+
+const execFileAsync = promisify(execFile);
+
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'whop-clipper-phase1-'));
+const TEST_DATA_DIR = path.join(TEST_ROOT, 'data');
+const TEST_OUT_DIR = path.join(TEST_ROOT, 'exports');
+fs.mkdirSync(TEST_DATA_DIR, { recursive: true });
+fs.mkdirSync(TEST_OUT_DIR, { recursive: true });
+
+process.env.WHOP_CLIPPER_DATA_DIR = TEST_DATA_DIR;
+
+const {
+  closeDb,
+  createCampaign,
+  createClip,
+  listClips,
+  markClipExported,
+  updateClip,
+} = await import('../server/db.ts');
+const { updateLocalSettings } = await import('../server/settings.ts');
+const {
+  buildSrt,
+  buildStyledAss,
+  chunkWords,
+  escapeAssText,
+  getAssStyleDefinition,
+  LocalCliMediaProcessorAdapter,
+  resolveBundledFontsDir,
+  splitCaptionWordsIntoBalancedLines,
+} = await import('../server/media/localCliAdapter.ts');
+const {
+  buildExportBaseName,
+  campaignRequiresLogoOverlay,
+  getRequiredLogoOverlayPath,
+} = await import('../server/media/naming.ts');
+
+async function analyzeLoudness(ffmpegPath: string, filePath: string): Promise<{ inputI: number; inputTp: number }> {
+  const { stderr } = await execFileAsync(
+    ffmpegPath,
+    ['-hide_banner', '-i', filePath, '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json', '-f', 'null', '-'],
+    { maxBuffer: 10 * 1024 * 1024 }
+  );
+  const jsonStart = stderr.lastIndexOf('{');
+  const jsonEnd = stderr.lastIndexOf('}');
+  assert.ok(jsonStart >= 0 && jsonEnd > jsonStart, `loudnorm JSON missing in stderr: ${stderr}`);
+  const parsed = JSON.parse(stderr.slice(jsonStart, jsonEnd + 1)) as {
+    input_i: string;
+    input_tp: string;
+  };
+  return {
+    inputI: Number(parsed.input_i),
+    inputTp: Number(parsed.input_tp),
+  };
+}
+
+async function probeStreams(ffprobePath: string, filePath: string): Promise<{
+  width: number;
+  height: number;
+  pixFmt: string;
+  fps: number;
+  videoDuration: number;
+  audioCodec: string | null;
+  sampleRate: number | null;
+  channels: number | null;
+  audioDuration: number | null;
+}> {
+  const { stdout } = await execFileAsync(ffprobePath, [
+    '-v',
+    'error',
+    '-show_entries',
+    'stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,sample_rate,channels,duration',
+    '-show_entries',
+    'format=duration',
+    '-of',
+    'json',
+    filePath,
+  ]);
+  const parsed = JSON.parse(stdout) as {
+    streams?: Array<{
+      codec_type?: string;
+      codec_name?: string;
+      width?: number;
+      height?: number;
+      pix_fmt?: string;
+      r_frame_rate?: string;
+      sample_rate?: string;
+      channels?: number;
+      duration?: string;
+    }>;
+    format?: { duration?: string };
+  };
+  const v = parsed.streams?.find((s) => s.codec_type === 'video');
+  const a = parsed.streams?.find((s) => s.codec_type === 'audio');
+  const [nStr, dStr] = (v?.r_frame_rate || '30/1').split('/');
+  const fps = Number(dStr) ? Number(nStr) / Number(dStr) : 30;
+  return {
+    width: Number(v?.width || 0),
+    height: Number(v?.height || 0),
+    pixFmt: v?.pix_fmt || '',
+    fps,
+    videoDuration: Number(v?.duration || parsed.format?.duration || 0),
+    audioCodec: a?.codec_name ?? null,
+    sampleRate: a?.sample_rate ? Number(a.sample_rate) : null,
+    channels: a?.channels ? Number(a.channels) : null,
+    audioDuration: a?.duration ? Number(a.duration) : null,
+  };
+}
+
+async function measureFrameWhiteTextMetrics(
+  ffmpegPath: string,
+  videoPath: string,
+  timestampSeconds: number,
+  outPngPath?: string
+): Promise<{
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  lineHeightsPx: number[];
+  pixelCount: number;
+}> {
+  if (outPngPath) {
+    await execFileAsync(ffmpegPath, [
+      '-y',
+      '-ss',
+      String(timestampSeconds),
+      '-i',
+      videoPath,
+      '-frames:v',
+      '1',
+      outPngPath,
+    ]);
+  }
+  const { stdout } = await execFileAsync(
+    ffmpegPath,
+    [
+      '-ss',
+      String(timestampSeconds),
+      '-i',
+      videoPath,
+      '-frames:v',
+      '1',
+      '-f',
+      'rawvideo',
+      '-pix_fmt',
+      'rgb24',
+      'pipe:1',
+    ],
+    { encoding: 'buffer', maxBuffer: 12 * 1024 * 1024 }
+  );
+
+  const width = 1080;
+  const height = 1920;
+  assert.equal(stdout.length, width * height * 3, 'Expected 1080x1920 rgb24 frame');
+
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  let pixelCount = 0;
+  const rowHasWhite = new Array<boolean>(height).fill(false);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 3;
+      const r = stdout[idx];
+      const g = stdout[idx + 1];
+      const b = stdout[idx + 2];
+      if (r >= 235 && g >= 235 && b >= 235) {
+        pixelCount += 1;
+        rowHasWhite[y] = true;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  const lineHeightsPx: number[] = [];
+  let inBand = false;
+  let bandStart = 0;
+  for (let y = 0; y < height; y++) {
+    if (rowHasWhite[y] && !inBand) {
+      inBand = true;
+      bandStart = y;
+    } else if (!rowHasWhite[y] && inBand) {
+      inBand = false;
+      const h = y - bandStart;
+      if (h >= 12) lineHeightsPx.push(h);
+    }
+  }
+  if (inBand) {
+    const h = height - bandStart;
+    if (h >= 12) lineHeightsPx.push(h);
+  }
+
+  return {
+    minX,
+    maxX,
+    minY,
+    maxY,
+    lineHeightsPx,
+    pixelCount,
+  };
+}
+
+async function createSyntheticClip(
+  ffmpegPath: string,
+  targetPath: string,
+  opts: { volumeDb?: string; noAudio?: boolean; withSilenceGap?: boolean; durationSec?: number }
+): Promise<void> {
+  const d = opts.durationSec ?? (opts.withSilenceGap ? 6.0 : 4.5);
+  const args = ['-y', '-f', 'lavfi', '-i', `color=c=#102030:s=1920x1080:d=${d}:r=30`];
+  if (!opts.noAudio) {
+    if (opts.withSilenceGap) {
+      args.push(
+        '-f',
+        'lavfi',
+        '-i',
+        `aevalsrc=0.15*sin(2*PI*440*t)*not(between(t\\,1.5\\,2.9)):c=stereo:s=48000:d=${d}`
+      );
+    } else {
+      args.push('-f', 'lavfi', '-i', `sine=frequency=440:sample_rate=48000:duration=${d}`);
+      if (opts.volumeDb) {
+        args.push('-af', `volume=${opts.volumeDb}`);
+      }
+    }
+  }
+
+  args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p');
+  if (!opts.noAudio) {
+    args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000');
+  }
+  args.push('-shortest', targetPath);
+  await execFileAsync(ffmpegPath, args, { maxBuffer: 10 * 1024 * 1024 });
+}
+
+describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, sidecars', () => {
+  before(() => {
+    updateLocalSettings({
+      ffmpegPath: 'ffmpeg',
+      outputDir: TEST_OUT_DIR,
+    });
+  });
+
+  after(() => {
+    closeDb();
+    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+  });
+
+  test('1.3 Readability chunking, orphan merging, line balancing, timing, and ASS escaping', () => {
+    const words: TranscriptWordTiming[] = [
+      { word: 'Watch', start: 0.1, end: 0.35 },
+      { word: 'this', start: 0.38, end: 0.6 },
+      { word: 'shot.', start: 0.65, end: 0.95 },
+      // Sentence break with short pause <=0.85s: previous ends at next start (1.15)
+      { word: 'Honestly,', start: 1.15, end: 1.45 },
+      { word: 'the', start: 1.48, end: 1.6 },
+      { word: 'angle', start: 1.62, end: 1.85 },
+      // Comma with >=3 words triggers comma break; remaining 3 words stay separate (>=3 words)
+      { word: 'here,', start: 1.88, end: 2.05 },
+      { word: 'looks', start: 2.08, end: 2.25 },
+      { word: 'completely', start: 2.28, end: 2.45 },
+      { word: 'unreal!', start: 2.47, end: 2.7 },
+      // Pause > 0.85s -> previous ends 0.45s after last word (3.15)
+      { word: '{Boom}', start: 4.1, end: 4.5 },
+    ];
+
+    const chunks = chunkWords(words, 6);
+    assert.equal(chunks.length, 4, `Expected 4 chunks, got ${chunks.length}`);
+    assert.deepEqual(
+      chunks[0].words.map((w) => w.word),
+      ['Watch', 'this', 'shot.']
+    );
+    assert.equal(chunks[0].end, 1.15, 'Small pause <=0.85s must hold subtitle until next start');
+
+    assert.deepEqual(
+      chunks[1].words.map((w) => w.word),
+      ['Honestly,', 'the', 'angle', 'here,']
+    );
+    assert.deepEqual(
+      chunks[2].words.map((w) => w.word),
+      ['looks', 'completely', 'unreal!']
+    );
+    assert.equal(
+      Number(chunks[2].end.toFixed(2)),
+      3.15,
+      'Pause >0.85s must hide subtitle 0.45s after last word'
+    );
+
+    // Trailing 1-2 word orphan merging when <= 7 words total & gap <= 0.85s
+    const orphanWords: TranscriptWordTiming[] = [
+      { word: 'Never', start: 0.0, end: 0.25 },
+      { word: 'ever', start: 0.28, end: 0.5 },
+      { word: 'miss', start: 0.52, end: 0.72 },
+      { word: 'this', start: 0.74, end: 0.92 },
+      { word: 'one', start: 0.94, end: 1.1 },
+      { word: 'easy', start: 1.12, end: 1.32 },
+      { word: 'shot', start: 1.35, end: 1.55 },
+    ];
+    const orphanChunks = chunkWords(orphanWords, 6);
+    assert.equal(orphanChunks.length, 1, '7th trailing orphan word should merge into previous caption');
+    assert.equal(orphanChunks[0].words.length, 7);
+
+    // Balanced <=2 lines
+    const lines = splitCaptionWordsIntoBalancedLines(orphanChunks[0].words);
+    assert.equal(lines.length, 2);
+
+    // ASS override injection escaping
+    assert.equal(escapeAssText('Hello {\\pos(0,0)} \\world\nnext'), 'Hello (\\\\pos(0,0)) \\\\world next');
+
+    // ASS generation & SRT sidecar generation
+    const ass = buildStyledAss(words, 'bold-bottom');
+    assert.ok(ass.includes('PlayResX: 1080'));
+    assert.ok(ass.includes('PlayResY: 1920'));
+    assert.ok(ass.includes('Style: BoldBottom,Poppins ExtraBold,132,'));
+    assert.ok(!ass.includes('{\\pos'), 'Escaped curly braces must block ASS override injection');
+
+    const srt = buildSrt(words);
+    assert.ok(srt.includes('1\n00:00:00,100 --> 00:00:01,150\nWatch this shot.'));
+  });
+
+  test('1.3 Bundled font & PlayRes 1080x1920 style table values', () => {
+    const fontInfo = resolveBundledFontsDir();
+    assert.equal(fontInfo.usingBundledFont, true, 'Bundled Poppins-ExtraBold.ttf should resolve');
+    assert.equal(fontInfo.fontFamily, 'Poppins ExtraBold');
+    assert.ok(fontInfo.dir && fs.existsSync(path.join(fontInfo.dir, 'OFL.txt')), 'OFL.txt must sit beside font');
+
+    const boldBottom = getAssStyleDefinition('bold-bottom').line;
+    const wordHighlight = getAssStyleDefinition('word-highlight').line;
+    const centerHighlight = getAssStyleDefinition('center-highlight').line;
+    const minimalClean = getAssStyleDefinition('minimal-clean').line;
+
+    assert.ok(boldBottom.includes(',132,') && boldBottom.includes(',1,8,2,2,50,50,300,1'));
+    assert.ok(
+      wordHighlight.includes(',118,&H0000FFFF,&H00FFFFFF,') &&
+        wordHighlight.includes(',1,8,2,2,50,50,300,1')
+    );
+    assert.ok(
+      centerHighlight.includes(',120,&H00FFFFFF,&H00FFFFFF,&H90000000,&H90000000,') &&
+        centerHighlight.includes(',3,8,2,5,60,60,0,1')
+    );
+    assert.ok(minimalClean.includes(',96,') && minimalClean.includes(',1,5,1,2,60,60,260,1'));
+
+    const whAss = buildStyledAss(
+      [
+        { word: 'One', start: 0.0, end: 0.4 },
+        { word: 'two', start: 0.45, end: 0.9 },
+      ],
+      'word-highlight'
+    );
+    assert.ok(whAss.includes('{\\kf'));
+  });
+
+  test('1.1 & 1.5 Clean Edit defaults, rule-gated logo overlay, and collision-safe NN_ export naming', () => {
+    const campaignNoLogo = createCampaign({
+      name: 'Clean Sports Campaign',
+      link: 'https://whop.com/clean-sports',
+      payPer1kViews: 1.5,
+      budget: 5000,
+      allowedPlatforms: ['TikTok'],
+      deadline: '2027-01-31',
+      sourceFootageLink: '',
+      status: 'active',
+      rules: [{ ruleText: 'Include burned captions', isRequired: true }],
+      materials: [{ materialType: 'asset', fileName: 'brand_logo.png', filePath: '/tmp/brand_logo.png' }],
+    });
+    assert.equal(campaignRequiresLogoOverlay(campaignNoLogo), false);
+    assert.equal(getRequiredLogoOverlayPath(campaignNoLogo), '');
+
+    const campaignWithLogoRule: Campaign = {
+      ...campaignNoLogo,
+      rules: [{ id: 'r1', campaignId: campaignNoLogo.id, sortOrder: 0, ruleText: 'Add our corner logo watermark on top right', isRequired: true }],
+    };
+    assert.equal(campaignRequiresLogoOverlay(campaignWithLogoRule), true);
+    assert.equal(getRequiredLogoOverlayPath(campaignWithLogoRule), '/tmp/brand_logo.png');
+
+    // New clip defaults to Clean Edit
+    const c1 = createClip({
+      campaignId: campaignNoLogo.id,
+      title: 'The Sandworm Hunts You',
+      sourceFileName: 'vod.mp4',
+      sourceFilePath: '',
+      sourceDuration: 60,
+      startSeconds: 0,
+      endSeconds: 10,
+      transcriptText: 'Watch out here.',
+      captionStyle: 'bold-bottom',
+      captionsEnabled: true,
+      cropFocus: 'center',
+      trimSilence: false,
+    });
+    assert.equal(c1.loudnessNormalize, true);
+    assert.equal(c1.trimSilence, false);
+    assert.equal(c1.zoomMode, 'none');
+    assert.equal(c1.layoutMode, 'single');
+    assert.equal(c1.hookText, '');
+
+    // Preserving saved legacy settings on existing clip
+    const legacy = updateClip(c1.id, {
+      captionStyle: 'word-highlight',
+      trimSilence: true,
+      loudnessNormalize: false,
+    });
+    assert.equal(legacy?.captionStyle, 'word-highlight');
+    assert.equal(legacy?.trimSilence, true);
+    assert.equal(legacy?.loudnessNormalize, false);
+
+    // Naming: 01_the_sandworm_hunts_you and collision suffix for another clip with same title
+    const c2 = createClip({
+      campaignId: campaignNoLogo.id,
+      title: 'The Sandworm Hunts You',
+      sourceFileName: 'vod.mp4',
+      sourceFilePath: '',
+      sourceDuration: 60,
+      startSeconds: 10,
+      endSeconds: 20,
+      transcriptText: 'Second take.',
+      captionStyle: 'bold-bottom',
+      captionsEnabled: true,
+      cropFocus: 'center',
+      trimSilence: false,
+    });
+    const campaignClips = listClips(campaignNoLogo.id);
+    const stem1 = buildExportBaseName(c1, campaignClips, campaignClips, TEST_OUT_DIR);
+    assert.equal(stem1, '01_the_sandworm_hunts_you');
+
+    fs.writeFileSync(path.join(TEST_OUT_DIR, `${stem1}.mp4`), 'dummy');
+    const c1SameOrder = markClipExported(
+      c1.id,
+      path.join(TEST_OUT_DIR, `${stem1}.mp4`),
+      'local',
+      'exported'
+    ) as Clip;
+    const allUpdated = listClips(campaignNoLogo.id);
+    assert.equal(
+      buildExportBaseName(c1SameOrder, allUpdated, allUpdated, TEST_OUT_DIR),
+      '01_the_sandworm_hunts_you',
+      'Re-exporting the same clip must overwrite its own stem cleanly'
+    );
+    const stem2 = buildExportBaseName(c2, allUpdated, allUpdated, TEST_OUT_DIR);
+    assert.equal(stem2, '02_the_sandworm_hunts_you');
+
+    fs.unlinkSync(path.join(TEST_OUT_DIR, `${stem1}.mp4`));
+  });
+
+  test('1.2, 1.3 & 1.4 Real FFmpeg exports: loudness -14 LUFS across quiet/normal/loud/trim/slowmo, video-only, sidecars & frame caption geometry', async () => {
+    const adapter = new LocalCliMediaProcessorAdapter();
+    const sourcesDir = path.join(TEST_ROOT, 'sources');
+    fs.mkdirSync(sourcesDir, { recursive: true });
+
+    const quietSrc = path.join(sourcesDir, 'quiet.mp4');
+    const normalSrc = path.join(sourcesDir, 'normal.mp4');
+    const loudSrc = path.join(sourcesDir, 'loud.mp4');
+    const silentGapSrc = path.join(sourcesDir, 'gap.mp4');
+    const videoOnlySrc = path.join(sourcesDir, 'video_only.mp4');
+
+    await Promise.all([
+      createSyntheticClip('ffmpeg', quietSrc, { volumeDb: '-30dB' }),
+      createSyntheticClip('ffmpeg', normalSrc, { volumeDb: '-18dB' }),
+      createSyntheticClip('ffmpeg', loudSrc, { volumeDb: '-3dB' }),
+      createSyntheticClip('ffmpeg', silentGapSrc, { withSilenceGap: true }),
+      createSyntheticClip('ffmpeg', videoOnlySrc, { noAudio: true }),
+    ]);
+
+    const sampleTranscript = 'WAIT FOR THE HUGE PLAY AT THE FINISH LINE!';
+    const sampleWords: TranscriptWordTiming[] = [
+      { word: 'WAIT', start: 0.2, end: 0.5 },
+      { word: 'FOR', start: 0.52, end: 0.8 },
+      { word: 'THE', start: 0.82, end: 1.0 },
+      { word: 'HUGE', start: 1.02, end: 1.45 },
+      { word: 'PLAY', start: 1.5, end: 1.9 },
+      { word: 'AT', start: 2.2, end: 2.4 },
+      { word: 'THE', start: 2.45, end: 2.7 },
+      { word: 'FINISH', start: 2.75, end: 3.1 },
+      { word: 'LINE!', start: 3.15, end: 3.7 },
+    ];
+
+    const scenarios: Array<{
+      label: string;
+      inputPath: string;
+      outputFileName: string;
+      captionStyle: 'bold-bottom' | 'center-highlight' | 'word-highlight';
+      trimSilence: boolean;
+      loudnessNormalize: boolean;
+      keyMomentStart?: number | null;
+      keyMomentEnd?: number | null;
+      keyMomentSlowMo?: 1 | 0.75 | 0.5;
+      noAudio?: boolean;
+    }> = [
+      {
+        label: 'quiet',
+        inputPath: quietSrc,
+        outputFileName: '01_quiet_test.mp4',
+        captionStyle: 'bold-bottom',
+        trimSilence: false,
+        loudnessNormalize: true,
+      },
+      {
+        label: 'normal',
+        inputPath: normalSrc,
+        outputFileName: '02_normal_test.mp4',
+        captionStyle: 'bold-bottom',
+        trimSilence: false,
+        loudnessNormalize: true,
+      },
+      {
+        label: 'loud',
+        inputPath: loudSrc,
+        outputFileName: '03_loud_test.mp4',
+        captionStyle: 'center-highlight',
+        trimSilence: false,
+        loudnessNormalize: true,
+      },
+      {
+        label: 'word-hl',
+        inputPath: normalSrc,
+        outputFileName: '08_wordhl_test.mp4',
+        captionStyle: 'word-highlight',
+        trimSilence: false,
+        loudnessNormalize: true,
+      },
+      {
+        label: 'silence-trim',
+        inputPath: silentGapSrc,
+        outputFileName: '04_trim_test.mp4',
+        captionStyle: 'bold-bottom',
+        trimSilence: true,
+        loudnessNormalize: true,
+      },
+      {
+        label: 'slowmo',
+        inputPath: normalSrc,
+        outputFileName: '05_slowmo_test.mp4',
+        captionStyle: 'bold-bottom',
+        trimSilence: false,
+        loudnessNormalize: true,
+        keyMomentStart: 1.0,
+        keyMomentEnd: 2.5,
+        keyMomentSlowMo: 0.75,
+      },
+      {
+        label: 'norm-off',
+        inputPath: quietSrc,
+        outputFileName: '06_norm_off_test.mp4',
+        captionStyle: 'bold-bottom',
+        trimSilence: false,
+        loudnessNormalize: false,
+      },
+      {
+        label: 'video-only',
+        inputPath: videoOnlySrc,
+        outputFileName: '07_video_only_test.mp4',
+        captionStyle: 'bold-bottom',
+        trimSilence: false,
+        loudnessNormalize: true,
+        noAudio: true,
+      },
+    ];
+
+    const dumpDir = process.env.WHOP_CLIPPER_DUMP_FRAMES_DIR;
+    if (dumpDir) fs.mkdirSync(dumpDir, { recursive: true });
+
+    const telemetrySummary: string[] = [];
+
+    for (const sc of scenarios) {
+      const result = await adapter.exportVerticalClip({
+        inputPath: sc.inputPath,
+        outputFileName: sc.outputFileName,
+        startSeconds: 0,
+        endSeconds: sc.label === 'silence-trim' ? 5.8 : 4.2,
+        captionsEnabled: true,
+        captionStyle: sc.captionStyle,
+        transcriptText: sampleTranscript,
+        words: sampleWords,
+        cropFocus: 'center',
+        trimSilence: sc.trimSilence,
+        zoomMode: 'none',
+        layoutMode: 'single',
+        loudnessNormalize: sc.loudnessNormalize,
+        keyMomentStart: sc.keyMomentStart ?? null,
+        keyMomentEnd: sc.keyMomentEnd ?? null,
+        keyMomentSlowMo: sc.keyMomentSlowMo ?? 1,
+      });
+
+      assert.ok(fs.existsSync(result.outputPath), `${sc.label} MP4 missing`);
+      assert.ok(result.srtPath && fs.existsSync(result.srtPath), `${sc.label} .srt sidecar missing`);
+      assert.ok(
+        result.manifestPath && fs.existsSync(result.manifestPath),
+        `${sc.label} .export.json manifest missing`
+      );
+
+      const manifest = JSON.parse(fs.readFileSync(result.manifestPath!, 'utf8')) as ExportManifest;
+      assert.equal(manifest.resolution, '1080x1920');
+      assert.equal(manifest.loudnessNormalization.enabled, sc.loudnessNormalize);
+
+      const info = await probeStreams('ffprobe', result.outputPath);
+      assert.equal(info.width, 1080, `${sc.label} width`);
+      assert.equal(info.height, 1920, `${sc.label} height`);
+      assert.equal(info.pixFmt, 'yuv420p', `${sc.label} pix_fmt`);
+
+      if (sc.noAudio) {
+        assert.equal(info.audioCodec, null, 'Video-only export must have no audio stream');
+        assert.ok(
+          result.notes.includes('no audio stream (video-only)'),
+          `Video-only notes must mention no audio stream: ${result.notes}`
+        );
+        assert.equal(manifest.loudnessNormalization.applied, false);
+        assert.equal(manifest.encoder.audioCodec, null);
+        telemetrySummary.push(`${sc.label}: ${info.width}x${info.height} v=${info.videoDuration.toFixed(3)}s video-only`);
+      } else {
+        assert.equal(info.audioCodec, 'aac', `${sc.label} audioCodec`);
+        assert.equal(info.sampleRate, 48000, `${sc.label} sampleRate`);
+        assert.equal(info.channels, 2, `${sc.label} channels`);
+        assert.ok(info.audioDuration !== null, `${sc.label} audioDuration`);
+        const framePeriod = 1 / (info.fps || 30);
+        const avDelta = Math.abs(info.videoDuration - (info.audioDuration || 0));
+        assert.ok(
+          avDelta <= framePeriod + 0.015,
+          `${sc.label} A/V duration diff ${avDelta.toFixed(4)}s exceeded 1 frame (${framePeriod.toFixed(4)}s)`
+        );
+
+        const loud = await analyzeLoudness('ffmpeg', result.outputPath);
+        if (sc.loudnessNormalize) {
+          assert.ok(
+            loud.inputI >= -15.5 && loud.inputI <= -12.5,
+            `${sc.label} integrated loudness ${loud.inputI} LUFS outside [-15.5, -12.5]`
+          );
+          assert.ok(
+            loud.inputTp <= -1.0,
+            `${sc.label} true peak ${loud.inputTp} dBTP exceeded -1.0 dBTP`
+          );
+          assert.equal(manifest.loudnessNormalization.applied, true);
+        } else {
+          assert.ok(
+            loud.inputI < -20,
+            `${sc.label} loudness normalization was disabled so quiet clip should remain below -20 LUFS (got ${loud.inputI})`
+          );
+          assert.equal(manifest.loudnessNormalization.applied, false);
+        }
+        telemetrySummary.push(
+          `${sc.label}: ${info.width}x${info.height} ${loud.inputI.toFixed(2)} LUFS tp=${loud.inputTp.toFixed(2)} dBTP avDiff=${(avDelta * 1000).toFixed(1)}ms`
+        );
+      }
+
+      if (sc.label === 'normal' || sc.label === 'loud' || sc.label === 'word-hl') {
+        const pngOut = dumpDir ? path.join(dumpDir, `${sc.label}_frame.png`) : undefined;
+        const frameMetrics = await measureFrameWhiteTextMetrics('ffmpeg', result.outputPath, 1.15, pngOut);
+        assert.ok(frameMetrics.pixelCount > 400, `${sc.label} subtitle should render visible white pixels`);
+        assert.ok(
+          frameMetrics.minX >= 40 && frameMetrics.maxX <= 1040,
+          `${sc.label} subtitle clipped horizontally: [${frameMetrics.minX}, ${frameMetrics.maxX}]`
+        );
+        if (sc.label === 'normal') {
+          assert.ok(
+            frameMetrics.maxY <= 1920 - 260,
+            `Bold Bottom subtitle sat inside bottom 260px safe zone (maxY=${frameMetrics.maxY})`
+          );
+          assert.ok(
+            frameMetrics.lineHeightsPx.length >= 1 &&
+              frameMetrics.lineHeightsPx.every((h) => h >= 48 && h <= 70),
+            `Bold Bottom per-line cap height ${JSON.stringify(frameMetrics.lineHeightsPx)} outside expected ~50-65px range`
+          );
+          telemetrySummary.push(
+            `normal_frame: lineHeights=${JSON.stringify(frameMetrics.lineHeightsPx)} x=[${frameMetrics.minX},${frameMetrics.maxX}] y=[${frameMetrics.minY},${frameMetrics.maxY}] bottomClearance=${1920 - frameMetrics.maxY}px`
+          );
+        }
+      }
+    }
+
+    console.log('\n[Phase 1 Verification Telemetry]\n' + telemetrySummary.join('\n'));
+  });
+});

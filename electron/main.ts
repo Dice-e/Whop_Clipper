@@ -39,6 +39,19 @@ function configurePersistentDataDir(): string {
     process.env.WHOP_CLIPPER_MEDIA_MODE = 'local';
   }
 
+  const fontDirCandidates = [
+    process.env.WHOP_CLIPPER_FONTS_DIR?.trim() || '',
+    process.resourcesPath ? path.join(process.resourcesPath, 'fonts') : '',
+    path.join(app.getAppPath(), 'assets', 'fonts'),
+    path.resolve(process.cwd(), 'assets', 'fonts'),
+  ].filter(Boolean);
+  const matchedFontDir = fontDirCandidates.find((dir) =>
+    fs.existsSync(path.join(dir, 'Poppins-ExtraBold.ttf'))
+  );
+  if (matchedFontDir) {
+    process.env.WHOP_CLIPPER_FONTS_DIR = matchedFontDir;
+  }
+
   // Extract standalone MCP server bundle to %APPDATA%\Whop Clipper\mcp-server.cjs
   // so Claude Desktop / Cursor / Codex / Hermes always have a stable path outside %TEMP%.
   const bundledMcpPath = path.join(__dirname, 'mcp-server.cjs');

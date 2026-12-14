@@ -6,6 +6,8 @@ import type {
   Campaign,
   Clip,
   CropFocus,
+  PostingPackItem,
+  PostingPackResult,
   ResolvedVideoType,
   SourceVideo,
   TranscriptSegmentSuggestion,
@@ -18,6 +20,7 @@ import {
   updateClip,
 } from '../db.ts';
 import { extractSampleFrames, inspectLocalMediaFile } from '../media/localCliAdapter.ts';
+import { getRequiredLogoOverlayPath } from '../media/naming.ts';
 import { getPublicLocalSettings } from '../settings.ts';
 import { findLoudestTimestampInRange } from './keyMomentService.ts';
 import {
@@ -383,6 +386,7 @@ async function runOllamaAutoEditSuggestion(params: {
         'You are a precise short-form video editor.',
         `Tighten the clip to between ${params.minLen} and ${params.maxLen} seconds based on the action/speech.`,
         `startSeconds and endSeconds MUST be absolute source timestamps inside [${params.startSeconds.toFixed(1)}, ${params.endSeconds.toFixed(1)}], NOT counted from 0.`,
+        'Leave 0.3 to 0.5 seconds of breathing room before the first word and after the final word or action payoff so the clip never feels chopped.',
         'Follow campaign rules strictly for hook and postCaption.',
         'For correctedTranscript: ONLY fix misheard names/brands from campaignWords; keep every other word intact so word timings match.',
         'NEVER invent scores, results, quotes, or discounts.',
@@ -607,6 +611,7 @@ export async function autoEditFromCandidate(input: {
     120
   );
   const finalCrop: CropFocus = ai.ok && ai.cropFocus ? ai.cropFocus : 'center';
+  const suggestedHookNote = finalHook ? ` Suggested hook banner (optional in Advanced edits): "${finalHook}".` : '';
 
   const clip = createClip({
     campaignId: campaign.id,
@@ -618,14 +623,16 @@ export async function autoEditFromCandidate(input: {
     startSeconds: finalStart,
     endSeconds: finalEnd,
     transcriptText: finalTranscript,
-    captionStyle: 'word-highlight',
+    captionStyle: 'bold-bottom',
     captionsEnabled: true,
     cropFocus: finalCrop,
     trimSilence: false,
-    hookText: finalHook,
+    hookText: '',
     postCaption: finalPostCaption,
     zoomMode: 'none',
     layoutMode: 'single',
+    overlayAssetPath: getRequiredLogoOverlayPath(campaign),
+    loudnessNormalize: true,
   });
 
   return {
@@ -635,8 +642,8 @@ export async function autoEditFromCandidate(input: {
     modelUsed: ai.modelUsed,
     keptExisting: !ai.ok,
     notes: ai.ok
-      ? `Auto-Edited draft created with ${ai.modelUsed} (${finalStart.toFixed(1)}s–${finalEnd.toFixed(1)}s, crop: ${finalCrop}, zoom: none, silence trimming: off).`
-      : `Created draft using candidate timing & campaign rules (${ai.errorNote}).`,
+      ? `Auto-Edited Clean Edit draft created with ${ai.modelUsed} (${finalStart.toFixed(1)}s–${finalEnd.toFixed(1)}s, crop: ${finalCrop}, bold-bottom captions, -14 LUFS loudness normalization, zoom: none, silence trimming: off).${suggestedHookNote}`
+      : `Created Clean Edit draft using candidate timing & campaign rules (${ai.errorNote}).${suggestedHookNote}`,
   };
 }
 
@@ -700,12 +707,17 @@ export async function autoEditExistingClip(clipId: string): Promise<AutoEditResu
     existing.transcriptText;
   const nextTranscript = correctTranscriptBrandNames(baseTranscript, glossary);
 
+  const suggestedHookNote =
+    ai.hookText && ai.hookText !== existing.hookText
+      ? ` Suggested hook banner (optional in Advanced edits): "${ai.hookText}".`
+      : '';
+
   const updated = updateClip(existing.id, {
     title: ai.title || existing.title,
     startSeconds: nextStart,
     endSeconds: nextEnd,
     transcriptText: nextTranscript,
-    hookText: ai.hookText || existing.hookText,
+    hookText: existing.hookText,
     cropFocus: ai.cropFocus || existing.cropFocus,
     postCaption: ai.postCaption || existing.postCaption,
     zoomMode: 'none',
@@ -723,6 +735,90 @@ export async function autoEditExistingClip(clipId: string): Promise<AutoEditResu
     usedVision: ai.usedVision,
     modelUsed: ai.modelUsed,
     keptExisting: false,
-    notes: `Auto-Edited with ${ai.modelUsed} (${updated.startSeconds.toFixed(1)}s–${updated.endSeconds.toFixed(1)}s, crop: ${updated.cropFocus}, single 9:16, zoom none, silence trimming off).`,
+    notes: `Auto-Edited with ${ai.modelUsed} (${updated.startSeconds.toFixed(1)}s–${updated.endSeconds.toFixed(1)}s, crop: ${updated.cropFocus}, single 9:16, zoom none, silence trimming off).${suggestedHookNote}`,
+  };
+}
+
+function scoreClipHookForOrder(clip: Clip): number {
+  const hook = (clip.hookText || clip.title || '').trim();
+  let score = hook.length >= 12 ? 3 : 1;
+  if (/[?!]/.test(hook)) score += 1.5;
+  if (/\b(why|how|watch|never|secret|insane|wait|stop|crazy|first|best)\b/i.test(hook)) score += 1.5;
+  if (clip.keyMomentZoom || clip.keyMomentSlowMo < 1) score += 1.2;
+  if (clip.status === 'ready') score += 0.8;
+  const dur = Math.max(1, clip.endSeconds - clip.startSeconds);
+  if (dur >= 18 && dur <= 45) score += 0.8;
+  return score;
+}
+
+export function buildPostingPackForClips(
+  clips: Clip[],
+  campaign: Campaign | null
+): PostingPackResult {
+  const requiredTags: string[] = [];
+  for (const rule of campaign?.rules ?? []) {
+    for (const m of rule.ruleText.matchAll(/#[A-Za-z0-9_]+|@[A-Za-z0-9_]+/g)) {
+      if (!requiredTags.includes(m[0])) requiredTags.push(m[0]);
+    }
+  }
+  const campaignSlug = (campaign?.name || '')
+    .replace(/[^A-Za-z0-9]+/g, '')
+    .slice(0, 24);
+  if (campaignSlug && !requiredTags.some((t) => t.toLowerCase() === `#${campaignSlug.toLowerCase()}`)) {
+    requiredTags.push(`#${campaignSlug}`);
+  }
+  const defaultTags = ['#clips', '#fyp', '#viral'];
+  for (const dt of defaultTags) {
+    if (requiredTags.length >= 7) break;
+    if (!requiredTags.includes(dt)) requiredTags.push(dt);
+  }
+  const hashtagsLine = requiredTags.slice(0, 7).join(' ');
+
+  const ordered = [...clips].sort((a, b) => scoreClipHookForOrder(b) - scoreClipHookForOrder(a));
+  const items: PostingPackItem[] = ordered.map((clip, idx) => {
+    const captionBase =
+      clip.postCaption.trim() ||
+      buildFallbackPostCaption(campaign, clip.hookText, clip.transcriptText);
+    const captionWithTags = captionBase;
+    return {
+      clipId: clip.id,
+      orderIndex: idx + 1,
+      title: clip.title,
+      hookText: clip.hookText || clip.title,
+      caption: captionWithTags,
+      hashtags: hashtagsLine,
+      durationSeconds: Math.round(Math.max(1, clip.endSeconds - clip.startSeconds) * 10) / 10,
+      outputFilePath: clip.outputFilePath || '',
+    };
+  });
+
+  const campaignTitle = campaign?.name || clips[0]?.campaignName || 'Campaign';
+  const orderList = items.map((it) => `#${it.orderIndex} ${it.title}`).join(' -> ');
+  const formattedBlocks = items.map((it) =>
+    [
+      `Clip ${it.orderIndex}: ${it.title} (${it.durationSeconds}s)`,
+      `Hook: ${it.hookText}`,
+      `Caption: ${it.caption}`,
+      `Hashtags: ${it.hashtags}`,
+      it.outputFilePath ? `File: ${it.outputFilePath}` : 'File: (not exported yet)',
+    ].join('\n')
+  );
+
+  return {
+    campaignName: campaignTitle,
+    suggestedOrderNote:
+      items.length > 1
+        ? `Suggested posting order (strongest hook first, space posts out): ${orderList}`
+        : 'Ready-to-post copy for your selected clip.',
+    items,
+    formattedText: [
+      `${campaignTitle} — Posting Pack (${items.length} clips)`,
+      items.length > 1 ? `Suggested Order: ${orderList}` : '',
+      '',
+      ...formattedBlocks.flatMap((b) => [b, '']),
+    ]
+      .filter((line, i, arr) => !(line === '' && i > 0 && arr[i - 1] === ''))
+      .join('\n')
+      .trim(),
   };
 }

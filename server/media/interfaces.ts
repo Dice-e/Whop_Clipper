@@ -2,6 +2,7 @@ import type {
   CaptionStyle,
   CropFocus,
   DownloadFootageResult,
+  ExportManifest,
   KeyMomentSlowMo,
   MediaProbeResult,
   TranscriptWordTiming,
@@ -42,11 +43,15 @@ export interface ExportVerticalClipOptions {
   keyMomentZoom?: boolean;
   zoomCenterX?: number;
   zoomCenterY?: number;
+  loudnessNormalize?: boolean;
 }
 
 export interface ExportVerticalClipResult {
   adapter: 'mock' | 'local';
   outputPath: string;
+  srtPath?: string;
+  manifestPath?: string;
+  manifest?: ExportManifest;
   durationSeconds: number;
   notes: string;
 }
@@ -63,6 +68,7 @@ export interface TranscribeOptions {
   model: WhisperModelSize;
   preferredDevice: WhisperDevice;
   durationHintSeconds?: number;
+  terms?: string[];
 }
 
 export interface TranscriberAdapter {

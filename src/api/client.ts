@@ -21,6 +21,7 @@ import type {
   EarningsSubmission,
   EarningsSubmissionCreateInput,
   EarningsSubmissionUpdateInput,
+  ExportManifest,
   FinalCheckResult,
   KeyMomentSuggestion,
   LocalSettingsPublic,
@@ -32,6 +33,8 @@ import type {
   OllamaStatusResult,
   OpenFolderResult,
   Platform,
+  PostingPackResult,
+  PublishQueueArtifactsResult,
   PublishQueueCreateInput,
   PublishQueueItem,
   PublishQueueUpdateInput,
@@ -289,12 +292,28 @@ export async function toggleClipRuleApi(clipId: string, ruleId: string, checked:
 
 export async function exportClipApi(clipId: string): Promise<{
   clip: Clip;
-  exportResult: { adapter: 'mock' | 'local'; outputPath: string; durationSeconds: number; notes: string };
+  exportResult: {
+    adapter: 'mock' | 'local';
+    outputPath: string;
+    srtPath?: string;
+    manifestPath?: string;
+    manifest?: ExportManifest;
+    durationSeconds: number;
+    notes: string;
+  };
   finalCheck?: FinalCheckResult;
 }> {
   return requestJson(`/api/clips/${encodeURIComponent(clipId)}/export`, {
     method: 'POST',
   });
+}
+
+export async function generatePostingPackApi(clipIds: string[]): Promise<PostingPackResult> {
+  const data = await requestJson<{ postingPack: PostingPackResult }>('/api/clips/posting-pack', {
+    method: 'POST',
+    body: JSON.stringify({ clipIds }),
+  });
+  return data.postingPack;
 }
 
 export async function runFinalCheckApi(clipId: string): Promise<FinalCheckResult> {
@@ -368,10 +387,24 @@ export async function markPublishQueuePostedApi(
   return data.item;
 }
 
-export async function openPublishQueueFolderApi(id: string): Promise<OpenFolderResult> {
+export async function fetchPublishQueueArtifactsApi(
+  id: string
+): Promise<PublishQueueArtifactsResult> {
+  return requestJson<PublishQueueArtifactsResult>(
+    `/api/publish-queue/${encodeURIComponent(id)}/artifacts`
+  );
+}
+
+export async function openPublishQueueFolderApi(
+  id: string,
+  target: 'folder' | 'mp4' | 'srt' | 'manifest' = 'mp4'
+): Promise<OpenFolderResult> {
   return requestJson<OpenFolderResult>(
     `/api/publish-queue/${encodeURIComponent(id)}/open-folder`,
-    { method: 'POST' }
+    {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    }
   );
 }
 
