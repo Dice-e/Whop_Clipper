@@ -327,6 +327,19 @@ export async function refineClipBoundaries(params: {
         ? Math.min(hardCeiling, Math.max(lastSpeechEnd, outStart + 1))
         : Math.max(outStart + 1, floored);
   }
+  const minSafeEnd = Math.min(
+    hardCeiling,
+    nextSpeechStart !== null ? Math.max(outEnd, Math.min(nextSpeechStart - 0.08, outStart + minDur)) : outStart + minDur
+  );
+  if (nextEnd - nextStart >= minDur - 0.001 && outEnd - outStart < minDur && minSafeEnd >= outStart + minDur) {
+    outEnd = ceilTenths(outStart + minDur);
+    if (nextSpeechStart !== null && outEnd > nextSpeechStart) {
+      outEnd = nextSpeechStart;
+    }
+    if (outEnd > hardCeiling) {
+      outEnd = hardCeiling;
+    }
+  }
   outEnd = Math.min(sourceDur, Math.max(outStart + 1, Math.round(outEnd * 100) / 100));
 
   return {

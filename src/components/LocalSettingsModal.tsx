@@ -571,9 +571,13 @@ export function LocalSettingsModal({ open, onClose, onWorkspaceChanged }: LocalS
                 {adapterResult && (
                   <div className="rounded-md border border-slate-800 bg-[#0B0F17] p-3.5 space-y-2 text-xs">
                     <div className="flex items-center justify-between text-slate-300">
-                      <span>FFprobe ({adapterResult.probe.adapter})</span>
+                      <span>FFprobe ({adapterResult.probe.adapter}{adapterResult.probe.isEstimated ? ' · estimated' : ''})</span>
                       <span className="font-mono-tabular text-emerald-400">
-                        {adapterResult.probe.width}x{adapterResult.probe.height} @ {adapterResult.probe.fps}fps ({adapterResult.probe.durationSeconds}s)
+                        {adapterResult.probe.width && adapterResult.probe.height
+                          ? `${adapterResult.probe.width}x${adapterResult.probe.height}`
+                          : 'Unknown res'}{' '}
+                        @ {adapterResult.probe.fps ? `${adapterResult.probe.fps}fps` : 'Unknown fps'} (
+                        {adapterResult.probe.durationSeconds ? `${adapterResult.probe.durationSeconds}s` : 'Unknown duration'})
                       </span>
                     </div>
                     <div className="text-slate-500">{adapterResult.probe.notes}</div>

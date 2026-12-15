@@ -178,12 +178,13 @@ interface ProposedAction {
   args: Record<string, unknown>;
 }
 
-async function executeAssistantAction(
+export async function executeAssistantAction(
   action: ProposedAction,
   campaigns: Campaign[],
   selectedCampaignId?: string | null
 ): Promise<{
   mutated: boolean;
+  startedJob?: { jobId: string; videoId: string } | null;
   navigateTo: AssistantUiTarget | null;
   log: AssistantActionLog;
   detailsText: string;
@@ -613,7 +614,8 @@ async function executeAssistantAction(
       });
 
       return {
-        mutated: false,
+        mutated: true,
+        startedJob: { jobId: job.jobId, videoId: video.id },
         navigateTo: 'clip-studio',
         log: {
           tool: 'auto_find_clips',
@@ -907,6 +909,7 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
 
     const actions: AssistantActionLog[] = [];
     let mutatedWorkspace = false;
+    let startedJob: { jobId: string; videoId: string } | null = null;
     let reply = fallback.reply;
     let navigateTo = fallback.navigateTo;
 
@@ -914,6 +917,7 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
       const exec = await executeAssistantAction(fallback.action, campaigns, input.selectedCampaignId);
       actions.push(exec.log);
       mutatedWorkspace = exec.mutated;
+      startedJob = exec.startedJob ?? null;
       if (exec.navigateTo) navigateTo = exec.navigateTo;
       reply = exec.detailsText;
     }
@@ -924,6 +928,7 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
       usedAi: false,
       modelUsed: '',
       mutatedWorkspace,
+      startedJob,
       navigateTo,
       actions,
     };
@@ -1060,6 +1065,7 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
     let reply = recoveredReply ? recoveredReply.trim() : '';
     let navigateTo = normalizeUiTarget(parsed.navigateTo);
     let mutatedWorkspace = false;
+    let startedJob: { jobId: string; videoId: string } | null = null;
     const actions: AssistantActionLog[] = [];
 
     if (parsed.action && typeof parsed.action.tool === 'string' && parsed.action.tool.trim()) {
@@ -1076,6 +1082,7 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
       );
       actions.push(exec.log);
       mutatedWorkspace = exec.mutated;
+      startedJob = exec.startedJob ?? null;
       if (exec.navigateTo) {
         navigateTo = exec.navigateTo;
       }
@@ -1104,6 +1111,7 @@ export async function runScopedAppAssistant(input: AssistantChatInput): Promise<
       usedAi: true,
       modelUsed: ollama.selectedModel,
       mutatedWorkspace,
+      startedJob,
       navigateTo,
       actions,
     };

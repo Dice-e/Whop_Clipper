@@ -148,17 +148,17 @@ function readBrowserVideoMetadata(file: File): Promise<{
     probeEl.onloadedmetadata = () => {
       resolve({
         objectUrl,
-        durationSeconds: Number.isFinite(probeEl.duration) ? Math.round(probeEl.duration * 10) / 10 : 120,
-        width: probeEl.videoWidth || 1920,
-        height: probeEl.videoHeight || 1080,
+        durationSeconds: Number.isFinite(probeEl.duration) && probeEl.duration > 0 ? Math.round(probeEl.duration * 10) / 10 : 0,
+        width: probeEl.videoWidth || 0,
+        height: probeEl.videoHeight || 0,
       });
     };
     probeEl.onerror = () => {
       resolve({
         objectUrl,
-        durationSeconds: 120,
-        width: 1920,
-        height: 1080,
+        durationSeconds: 0,
+        width: 0,
+        height: 0,
       });
     };
     probeEl.src = objectUrl;
@@ -488,7 +488,13 @@ export function ClipStudioView({
       setPickedFile(null);
       setLocalPathInput('');
       if (fileInputRef.current) fileInputRef.current.value = '';
-      setNotice(`Imported "${video.fileName}" (${probe.width}x${probe.height}, ${formatTime(probe.durationSeconds)}).`);
+      setNotice(
+        `Imported "${video.fileName}" (${
+          probe.width && probe.height ? `${probe.width}x${probe.height}` : 'Unknown res'
+        }, ${
+          probe.durationSeconds ? formatTime(probe.durationSeconds) : 'Unknown duration'
+        }${probe.isEstimated ? ', Preview estimate' : ''}).`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to import video.');
     } finally {
@@ -515,7 +521,11 @@ export function ClipStudioView({
       setActiveVideoId(video.id);
       setFootageUrlInput('');
       setNotice(
-        `Ready "${video.fileName}" (${probe.width}x${probe.height}, ${formatTime(probe.durationSeconds)}) · ${download.notes}`
+        `Ready "${video.fileName}" (${
+          probe.width && probe.height ? `${probe.width}x${probe.height}` : 'Unknown res'
+        }, ${
+          probe.durationSeconds ? formatTime(probe.durationSeconds) : 'Unknown duration'
+        }${probe.isEstimated ? ', Preview estimate' : ''}) · ${download.notes}`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to download footage from URL.');
@@ -650,9 +660,11 @@ export function ClipStudioView({
   ) {
     setCandidateEditsById((prev) => {
       const cur = prev[cand.id] || {};
+      const upperStartBound =
+        sourceDuration > 0 ? Math.max(1, sourceDuration - 1) : Math.max(cand.endSeconds - 1, 600);
       const nextStart =
         patch.startSeconds !== undefined
-          ? Math.max(0, Math.min(Math.max(1, sourceDuration - 1), Math.round(patch.startSeconds * 10) / 10))
+          ? Math.max(0, Math.min(upperStartBound, Math.round(patch.startSeconds * 10) / 10))
           : cur.startSeconds ?? cand.startSeconds;
       const rawEnd =
         patch.endSeconds !== undefined
@@ -1744,7 +1756,9 @@ export function ClipStudioView({
                         <div className="min-w-0">
                           <div className="text-sm font-medium text-slate-100 truncate">{vid.fileName}</div>
                           <div className="mt-0.5 text-xs text-slate-500 font-mono-tabular">
-                            {formatTime(vid.durationSeconds)} · {vid.width}x{vid.height}
+                            {vid.durationSeconds > 0 ? formatTime(vid.durationSeconds) : 'Unknown duration'} ·{' '}
+                            {vid.width > 0 && vid.height > 0 ? `${vid.width}x${vid.height}` : 'Unknown res'}
+                            {vid.adapterMode === 'mock' ? ' · Preview estimate' : ''}
                           </div>
                         </div>
                         <button

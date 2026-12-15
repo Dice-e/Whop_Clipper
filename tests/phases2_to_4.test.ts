@@ -73,8 +73,12 @@ const {
 const {
   buildTranscriptWindows,
   evaluateEditorialCandidate,
+  getAutoFindJob,
   selectNonOverlapping,
+  startAutoFindJob,
 } = await import('../server/integrations/autoFindService.ts');
+const { executeAssistantAction } = await import('../server/integrations/appAssistant.ts');
+const ollamaAiMod = await import('../server/integrations/ollamaAi.ts');
 const { refineClipBoundaries } = await import('../server/integrations/boundaryService.ts');
 const {
   runLayer1DeterministicChecks,
@@ -670,6 +674,7 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
       INSERT INTO campaigns VALUES ('c_mig', 'Legacy', 'https://whop.com/c', 1, 100, '["TikTok"]', '2027-01-01', 'active', '2026-01-01', '2026-01-01');
       INSERT INTO clips (id, campaign_id, title, crop_focus, crop_focus_x, created_at, updated_at) VALUES
         ('clip_left', 'c_mig', 'Left Unmigrated', 'left', 0.5, '2026-01-01', '2026-01-01'),
+        ('clip_center', 'c_mig', 'Center Unmigrated', 'center', 0.5, '2026-01-01', '2026-01-01'),
         ('clip_right', 'c_mig', 'Right Unmigrated', 'right', 0.5, '2026-01-01', '2026-01-01'),
         ('clip_custom', 'c_mig', 'Custom Slider', 'left', 0.22, '2026-01-01', '2026-01-01');
     `);
@@ -679,22 +684,48 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
     const prevDataDir = process.env.WHOP_CLIPPER_DATA_DIR;
     process.env.WHOP_CLIPPER_DATA_DIR = migDir;
     try {
-      // First open runs backfill
-      getDb();
-      let migClips = listClips('c_mig');
+      // First open runs backfill once and records migration flag in schema_migrations
+      const db1 = getDb();
+      const migRow1 = db1
+        .prepare("SELECT id, applied_at FROM schema_migrations WHERE id = '20261215_backfill_crop_focus_x'")
+        .get() as { id: string; applied_at: string } | undefined;
+      assert.ok(migRow1?.id === '20261215_backfill_crop_focus_x', 'schema_migrations flag must be recorded');
+
+      const migClips = listClips('c_mig');
       const byId = new Map(migClips.map((c) => [c.id, c]));
       assert.equal(byId.get('clip_left')?.cropFocusX, 0, 'Pre-existing left row must backfill to 0.0');
       assert.equal(byId.get('clip_left')?.cropFocus, 'left');
+      assert.equal(byId.get('clip_center')?.cropFocusX, 0.5, 'Pre-existing center row must remain 0.5');
+      assert.equal(byId.get('clip_center')?.cropFocus, 'center');
       assert.equal(byId.get('clip_right')?.cropFocusX, 1, 'Pre-existing right row must backfill to 1.0');
       assert.equal(byId.get('clip_right')?.cropFocus, 'right');
       assert.equal(byId.get('clip_custom')?.cropFocusX, 0.22, 'Explicit slider value 0.22 must remain untouched');
 
-      // Re-opening is idempotent and saving unrelated field preserves framing
+      // Run migrations a second time: applied_at and values remain unchanged
       closeDb();
-      getDb();
-      const resaved = updateClip('clip_left', { title: 'Left Unmigrated (Renamed)' });
-      assert.equal(resaved?.cropFocus, 'left');
-      assert.equal(resaved?.cropFocusX, 0);
+      const db2 = getDb();
+      const migRow2 = db2
+        .prepare("SELECT id, applied_at FROM schema_migrations WHERE id = '20261215_backfill_crop_focus_x'")
+        .get() as { id: string; applied_at: string } | undefined;
+      assert.equal(migRow2?.applied_at, migRow1?.applied_at, 'One-time migration must not re-run');
+
+      // Set clip_left to 0.5 with slider -> crop_focus syncs to 'center' and stays 0.5 across restart
+      const centeredWithSlider = updateClip('clip_left', { cropFocusX: 0.5 });
+      assert.equal(centeredWithSlider?.cropFocus, 'center');
+      assert.equal(centeredWithSlider?.cropFocusX, 0.5);
+
+      // Even if a legacy row still had ('left', 0.5), restart does NOT flip it back to 0 because migration flag is set
+      db2.prepare("UPDATE clips SET crop_focus = 'left', crop_focus_x = 0.5 WHERE id = 'clip_left'").run();
+      closeDb();
+      const db3 = getDb();
+      const rawRowAfterRestart = db3
+        .prepare("SELECT crop_focus, crop_focus_x FROM clips WHERE id = 'clip_left'")
+        .get() as { crop_focus: string; crop_focus_x: number };
+      assert.equal(rawRowAfterRestart.crop_focus_x, 0.5, 'Restart must never re-run backfill over crop_focus_x = 0.5');
+
+      const resaved = updateClip('clip_left', { cropFocusX: 0.5, title: 'Left Centered (Renamed)' });
+      assert.equal(resaved?.cropFocus, 'center');
+      assert.equal(resaved?.cropFocusX, 0.5);
 
       // 2. Label-only vs explicit cropFocusX update semantics (Fix #2)
       const labelLeft = updateClip('clip_custom', { cropFocus: 'left' });
@@ -1128,7 +1159,8 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
     const loudItem = loudWarnQa.checks.find((c) => c.id === 'loudness_range');
     assert.equal(loudItem?.status, 'warn', `Unmeasurable loudness must emit warn, got ${JSON.stringify(loudItem)}`);
 
-    // Silence-trimmed clip checks post-trim exportedDurationSeconds and post-trim firstSpeechOffsetSeconds from manifest
+    // Silence-trimmed clip stores plannedDurationSeconds separately from probed exportedDurationSeconds
+    // and remaps firstSpeechOffsetSeconds earlier when leading silence is removed.
     const leadSilenceSrc = path.join(TEST_ROOT, 'lead_silence_for_qa.mp4');
     await createSplitColorVideo('ffmpeg', leadSilenceSrc, {
       durationSec: 5.5,
@@ -1156,14 +1188,234 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
       trimSilence: true,
       loudnessNormalize: true,
     });
-    const postTrimQa = await runLayer1DeterministicChecks({
+    const trimManifest = trimmedExp.manifest!;
+    assert.ok(trimManifest.plannedDurationSeconds !== undefined && trimManifest.plannedDurationSeconds < 4.5);
+    assert.ok(
+      typeof trimManifest.firstSpeechOffsetSeconds === 'number' && trimManifest.firstSpeechOffsetSeconds < 0.8,
+      `Expected leading-silence-trimmed firstSpeechOffsetSeconds < 0.8s, got ${trimManifest.firstSpeechOffsetSeconds}`
+    );
+
+    const postTrimAutoQa = await runLayer1DeterministicChecks({
       ffmpegPath: 'ffmpeg',
       exportedFilePath: trimmedExp.outputPath,
       captionsEnabled: true,
       hasSpeech: true,
       requireAudioStream: true,
     });
-    assert.equal(postTrimQa.passed, true, `Silence-trimmed QA should pass using manifest metadata: ${JSON.stringify(postTrimQa.checks)}`);
-    assert.ok((trimmedExp.manifest?.exportedDurationSeconds ?? 99) < 4.5);
+    assert.equal(postTrimAutoQa.passed, true, `Silence-trimmed QA should pass using manifest plannedDurationSeconds: ${JSON.stringify(postTrimAutoQa.checks)}`);
+
+    const postTrimExplicitQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: trimmedExp.outputPath,
+      expectedDurationSeconds: trimManifest.plannedDurationSeconds,
+      firstSpeechOffsetSeconds: trimManifest.firstSpeechOffsetSeconds,
+      captionsEnabled: true,
+      hasSpeech: true,
+      requireAudioStream: true,
+    });
+    assert.equal(postTrimExplicitQa.passed, true, `Silence-trimmed QA with explicit expectedDurationSeconds must pass: ${JSON.stringify(postTrimExplicitQa.checks)}`);
+    assert.ok(
+      postTrimExplicitQa.checks.some((c) => c.id === 'duration_match' && c.status === 'pass') &&
+        postTrimExplicitQa.checks.some((c) => c.id === 'subtitles_sync' && c.status === 'pass')
+    );
+
+    // Cleanup #3: Truncating an exported MP4 by 2s must cause duration_match to warn EVEN WITHOUT expectedDurationSeconds override
+    const cleanTruncSrc = path.join(TEST_ROOT, 'clean_trunc_fixture.mp4');
+    await createSplitColorVideo('ffmpeg', cleanTruncSrc, {
+      durationSec: 7.0,
+      withAudio: true,
+    });
+    const truncatedClipPath = path.join(TEST_OUT_DIR, 'truncated_check_src.mp4');
+    const truncExp = await adapter.exportVerticalClip({
+      inputPath: cleanTruncSrc,
+      outputFileName: 'truncated_check_src.mp4',
+      startSeconds: 0.5,
+      endSeconds: 6.5,
+      captionsEnabled: true,
+      captionStyle: 'bold-bottom',
+      transcriptText: 'Watch every frame stay accurate across the cut.',
+      cropFocus: 'center',
+      cropFocusX: 0.5,
+      trimSilence: false,
+      loudnessNormalize: true,
+    });
+    assert.equal(truncExp.manifest?.plannedDurationSeconds, 6.0);
+    const shortTruncTmp = path.join(TEST_ROOT, 'truncated_4s.mp4');
+    await execFileAsync('ffmpeg', ['-y', '-i', truncatedClipPath, '-t', '4.0', '-c', 'copy', shortTruncTmp]);
+    fs.renameSync(shortTruncTmp, truncatedClipPath);
+
+    const truncatedQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: truncatedClipPath,
+      captionsEnabled: true,
+      hasSpeech: true,
+      requireAudioStream: true,
+    });
+    assert.equal(truncatedQa.passed, false, 'Truncated MP4 must fail deterministic duration check');
+    assert.ok(
+      truncatedQa.checks.some((c) => c.id === 'duration_match' && c.status === 'warn'),
+      `Expected duration_match warn on truncated MP4, got ${JSON.stringify(truncatedQa.checks)}`
+    );
+  });
+
+  test('Cleanup #1: Auto-Find enforces strict campaign length bounds before & after snapping and never lowers minimum for short videos', async () => {
+    const strictCamp = createCampaign({
+      name: 'Strict 25-45s Campaign',
+      link: 'https://whop.com/strict-bounds',
+      payPer1kViews: 2,
+      budget: 1000,
+      allowedPlatforms: ['TikTok'],
+      deadline: '2027-03-01',
+      sourceFootageLink: '',
+      status: 'active',
+      rules: [{ ruleText: 'Clips must be 25-45 seconds', isRequired: true }],
+    });
+
+    // Helper to poll background auto-find job cleanly
+    const waitForJob = async (jobId: string) => {
+      for (let i = 0; i < 200; i++) {
+        const j = getAutoFindJob(jobId);
+        if (j && j.status !== 'running') return j;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for auto-find job ${jobId}`);
+    };
+
+    // 1. Short video with only 8s/12s moments under 25-45s campaign -> 0 candidates + explanatory note
+    const shortVid = createSourceVideo({
+      campaignId: strictCamp.id,
+      fileName: 'short_only.mp4',
+      filePath: '',
+      durationSeconds: 16,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      adapterMode: 'mock',
+    });
+    saveSourceVideoTranscript(
+      shortVid.id,
+      [
+        { id: 's1', startSeconds: 1, endSeconds: 9, title: 'Too short 8s', transcript: 'Only eight seconds of speech here.', confidence: 0.9 },
+      ],
+      'cpu',
+      'mock'
+    );
+    const shortJob = await waitForJob(
+      startAutoFindJob({ videoId: shortVid.id, campaignId: strictCamp.id, videoType: 'talking' }).jobId
+    );
+    assert.equal(shortJob.status, 'completed');
+    assert.equal(shortJob.candidates.length, 0, 'Short video must return ZERO below-min candidates');
+    assert.ok(
+      shortJob.notes.includes('No moments met the campaign length of 25-45s'),
+      `Expected explanatory note for zero candidates, got: ${shortJob.notes}`
+    );
+
+    // 2. Unit test exact minimum kept vs 0.1s below rejected (with padding = 0.0 -> set transcript units accordingly)
+    // With padding (-0.4s start, +0.35s end, capped at duration), exact 25.0s span passes and 24.9s span fails
+    const exactUnit = [{ startSeconds: 10.4, endSeconds: 34.65, text: 'Watch why this exact twenty five second clip hits hard.' }]; // 10.0 -> 35.0 = 25.0s
+    const exactWins = buildTranscriptWindows(exactUnit, 120, ['strict'], 25, 45);
+    assert.equal(exactWins.length, 1);
+    assert.equal(exactWins[0].startSeconds, 10.0);
+    assert.equal(exactWins[0].endSeconds, 35.0);
+
+    const underByPointOneUnit = [{ startSeconds: 10.4, endSeconds: 34.55, text: 'Watch why this 24.9s clip must be rejected cleanly.' }]; // 10.0 -> 34.9 = 24.9s
+    const underWins = buildTranscriptWindows(underByPointOneUnit, 120, ['strict'], 25, 45);
+    assert.equal(underWins.length, 0, 'Candidate 0.1s under campaign minimum (24.9s) must be rejected');
+
+    // 3. Full pipeline job where snapping cannot push a kept candidate below minimum and keeps >=25.0s candidate
+    const mixedVid = createSourceVideo({
+      campaignId: strictCamp.id,
+      fileName: 'mixed_lengths.mp4',
+      filePath: '',
+      durationSeconds: 150,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      adapterMode: 'mock',
+    });
+    saveSourceVideoTranscript(
+      mixedVid.id,
+      [
+        { id: 'short', startSeconds: 2.0, endSeconds: 18.0, title: 'Too short 16s', transcript: 'Isolated 16s segment.', confidence: 0.9 },
+        { id: 'exact', startSeconds: 50.4, endSeconds: 74.65, title: 'Exact 25s', transcript: 'Watch why this full twenty five second argument changes everything you thought you knew.', confidence: 0.95 },
+      ],
+      'cpu',
+      'mock'
+    );
+    const mixedJob = await waitForJob(
+      startAutoFindJob({ videoId: mixedVid.id, campaignId: strictCamp.id, videoType: 'talking' }).jobId
+    );
+    assert.equal(mixedJob.status, 'completed');
+    assert.ok(mixedJob.candidates.length >= 1, `Expected valid >=25s candidate, got ${mixedJob.notes}`);
+    for (const c of mixedJob.candidates) {
+      const len = Math.round((c.endSeconds - c.startSeconds) * 100) / 100;
+      assert.ok(len >= 25 && len <= 45, `Returned candidate length ${len}s violated 25-45s hard limits`);
+    }
+  });
+
+  test('Cleanup #5 & #6: Honest mock probe metadata, dead export removal, and honest appAssistant side effects', async () => {
+    // Mock probe without hints must mark isEstimated: true and return nulls (not 60fps / 1920x1080 / 180s)
+    const mockAdapter = new MockMediaProcessorAdapter();
+    const unhintedProbe = await mockAdapter.probeVideo('mystery_vod.mp4');
+    assert.equal(unhintedProbe.adapter, 'mock');
+    assert.equal(unhintedProbe.isEstimated, true);
+    assert.equal(unhintedProbe.durationSeconds, null);
+    assert.equal(unhintedProbe.width, null);
+    assert.equal(unhintedProbe.height, null);
+    assert.equal(unhintedProbe.fps, null);
+
+    // Hint values are preserved while staying flagged isEstimated: true
+    const hintedProbe = await mockAdapter.probeVideo('browser_vod.mp4', {
+      durationSeconds: 74.2,
+      width: 1280,
+      height: 720,
+    });
+    assert.equal(hintedProbe.isEstimated, true);
+    assert.equal(hintedProbe.durationSeconds, 74);
+    assert.equal(hintedProbe.width, 1280);
+    assert.equal(hintedProbe.height, 720);
+    assert.equal(hintedProbe.fps, null);
+
+    // Mock clip must never flow into real finalCheck
+    const mockQa = await runPostExportFinalCheck({
+      exportedFilePath: 'D:\\fake\\mock.mp4',
+      expectedDurationSeconds: 12,
+    });
+    assert.equal(mockQa.checked, false);
+    assert.equal(mockQa.layer2Status, 'skipped_preview');
+
+    // Dead export autoSuggestBestClips must be removed from ollamaAi.ts
+    assert.equal('autoSuggestBestClips' in ollamaAiMod, false, 'Dead autoSuggestBestClips export must be removed');
+
+    // appAssistant starting auto_find_clips must report mutated: true and startedJob
+    const camp = createCampaign({
+      name: 'Assistant AutoFind Camp',
+      link: 'https://whop.com/asst',
+      payPer1kViews: 1,
+      budget: 500,
+      allowedPlatforms: ['TikTok'],
+      deadline: '2027-04-01',
+      sourceFootageLink: '',
+      status: 'active',
+      rules: [{ ruleText: 'Clips 25-45s', isRequired: true }],
+    });
+    const vid = createSourceVideo({
+      campaignId: camp.id,
+      fileName: 'assistant_vid.mp4',
+      filePath: '',
+      durationSeconds: 0,
+      width: 0,
+      height: 0,
+      fps: 0,
+      adapterMode: 'mock',
+    });
+    const exec = await executeAssistantAction(
+      { tool: 'auto_find_clips', args: { campaign: camp.name } },
+      [camp],
+      camp.id
+    );
+    assert.equal(exec.log.ok, true);
+    assert.equal(exec.mutated, true, 'auto_find_clips must report mutated: true');
+    assert.ok(exec.startedJob?.jobId && exec.startedJob.videoId === vid.id, 'auto_find_clips must report startedJob');
   });
 });

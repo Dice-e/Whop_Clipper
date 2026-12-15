@@ -246,19 +246,42 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'source_videos', 'terms_jargon', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'crop_focus_x', 'REAL NOT NULL DEFAULT 0.5');
 
-  // Backfill legacy left/right clips that predate continuous crop_focus_x.
-  // Because pre-existing rows received the column default (0.5), we only backfill
-  // rows still at exact 0.5 so explicit slider adjustments remain untouched.
   db.exec(`
-    UPDATE clips
-    SET crop_focus_x = CASE crop_focus
-      WHEN 'left' THEN 0.0
-      WHEN 'right' THEN 1.0
-      ELSE crop_focus_x
-    END
-    WHERE crop_focus IN ('left', 'right')
-      AND ABS(crop_focus_x - 0.5) < 0.0001;
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
   `);
+
+  // One-time backfill for legacy left/right clips that predate continuous crop_focus_x.
+  // Gated in schema_migrations so subsequent restarts never re-rewrite clips centered with the slider.
+  const cropBackfillMigrationId = '20261215_backfill_crop_focus_x';
+  const hasCropBackfill = db
+    .prepare('SELECT 1 FROM schema_migrations WHERE id = ?')
+    .get(cropBackfillMigrationId);
+  if (!hasCropBackfill) {
+    db.exec('BEGIN');
+    try {
+      db.exec(`
+        UPDATE clips
+        SET crop_focus_x = CASE crop_focus
+          WHEN 'left' THEN 0.0
+          WHEN 'right' THEN 1.0
+          ELSE crop_focus_x
+        END
+        WHERE crop_focus IN ('left', 'right')
+          AND ABS(crop_focus_x - 0.5) < 0.0001;
+      `);
+      db.prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)').run(
+        cropBackfillMigrationId,
+        new Date().toISOString()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
 
   dbInstance = db;
   return db;
@@ -2272,8 +2295,9 @@ export function restoreWorkspaceBackup(raw: unknown): {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.clips) {
-      const legacyCrop = String(r.crop_focus ?? 'center');
-      const fallbackCropX = legacyCrop === 'left' ? 0 : legacyCrop === 'right' ? 1 : 0.5;
+      const rawCropFocus = (r.crop_focus === 'left' || r.crop_focus === 'right' ? r.crop_focus : 'center') as CropFocus;
+      const rawCropX = r.crop_focus_x !== undefined && r.crop_focus_x !== null ? Number(r.crop_focus_x) : undefined;
+      const restoredCrop = resolveCropFocusPair(rawCropFocus, rawCropX);
       insClip.run(
         String(r.id),
         String(r.campaign_id),
@@ -2288,8 +2312,8 @@ export function restoreWorkspaceBackup(raw: unknown): {
         String(r.transcript_text ?? ''),
         String(r.caption_style ?? 'bold-bottom'),
         Number(r.captions_enabled ?? 1),
-        legacyCrop,
-        r.crop_focus_x !== undefined && r.crop_focus_x !== null ? Number(r.crop_focus_x) : fallbackCropX,
+        restoredCrop.cropFocus,
+        restoredCrop.cropFocusX,
         Number(r.trim_silence ?? 0),
         String(r.hook_text ?? ''),
         String(r.post_caption ?? ''),

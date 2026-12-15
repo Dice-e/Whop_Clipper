@@ -136,10 +136,11 @@ export interface MediaProbeResult {
   adapter: 'mock' | 'local';
   available: boolean;
   fileName: string;
-  durationSeconds: number;
-  width: number;
-  height: number;
-  fps: number;
+  durationSeconds: number | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  isEstimated?: boolean;
   notes: string;
 }
 
@@ -506,6 +507,7 @@ export interface ExportManifest {
   sourceFileName: string;
   sourceStartSeconds: number;
   sourceEndSeconds: number;
+  plannedDurationSeconds?: number;
   exportedDurationSeconds: number;
   cropFocus: CropFocus;
   cropFocusX?: number;
@@ -804,6 +806,7 @@ export interface AssistantChatResult {
   usedAi: boolean;
   modelUsed: string;
   mutatedWorkspace: boolean;
+  startedJob?: { jobId: string; videoId: string } | null;
   navigateTo: AssistantUiTarget | null;
   actions: AssistantActionLog[];
 }

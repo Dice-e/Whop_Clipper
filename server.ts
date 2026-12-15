@@ -315,10 +315,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         campaignId,
         fileName: fileName || probe.fileName,
         filePath: filePath || fileName || probe.fileName,
-        durationSeconds: probe.durationSeconds,
-        width: probe.width,
-        height: probe.height,
-        fps: probe.fps,
+        durationSeconds: probe.durationSeconds ?? 0,
+        width: probe.width ?? 0,
+        height: probe.height ?? 0,
+        fps: probe.fps ?? 0,
         adapterMode: probe.adapter,
       });
 
@@ -478,10 +478,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         campaignId,
         fileName: download.fileName,
         filePath: download.filePath,
-        durationSeconds: probe.durationSeconds || 180,
-        width: probe.width || 1920,
-        height: probe.height || 1080,
-        fps: probe.fps || 60,
+        durationSeconds: probe.durationSeconds ?? 0,
+        width: probe.width ?? 0,
+        height: probe.height ?? 0,
+        fps: probe.fps ?? 0,
         adapterMode: download.adapter,
       });
 
@@ -970,36 +970,55 @@ export function createApp(options: { localOnly?: boolean } = {}) {
           ? exportRes.manifest.firstSpeechOffsetSeconds
           : rawFirstSpeechOffset;
 
-      const finalCheck = await runPostExportFinalCheck({
-        exportedFilePath: exportRes.outputPath,
-        hookText: clip.hookText,
-        requiredOverlayText: campaign?.requiredOverlayText || '',
-        expectedDurationSeconds: exportRes.manifest?.exportedDurationSeconds ?? exportRes.durationSeconds,
-        loudnessNormalizeEnabled: Boolean(exportRes.manifest?.loudnessNormalization?.applied),
-        captionsEnabled: clip.captionsEnabled,
-        hasSpeech: clip.transcriptText.trim().length > 0,
-        firstSpeechOffsetSeconds: firstSpeechOffset,
-        requireAudioStream: Boolean(exportRes.manifest?.encoder?.audioCodec),
-      }).catch((checkErr) => ({
-        checked: false,
-        usedVision: false,
-        modelUsed: '',
-        layer1Passed: false,
-        layer1Checks: [],
-        layer2Status: 'error' as const,
-        warnings: [],
-        notes:
-          checkErr instanceof Error
-            ? `Final check skipped (${checkErr.message}). Current clip settings were kept.`
-            : 'Final check skipped. Current clip settings were kept.',
-      }));
+      const finalCheck =
+        exportRes.adapter === 'mock'
+          ? {
+              checked: false,
+              usedVision: false,
+              modelUsed: '',
+              layer1Passed: false,
+              layer1Checks: [],
+              layer2Status: 'skipped_preview' as const,
+              warnings: [],
+              notes: 'Preview mode active: deterministic QA and vision checks run after real local FFmpeg export.',
+            }
+          : await runPostExportFinalCheck({
+              exportedFilePath: exportRes.outputPath,
+              hookText: clip.hookText,
+              requiredOverlayText: campaign?.requiredOverlayText || '',
+              expectedDurationSeconds:
+                exportRes.manifest?.plannedDurationSeconds ?? exportRes.durationSeconds,
+              loudnessNormalizeEnabled: Boolean(exportRes.manifest?.loudnessNormalization?.applied),
+              captionsEnabled: clip.captionsEnabled,
+              hasSpeech: clip.transcriptText.trim().length > 0,
+              firstSpeechOffsetSeconds: firstSpeechOffset,
+              requireAudioStream: Boolean(exportRes.manifest?.encoder?.audioCodec),
+            }).catch((checkErr) => ({
+              checked: false,
+              usedVision: false,
+              modelUsed: '',
+              layer1Passed: false,
+              layer1Checks: [],
+              layer2Status: 'error' as const,
+              warnings: [],
+              notes:
+                checkErr instanceof Error
+                  ? `Final check skipped (${checkErr.message}). Current clip settings were kept.`
+                  : 'Final check skipped. Current clip settings were kept.',
+            }));
 
       if (exportRes.manifest && exportRes.manifestPath && fs.existsSync(exportRes.manifestPath)) {
         exportRes.manifest.finalCheckWarnings = finalCheck.warnings;
+        const tempManifestUpdate = `${exportRes.manifestPath}.${process.pid}_${Date.now()}.tmp`;
         try {
-          fs.writeFileSync(exportRes.manifestPath, JSON.stringify(exportRes.manifest, null, 2), 'utf8');
+          fs.writeFileSync(tempManifestUpdate, JSON.stringify(exportRes.manifest, null, 2), 'utf8');
+          fs.renameSync(tempManifestUpdate, exportRes.manifestPath);
         } catch {
-          // Non-fatal: manifest stays intact even if warning append fails
+          try {
+            if (fs.existsSync(tempManifestUpdate)) fs.unlinkSync(tempManifestUpdate);
+          } catch {
+            // ignore cleanup error
+          }
         }
       }
 
@@ -1025,7 +1044,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         : null;
 
       let manifest: ExportManifest | null = null;
-      if (clip.outputFilePath) {
+      if (clip.outputFilePath && clip.adapterMode === 'local') {
         const manifestPath = path.resolve(clip.outputFilePath).replace(/\.mp4$/i, '.export.json');
         if (fs.existsSync(manifestPath)) {
           try {
@@ -1036,20 +1055,34 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         }
       }
 
-      const finalCheck = await runPostExportFinalCheck({
-        exportedFilePath: clip.outputFilePath,
-        hookText: clip.hookText,
-        requiredOverlayText: campaign?.requiredOverlayText || '',
-        expectedDurationSeconds: manifest?.exportedDurationSeconds,
-        loudnessNormalizeEnabled: manifest ? Boolean(manifest.loudnessNormalization?.applied) : undefined,
-        captionsEnabled: clip.captionsEnabled,
-        hasSpeech: clip.transcriptText.trim().length > 0,
-        firstSpeechOffsetSeconds:
-          manifest?.firstSpeechOffsetSeconds !== undefined
-            ? manifest.firstSpeechOffsetSeconds
-            : rawFirstSpeechOffset,
-        requireAudioStream: manifest ? Boolean(manifest.encoder?.audioCodec) : undefined,
-      });
+      const finalCheck =
+        clip.adapterMode === 'mock'
+          ? {
+              checked: false,
+              usedVision: false,
+              modelUsed: '',
+              layer1Passed: false,
+              layer1Checks: [],
+              layer2Status: 'skipped_preview' as const,
+              warnings: [],
+              notes: 'Preview mode clip: deterministic QA runs only on real local FFmpeg exports.',
+            }
+          : await runPostExportFinalCheck({
+              exportedFilePath: clip.outputFilePath,
+              hookText: clip.hookText,
+              requiredOverlayText: campaign?.requiredOverlayText || '',
+              expectedDurationSeconds:
+                manifest?.plannedDurationSeconds ??
+                (manifest ? manifest.sourceEndSeconds - manifest.sourceStartSeconds : clip.endSeconds - clip.startSeconds),
+              loudnessNormalizeEnabled: manifest ? Boolean(manifest.loudnessNormalization?.applied) : undefined,
+              captionsEnabled: clip.captionsEnabled,
+              hasSpeech: clip.transcriptText.trim().length > 0,
+              firstSpeechOffsetSeconds:
+                manifest?.firstSpeechOffsetSeconds !== undefined
+                  ? manifest.firstSpeechOffsetSeconds
+                  : rawFirstSpeechOffset,
+              requireAudioStream: manifest ? Boolean(manifest.encoder?.audioCodec) : undefined,
+            });
       res.json({ finalCheck });
     } catch (err) {
       res.status(500).json({

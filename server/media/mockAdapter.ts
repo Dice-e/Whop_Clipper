@@ -21,20 +21,25 @@ export class MockMediaProcessorAdapter implements MediaProcessorAdapter {
 
   async probeVideo(filePath: string, hints?: ProbeVideoHints): Promise<MediaProbeResult> {
     const fileName = path.basename(filePath || 'imported_video.mp4');
-    const duration = hints?.durationSeconds && hints.durationSeconds > 0 ? Math.round(hints.durationSeconds) : 180;
-    const width = hints?.width && hints.width > 0 ? hints.width : 1920;
-    const height = hints?.height && hints.height > 0 ? hints.height : 1080;
-    const fps = hints?.fps && hints.fps > 0 ? hints.fps : 60;
+    const durationSeconds =
+      hints?.durationSeconds && hints.durationSeconds > 0 ? Math.round(hints.durationSeconds) : null;
+    const width = hints?.width && hints.width > 0 ? hints.width : null;
+    const height = hints?.height && hints.height > 0 ? hints.height : null;
+    const fps = hints?.fps && hints.fps > 0 ? hints.fps : null;
 
     return {
       adapter: 'mock',
       available: true,
       fileName,
-      durationSeconds: duration,
+      durationSeconds,
       width,
       height,
       fps,
-      notes: 'Preview sandbox active: using browser/mock video metadata without running local FFmpeg.',
+      isEstimated: true,
+      notes:
+        durationSeconds || width || height || fps
+          ? 'Preview sandbox active (estimated): using browser-supplied video hints without running local FFprobe.'
+          : 'Preview sandbox active (estimated): FFprobe is not running, so resolution, fps, and duration are unknown.',
     };
   }
 

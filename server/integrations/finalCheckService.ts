@@ -158,11 +158,11 @@ export async function runLayer1DeterministicChecks(params: {
     });
   }
 
-  // 2. Duration accuracy
+  // 2. Duration accuracy (compare probed output MP4 against planned clip duration, never probed exportedDurationSeconds)
   const expectedDur =
     params.expectedDurationSeconds ??
-    manifest?.exportedDurationSeconds ??
-    (manifest ? manifest.sourceEndSeconds - manifest.sourceStartSeconds : undefined);
+    manifest?.plannedDurationSeconds ??
+    (manifest ? Math.round((manifest.sourceEndSeconds - manifest.sourceStartSeconds) * 100) / 100 : undefined);
 
   if (expectedDur !== undefined && expectedDur > 0 && durationSeconds > 0) {
     const diff = Math.abs(durationSeconds - expectedDur);

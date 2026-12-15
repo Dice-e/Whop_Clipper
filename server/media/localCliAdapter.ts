@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import os from 'os';
 import { execFile, spawn } from 'child_process';
 import fs from 'fs';
@@ -85,12 +86,14 @@ export function escapeAssText(text: string): string {
 }
 
 export function resolveBundledFontsDir(): { dir: string | null; usingBundledFont: boolean; fontFamily: string } {
+  const overrideDir = process.env.WHOP_CLIPPER_FONTS_DIR?.trim();
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-  const candidates = [
-    process.env.WHOP_CLIPPER_FONTS_DIR?.trim() || '',
-    resourcesPath ? path.join(resourcesPath, 'fonts') : '',
-    path.resolve(process.cwd(), 'assets', 'fonts'),
-  ].filter(Boolean);
+  const candidates = overrideDir
+    ? [overrideDir]
+    : [
+        resourcesPath ? path.join(resourcesPath, 'fonts') : '',
+        path.resolve(process.cwd(), 'assets', 'fonts'),
+      ].filter(Boolean);
 
   for (const dir of candidates) {
     try {
@@ -387,6 +390,7 @@ async function getSupportedAudioDecoders(ffmpegPath: string): Promise<Set<string
 export interface ExportMediaInspection {
   fps: number;
   durationSeconds: number;
+  exactDurationSeconds?: number;
   width: number;
   height: number;
   isHdr: boolean;
@@ -428,7 +432,9 @@ export async function inspectLocalMediaFile(
   const videoStream = streams.find((s) => s.codec_type === 'video');
   const [fpsNum, fpsDen] = (videoStream?.r_frame_rate ?? '30/1').split('/').map(Number);
   const fps = fpsDen ? Math.round((fpsNum / fpsDen) * 100) / 100 : 30;
-  const durationSeconds = Math.round(Number(parsed.format?.duration ?? 0));
+  const rawDuration = Number(parsed.format?.duration ?? 0);
+  const exactDurationSeconds = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 0;
+  const durationSeconds = Math.round(exactDurationSeconds);
   const width = Number(videoStream?.width ?? 0);
   const height = Number(videoStream?.height ?? 0);
   const colorTransfer = String(videoStream?.color_transfer || '').trim().toLowerCase();
@@ -450,6 +456,7 @@ export async function inspectLocalMediaFile(
   return {
     fps,
     durationSeconds,
+    exactDurationSeconds,
     width,
     height,
     isHdr,
@@ -479,7 +486,9 @@ export async function scanAudioLoudnessPeaks(
   audioStreamSpecifier: string,
   durationSeconds: number,
   maxCandidates = 30,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  minDurationSeconds = 13,
+  maxDurationSeconds = 45
 ): Promise<LoudnessPeakCandidate[]> {
   if (signal?.aborted) {
     throw new Error('Cancelled');
@@ -600,13 +609,23 @@ export async function scanAudioLoudnessPeaks(
   }
 
   const chosen: LoudnessPeakCandidate[] = [];
+  const minWindow = Math.max(4, minDurationSeconds);
+  const maxWindow = Math.max(minWindow, maxDurationSeconds);
+  if (totalSec < minWindow) return [];
+
   const overlapsExisting = (start: number, end: number) =>
     chosen.some((c) => start < c.endSeconds && end > c.startSeconds);
 
   const tryAdd = (b: { sec: number; db: number; surge: number; rank: number }) => {
-    const start = Math.max(0, Math.round((b.sec - 8) * 10) / 10);
-    const end = Math.min(totalSec, Math.max(start + 4, Math.round((b.sec + 5) * 10) / 10));
-    if (end - start < 4 || overlapsExisting(start, end)) return false;
+    const targetSpan = Math.min(maxWindow, Math.max(13, minWindow));
+    const lead = Math.round(targetSpan * 0.55 * 10) / 10;
+    let start = Math.max(0, Math.round((b.sec - lead) * 10) / 10);
+    let end = Math.min(totalSec, Math.round((start + targetSpan) * 10) / 10);
+    if (end - start < targetSpan) {
+      start = Math.max(0, Math.round((end - targetSpan) * 10) / 10);
+    }
+    const actualSpan = Math.round((end - start) * 100) / 100;
+    if (actualSpan < minWindow || actualSpan > maxWindow || overlapsExisting(start, end)) return false;
     chosen.push({
       peakSeconds: b.sec,
       startSeconds: start,
@@ -1068,7 +1087,10 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     const outputPath = resolveInsideDir(settings.outputDir, options.outputFileName);
     const baseName = path.parse(options.outputFileName).name;
+    const tempSuffix = `${process.pid}_${crypto.randomUUID().slice(0, 8)}`;
+    const tempOutputPath = resolveInsideDir(settings.outputDir, `${baseName}.tmp_${tempSuffix}.mp4`);
     let duration = Math.max(1, options.endSeconds - options.startSeconds);
+    const adapterWarnings: string[] = [];
 
     const mediaInfo = await this.inspectMediaForExport(settings.ffmpegPath, resolvedInput);
 
@@ -1092,6 +1114,12 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     if (trim) {
       words = remapWords(words, trim.keeps);
       duration = trim.keeps.reduce((total, k) => total + k.end - k.start, 0);
+    } else if (options.trimSilence) {
+      adapterWarnings.push(
+        mediaInfo.audioStreamSpecifier
+          ? 'Silence trimming requested, but no removable pauses >= 0.4s were applied.'
+          : 'Silence trimming requested, but no decodable audio stream was found.'
+      );
     }
 
     const preKmDuration = duration;
@@ -1134,8 +1162,9 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       words = remapWordsForKeyMoment(words, activeKmStart, activeKmEnd, slowMoRate);
       duration = preKmDuration + kmSpan * (1 / slowMoRate - 1);
     }
+    const plannedDurationSeconds = Math.round(duration * 100) / 100;
 
-    const tempFilesToCleanup: string[] = [];
+    const tempFilesToCleanup: string[] = [tempOutputPath];
     const postFilters: string[] = [];
 
     // 1. Optional Dynamic Zoom (respects zoomCenterX/Y and guarantees t starts at 0)
@@ -1159,7 +1188,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     const hookBannerY = requiredTextLineCount > 0 ? 170 + requiredTextLineCount * 54 + 48 : 165;
 
     if (wrappedRequiredText) {
-      const reqTextPath = resolveInsideDir(settings.outputDir, `${baseName}.reqtext.txt`);
+      const reqTextPath = resolveInsideDir(settings.outputDir, `${baseName}.${tempSuffix}.reqtext.txt`);
       fs.writeFileSync(reqTextPath, wrappedRequiredText, 'utf8');
       tempFilesToCleanup.push(reqTextPath);
       const escapedReqPath = escapeFfmpegFilterPath(reqTextPath);
@@ -1169,7 +1198,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     }
 
     if (wrappedHook) {
-      const hookTextPath = resolveInsideDir(settings.outputDir, `${baseName}.hook.txt`);
+      const hookTextPath = resolveInsideDir(settings.outputDir, `${baseName}.${tempSuffix}.hook.txt`);
       fs.writeFileSync(hookTextPath, wrappedHook, 'utf8');
       tempFilesToCleanup.push(hookTextPath);
       const escapedHookPath = escapeFfmpegFilterPath(hookTextPath);
@@ -1188,7 +1217,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     if (words.length > 0) {
       const srtSidecarContent = buildSrt(words);
       if (srtSidecarContent) {
-        tempSrtPath = resolveInsideDir(settings.outputDir, `${baseName}.srt.tmp`);
+        tempSrtPath = resolveInsideDir(settings.outputDir, `${baseName}.${tempSuffix}.srt.tmp`);
         finalSrtPath = resolveInsideDir(settings.outputDir, `${baseName}.srt`);
         fs.writeFileSync(tempSrtPath, srtSidecarContent, 'utf8');
         tempFilesToCleanup.push(tempSrtPath);
@@ -1201,7 +1230,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         boldFlag: fontInfo.usingBundledFont ? 0 : -1,
       });
       if (assContent) {
-        const tempAssPath = resolveInsideDir(settings.outputDir, `${baseName}.ass`);
+        const tempAssPath = resolveInsideDir(settings.outputDir, `${baseName}.${tempSuffix}.ass`);
         fs.writeFileSync(tempAssPath, assContent, 'utf8');
         tempFilesToCleanup.push(tempAssPath);
         const assFilter = fontInfo.dir
@@ -1211,12 +1240,20 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         hasSubtitles = true;
         if (!fontInfo.usingBundledFont) {
           usedFallbackFont = true;
+          adapterWarnings.push(
+            'Bundled Poppins ExtraBold font unavailable; rendered captions with Arial Bold fallback.'
+          );
         }
       }
     }
 
     // 4. Optional Campaign Logo / Watermark Image Overlay
     const validOverlay = resolveValidOverlayImage(options.overlayAssetPath);
+    if (Boolean(options.overlayAssetPath?.trim()) && !validOverlay) {
+      adapterWarnings.push(
+        'Configured logo/watermark overlay asset was missing or unsupported and was skipped.'
+      );
+    }
 
     const args: string[] = [
       '-y',
@@ -1405,10 +1442,11 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     if (mappedAudioSpec) {
       args.push('-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2');
     }
-    args.push('-movflags', '+faststart', outputPath);
+    args.push('-movflags', '+faststart', tempOutputPath);
 
     try {
       await execFileAsync(settings.ffmpegPath, args, { maxBuffer: 20 * 1024 * 1024 });
+      fs.renameSync(tempOutputPath, outputPath);
       if (tempSrtPath && finalSrtPath && fs.existsSync(tempSrtPath)) {
         fs.renameSync(tempSrtPath, finalSrtPath);
         savedSrtPath = finalSrtPath;
@@ -1433,31 +1471,43 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
           : mediaInfo.fps) || 30) * 100
       ) / 100;
 
-    const exportWarnings: string[] = [];
     if (!mappedAudioSpec) {
-      exportWarnings.push(
+      adapterWarnings.push(
         'No decodable audio stream found; exported video-only clip without audio or loudness normalization.'
       );
-    }
-    if (options.trimSilence && !trim) {
-      exportWarnings.push(
-        'Silence trimming requested, but no removable pauses >= 0.4s were applied.'
+    } else if (!loudnessEnabled) {
+      adapterWarnings.push(
+        'Loudness normalization not applied (disabled for this clip; exported audio at source gain).'
+      );
+    } else if (!loudnessApplied) {
+      adapterWarnings.push(
+        'Loudness normalization could not be applied to audio stream.'
       );
     }
-    if (usedFallbackFont) {
-      exportWarnings.push(
-        'Bundled Poppins ExtraBold font unavailable; rendered captions with Arial Bold fallback.'
+    if (resolvedCropX <= 0.12 || resolvedCropX >= 0.88) {
+      adapterWarnings.push(
+        `Crop position (${resolvedCropX.toFixed(2)}) sits near the frame edge — verify subject remains inside frame.`
       );
     }
 
+    const exportWarnings = Array.from(
+      new Set(adapterWarnings.map((w) => w.trim()).filter(Boolean))
+    );
+
     const firstSpeechOffsetSeconds =
       words.length > 0 ? Math.round(Math.max(0, words[0].start) * 100) / 100 : null;
-    const exportedDurationSeconds = Math.round(duration * 100) / 100;
+    const rawProbedDuration =
+      probedOutput?.exactDurationSeconds && probedOutput.exactDurationSeconds > 0
+        ? probedOutput.exactDurationSeconds
+        : duration;
+    const exportedDurationSeconds = Math.round(rawProbedDuration * 100) / 100;
     const manifestPath = resolveInsideDir(settings.outputDir, `${baseName}.export.json`);
+    const tempManifestPath = resolveInsideDir(settings.outputDir, `${baseName}.export.${tempSuffix}.json.tmp`);
     const manifest: ExportManifest = {
       sourceFileName: path.basename(resolvedInput),
       sourceStartSeconds: options.startSeconds,
       sourceEndSeconds: options.endSeconds,
+      plannedDurationSeconds,
       exportedDurationSeconds,
       cropFocus: resolvedCropLabel,
       cropFocusX: resolvedCropX,
@@ -1508,7 +1558,16 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         manifestPath,
       },
     };
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+    try {
+      fs.writeFileSync(tempManifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+      fs.renameSync(tempManifestPath, manifestPath);
+    } finally {
+      try {
+        if (fs.existsSync(tempManifestPath)) fs.unlinkSync(tempManifestPath);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
 
     const activeEffects = [
       isSplitScreen
@@ -1541,7 +1600,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       srtPath: savedSrtPath,
       manifestPath,
       manifest,
-      durationSeconds: exportedDurationSeconds,
+      durationSeconds: plannedDurationSeconds,
       notes:
         `Exported locally to 1080x1920 MP4 (${activeEffects.join(', ')}) via FFmpeg.` +
         (exportWarnings.length > 0 ? ` Warnings: ${exportWarnings.join(' ')}` : ''),

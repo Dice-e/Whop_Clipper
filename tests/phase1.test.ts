@@ -741,7 +741,7 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
       }
     }
 
-    // Fix #13: Atomic .srt handling on FFmpeg failure — temp .srt.tmp must be cleaned and .srt must not exist
+    // Fix #13 & Cleanup #6: Atomic MP4 + .srt + .export.json cleanup on failure (no leftover temp files)
     const dirCollisionPath = path.join(TEST_OUT_DIR, 'failing_atomic_test.mp4');
     fs.mkdirSync(dirCollisionPath, { recursive: true });
     await assert.rejects(
@@ -760,6 +760,7 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
           zoomMode: 'none',
           layoutMode: 'single',
           loudnessNormalize: true,
+          hookText: 'Failure hook',
         }),
       /./
     );
@@ -769,31 +770,83 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
       'Failed FFmpeg export must never leave an orphan .srt file'
     );
     assert.equal(
-      fs.existsSync(path.join(TEST_OUT_DIR, 'failing_atomic_test.srt.tmp')),
+      fs.existsSync(path.join(TEST_OUT_DIR, 'failing_atomic_test.export.json')),
       false,
-      'Failed FFmpeg export must clean up temporary .srt.tmp'
+      'Failed FFmpeg export must never leave an orphan .export.json file'
+    );
+    const remainingFailTemps = fs
+      .readdirSync(TEST_OUT_DIR)
+      .filter((name) => name.startsWith('failing_atomic_test.') && name !== 'failing_atomic_test.mp4');
+    assert.deepEqual(
+      remainingFailTemps,
+      [],
+      `Failed export left temporary files behind: ${JSON.stringify(remainingFailTemps)}`
     );
     fs.rmSync(dirCollisionPath, { recursive: true, force: true });
 
-    // Fix #15: Trim requested on clip with no removable pauses must add exportWarning
-    const unTrimmed = await adapter.exportVerticalClip({
-      inputPath: normalSrc,
-      outputFileName: 'no_pause_trim_warn.mp4',
-      startSeconds: 0,
-      endSeconds: 4.0,
-      captionsEnabled: true,
-      captionStyle: 'bold-bottom',
-      transcriptText: sampleTranscript,
-      words: sampleWords,
-      cropFocus: 'center',
-      trimSilence: true,
-      zoomMode: 'none',
-      layoutMode: 'single',
-      loudnessNormalize: true,
-    });
+    // Cleanup #4 & #6: Missing bundled fonts triggers Arial Bold fallback warning + all warnings merge & dedupe
+    const emptyFontsDir = path.join(TEST_ROOT, 'empty_fonts_dir');
+    fs.mkdirSync(emptyFontsDir, { recursive: true });
+    const prevFontsDir = process.env.WHOP_CLIPPER_FONTS_DIR;
+    process.env.WHOP_CLIPPER_FONTS_DIR = emptyFontsDir;
+    try {
+      const fallbackFontRes = resolveBundledFontsDir();
+      assert.equal(fallbackFontRes.usingBundledFont, false);
+      assert.equal(fallbackFontRes.fontFamily, 'Arial Bold');
+
+      const mergedWarnExport = await adapter.exportVerticalClip({
+        inputPath: videoOnlySrc,
+        outputFileName: 'merged_warnings_fallback.mp4',
+        startSeconds: 0,
+        endSeconds: 4.0,
+        captionsEnabled: true,
+        captionStyle: 'bold-bottom',
+        transcriptText: sampleTranscript,
+        words: sampleWords,
+        cropFocus: 'left',
+        cropFocusX: 0.05,
+        trimSilence: true,
+        zoomMode: 'none',
+        layoutMode: 'single',
+        loudnessNormalize: true,
+        overlayAssetPath: path.join(TEST_ROOT, 'missing_logo.png'),
+      });
+      const warnManifest = mergedWarnExport.manifest!;
+      assert.equal(warnManifest.captionFont, 'Arial Bold');
+      assert.equal(warnManifest.usedFallbackFont, true);
+      const warns = warnManifest.exportWarnings ?? [];
+      assert.equal(new Set(warns).size, warns.length, `Export warnings must be deduplicated: ${JSON.stringify(warns)}`);
+      assert.ok(
+        warns.some((w) => w.includes('Arial Bold fallback')),
+        `Expected Arial Bold fallback warning, got ${JSON.stringify(warns)}`
+      );
+      assert.ok(
+        warns.some((w) => w.includes('Silence trimming requested')),
+        `Expected silence trim warning, got ${JSON.stringify(warns)}`
+      );
+      assert.ok(
+        warns.some((w) => w.includes('No decodable audio stream')),
+        `Expected no audio stream warning, got ${JSON.stringify(warns)}`
+      );
+      assert.ok(
+        warns.some((w) => w.includes('logo/watermark overlay asset was missing')),
+        `Expected missing overlay warning, got ${JSON.stringify(warns)}`
+      );
+    } finally {
+      if (prevFontsDir === undefined) {
+        delete process.env.WHOP_CLIPPER_FONTS_DIR;
+      } else {
+        process.env.WHOP_CLIPPER_FONTS_DIR = prevFontsDir;
+      }
+    }
+
+    // Loudness disabled warning must also appear in exportWarnings
+    const normOffWarnManifest = JSON.parse(
+      fs.readFileSync(path.join(TEST_OUT_DIR, '06_norm_off_test.export.json'), 'utf8')
+    ) as ExportManifest;
     assert.ok(
-      unTrimmed.manifest?.exportWarnings?.some((w) => w.includes('Silence trimming requested')),
-      `Expected silence trim skipped warning, got ${JSON.stringify(unTrimmed.manifest?.exportWarnings)}`
+      normOffWarnManifest.exportWarnings?.some((w) => w.includes('Loudness normalization not applied')),
+      `Expected loudness disabled warning, got ${JSON.stringify(normOffWarnManifest.exportWarnings)}`
     );
 
     console.log('\n[Phase 1 Verification Telemetry]\n' + telemetrySummary.join('\n'));

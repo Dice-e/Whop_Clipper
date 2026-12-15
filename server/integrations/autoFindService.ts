@@ -357,8 +357,9 @@ export function buildTranscriptWindows(
     selectionNotes: string[];
   }> = [];
 
-  const effectiveMinSeconds =
-    durationSeconds >= minSeconds ? minSeconds : Math.max(4, Math.floor(durationSeconds * 0.6));
+  // Campaign minSeconds is a hard lower bound regardless of source video duration.
+  const roundedMinSeconds = Math.round(minSeconds * 100) / 100;
+  const roundedMaxSeconds = Math.round(maxSeconds * 100) / 100;
 
   for (let i = 0; i < units.length; i++) {
     const start = units[i].startSeconds;
@@ -390,20 +391,23 @@ export function buildTranscriptWindows(
 
     const paddedStart = Math.max(0, start - 0.4);
     const paddedEnd = durationSeconds > 0 ? Math.min(durationSeconds, end + 0.35) : end + 0.35;
-    if (paddedEnd - paddedStart < effectiveMinSeconds) continue;
+    const snappedStart = Math.round(paddedStart * 10) / 10;
+    const snappedEnd = Math.round(paddedEnd * 10) / 10;
+    const spanSeconds = Math.round((snappedEnd - snappedStart) * 100) / 100;
+    if (spanSeconds < roundedMinSeconds || spanSeconds > roundedMaxSeconds) continue;
     const text = parts.join(' ').replace(/\s+/g, ' ').trim();
     const evaluation = evaluateEditorialCandidate({
       text,
-      startSeconds: paddedStart,
-      endSeconds: paddedEnd,
+      startSeconds: snappedStart,
+      endSeconds: snappedEnd,
       minSeconds,
       maxSeconds,
       campaignKeywords,
       longestSilenceGapSeconds: longestGap,
     });
     windows.push({
-      startSeconds: Math.round(paddedStart * 10) / 10,
-      endSeconds: Math.round(paddedEnd * 10) / 10,
+      startSeconds: snappedStart,
+      endSeconds: snappedEnd,
       text,
       baseScore: evaluation.score,
       reason: evaluation.reason,
@@ -537,18 +541,19 @@ async function runAutoFindPipeline(
     if (signal.aborted) throw new Error('Cancelled');
 
     snapshot.phase = 'Checking local AI & media streams...';
+    const lastSegEnd = video.segments.reduce((m, s) => Math.max(m, Number(s.endSeconds) || 0), 0);
     const mediaInfo = hasLocalFile
       ? await inspectLocalMediaFile(settings.ffmpegPath, resolvedInput)
       : {
-          fps: video.fps || 30,
-          durationSeconds: video.durationSeconds || 180,
-          width: video.width || 1920,
-          height: video.height || 1080,
+          fps: video.fps || 0,
+          durationSeconds: video.durationSeconds || lastSegEnd,
+          width: video.width || 0,
+          height: video.height || 0,
           isHdr: false,
           audioStreamSpecifier: hasLocalFile ? null : 'mock:0',
         };
 
-    const totalDuration = Math.max(4, mediaInfo.durationSeconds || video.durationSeconds || 180);
+    const totalDuration = Math.max(0, mediaInfo.durationSeconds || video.durationSeconds || lastSegEnd);
 
     const ollamaStatus = await checkOllamaStatus();
     const modelUsed = ollamaStatus.online ? ollamaStatus.selectedModel : '';
@@ -696,7 +701,9 @@ async function runAutoFindPipeline(
           mediaInfo.audioStreamSpecifier,
           totalDuration,
           30,
-          signal
+          signal,
+          targetMinSeconds,
+          targetMaxSeconds
         );
         baseCandidates = peaks.map((p, idx) => {
           const text = collectTranscriptInRange(currentVideo.segments, p.startSeconds, p.endSeconds);
@@ -747,12 +754,14 @@ async function runAutoFindPipeline(
             source: 'transcript',
             selectionNotes: w.selectionNotes,
           }));
-        } else {
-          const count = Math.min(30, Math.max(4, Math.floor(totalDuration / 15)));
-          const step = totalDuration / count;
+        } else if (totalDuration >= targetMinSeconds) {
+          const targetWinDur = Math.max(targetMinSeconds, Math.min(targetMaxSeconds, Math.round((targetMinSeconds + targetMaxSeconds) / 2)));
+          const maxStart = Math.max(0, totalDuration - targetWinDur);
+          const count = Math.min(30, Math.max(1, Math.floor(totalDuration / targetWinDur)));
+          const step = count > 1 ? maxStart / (count - 1) : 0;
           baseCandidates = Array.from({ length: count }, (_, idx) => {
-            const start = Math.round(idx * step * 10) / 10;
-            const end = Math.round(Math.min(totalDuration, start + Math.min(targetMaxSeconds, 20)) * 10) / 10;
+            const start = Math.round(Math.min(maxStart, idx * step) * 10) / 10;
+            const end = Math.round(Math.min(totalDuration, start + targetWinDur) * 10) / 10;
             return {
               id: `cand_${idx + 1}`,
               title: `Visual window ${idx + 1}`,
@@ -766,9 +775,11 @@ async function runAutoFindPipeline(
               hook: 'Key visual moment',
               transcriptText: '',
               loudnessDb: null,
-              source: 'sampled',
+              source: 'sampled' as const,
             };
-          });
+          }).filter((c) => Math.round((c.endSeconds - c.startSeconds) * 100) / 100 >= targetMinSeconds);
+        } else {
+          baseCandidates = [];
         }
       }
     } else {
@@ -873,7 +884,9 @@ async function runAutoFindPipeline(
           mediaInfo.audioStreamSpecifier,
           totalDuration,
           30,
-          signal
+          signal,
+          targetMinSeconds,
+          targetMaxSeconds
         );
         baseCandidates = peaks.map((p, idx) => ({
           id: `cand_${idx + 1}`,
@@ -888,12 +901,14 @@ async function runAutoFindPipeline(
           loudnessDb: p.peakDb,
           source: 'loudness',
         }));
-      } else {
-        const count = Math.min(30, Math.max(4, Math.floor(totalDuration / 20)));
-        const step = totalDuration / count;
+      } else if (totalDuration >= targetMinSeconds) {
+        const targetWinDur = Math.max(targetMinSeconds, Math.min(targetMaxSeconds, Math.round((targetMinSeconds + targetMaxSeconds) / 2)));
+        const maxStart = Math.max(0, totalDuration - targetWinDur);
+        const count = Math.min(30, Math.max(1, Math.floor(totalDuration / targetWinDur)));
+        const step = count > 1 ? maxStart / (count - 1) : 0;
         baseCandidates = Array.from({ length: count }, (_, idx) => {
-          const start = Math.round(idx * step * 10) / 10;
-          const end = Math.round(Math.min(totalDuration, start + Math.min(targetMaxSeconds, 25)) * 10) / 10;
+          const start = Math.round(Math.min(maxStart, idx * step) * 10) / 10;
+          const end = Math.round(Math.min(totalDuration, start + targetWinDur) * 10) / 10;
           return {
             id: `cand_${idx + 1}`,
             title: `Timeline Sample ${idx + 1}`,
@@ -905,9 +920,11 @@ async function runAutoFindPipeline(
             hook: 'Key moment',
             transcriptText: '',
             loudnessDb: null,
-            source: 'sampled',
+            source: 'sampled' as const,
           };
-        });
+        }).filter((c) => Math.round((c.endSeconds - c.startSeconds) * 100) / 100 >= targetMinSeconds);
+      } else {
+        baseCandidates = [];
       }
     }
 
@@ -1005,11 +1022,8 @@ async function runAutoFindPipeline(
 
     if (signal.aborted) throw new Error('Cancelled');
 
-    // Refine boundaries of top candidates, filter to campaign minimum duration, and re-run overlap dedupe after snapping
-    const minDurationRule =
-      totalDuration >= targetMinSeconds
-        ? targetMinSeconds
-        : Math.max(4, Math.floor(totalDuration * 0.6));
+    // Refine boundaries of top candidates, then apply strict campaign length bounds (no below-min tolerance or fallback).
+    const minDurationRule = targetMinSeconds;
 
     const poolToSnap = [...baseCandidates]
       .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds)
@@ -1038,20 +1052,28 @@ async function runAutoFindPipeline(
       })
     );
 
-    const validLengthCandidates = snappedCandidates.filter(
-      (c) => c.endSeconds - c.startSeconds >= minDurationRule - 0.15
-    );
-    const dedupePool = validLengthCandidates.length > 0 ? validLengthCandidates : snappedCandidates;
-    const top10 = selectNonOverlapping(dedupePool, 10, totalDuration)
-      .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds)
-      .slice(0, 10);
+    const validLengthCandidates = snappedCandidates.filter((c) => {
+      // Exact 2-decimal check avoids float noise while rejecting any candidate even 0.1s under min.
+      const span = Math.round((c.endSeconds - c.startSeconds) * 100) / 100;
+      return span >= minDurationRule && span <= targetMaxSeconds;
+    });
+    const top10 =
+      validLengthCandidates.length > 0
+        ? selectNonOverlapping(validLengthCandidates, 10, totalDuration)
+            .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds)
+            .slice(0, 10)
+        : [];
 
     snapshot.candidates = top10;
     snapshot.status = 'completed';
     snapshot.phase = 'Done';
     snapshot.etaSeconds = 0;
 
-    if (!ollamaStatus.online || !modelUsed) {
+    if (top10.length === 0) {
+      snapshot.usedAi = false;
+      snapshot.usedVision = false;
+      snapshot.notes = `No moments met the campaign length of ${targetMinSeconds}-${targetMaxSeconds}s. Try lowering the minimum or pick moments manually.`;
+    } else if (!ollamaStatus.online || !modelUsed) {
       snapshot.usedAi = false;
       snapshot.usedVision = false;
       snapshot.notes = `Ollama is not running (${ollamaStatus.notes}). Ranked top ${top10.length} by loudness and transcript only.`;
