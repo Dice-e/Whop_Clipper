@@ -187,20 +187,6 @@ export async function transcribeSourceVideoApi(
   });
 }
 
-export async function autoFindClipsApi(
-  videoId: string,
-  campaignId?: string | null,
-  maxClips = 3
-): Promise<AutoFindClipsResult> {
-  return requestJson<AutoFindClipsResult>(`/api/videos/${encodeURIComponent(videoId)}/auto-clips`, {
-    method: 'POST',
-    body: JSON.stringify({
-      campaignId: campaignId || undefined,
-      maxClips,
-    }),
-  });
-}
-
 export async function startAutoFindJobApi(
   videoId: string,
   campaignId?: string | null,
@@ -283,9 +269,13 @@ export async function autoEditCandidateApi(input: {
   });
 }
 
-export async function autoEditClipApi(clipId: string): Promise<AutoEditResult> {
+export async function autoEditClipApi(
+  clipId: string,
+  opts?: { keepAdvancedEdits?: boolean }
+): Promise<AutoEditResult> {
   return requestJson<AutoEditResult>(`/api/clips/${encodeURIComponent(clipId)}/auto-edit`, {
     method: 'POST',
+    body: JSON.stringify(opts ?? {}),
   });
 }
 

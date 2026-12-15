@@ -1,19 +1,26 @@
 # Whop Clipper
 
-Personal local desktop workspace for managing Whop clipping campaigns, producing vertical `9:16` clips with burned-in captions, reviewing posts in a manual publishing queue, and tracking views and payouts.
+Personal desktop workspace for managing Whop clipping campaigns, producing vertical `9:16` clips (`1080x1920`) with burned-in ASS captions, reviewing posts in a manual publishing queue, and tracking views and payouts.
 
-All data stays strictly local in a SQLite database—no login, no cloud database, and no external hosting.
+Your database, uploaded source videos, transcripts, and exported clips live on your machine in SQLite and local folders—no login or cloud video hosting required. Optional outbound network actions (only when you trigger or configure them) include Whop campaign sync, `yt-dlp` VOD downloads, Whisper model downloads on first run, GitHub release update checks, and any local or external MCP assistants you connect.
 
 ---
 
 ## Features
 
-- **Campaigns & Dashboard:** Track active campaigns, remaining budgets, clips in progress, total views, and expected vs. received earnings. Add, edit, search, sort, and filter campaigns with checklist rules, prefill titles from `whop.com` links (`Prefill from URL`), or sync directly using an optional Whop API key saved in **Local Settings**.
-- **Clip Studio:** Import local videos or download source VODs directly from URLs via `yt-dlp`, transcribe speech with `faster-whisper` (RTX CUDA GPU with automatic CPU fallback and word-level timings), choose `left | center | right` `9:16` crop focus, optionally trim dead-air pauses, check off campaign rules, and export `1080x1920` MP4 clips with burned-in captions (`Bold Bottom`, `Center Highlight`, `Word-by-Word Highlight`, or `Minimal Clean`) via FFmpeg.
-- **Publish Queue:** Store post title, caption, hashtags, target platform (`TikTok`, `YouTube Shorts`, `Instagram Reels`, `X`), and planned date. Every clip requires manual review and approval before posting, with quick export-folder open, caption/hashtag copy, and live post link capture.
-- **Built-in Local AI (Ollama):** Detect your local Ollama installation with one click in **Local Settings**, then draft viral clip hook titles in **Clip Studio** and platform-tailored captions + hashtags in **Publish Queue** completely free and offline.
-- **Earnings Ledger & Backup:** Track views, submission status (`pending`, `approved`, `rejected`), and payouts per post, inspect breakdowns by campaign, platform, and month, export filtered CSV reports, and export/restore full JSON workspace backups.
-- **Portable Windows App & 1-Click MCP Connect:** Packaged with Electron (`electron-builder`) as a standalone portable `.exe` that extracts `%APPDATA%\Whop Clipper\mcp-server.cjs` automatically and includes 1-click connect buttons for **Claude Desktop** and **Cursor**, plus copyable configs for **Hermes Agent**, **Codex CLI**, and **`ollmcp`**.
+- **Campaigns & Dashboard:** Track active campaigns, remaining budgets, clips in progress, total views, and expected vs. received earnings. Store per-campaign rules, `Required On-Screen Text`, brand logo materials, `Terms / Jargon` hints, and `Transcript Corrections` dictionaries; prefill titles from `whop.com` links (`Prefill from URL`) or sync via an optional Whop API key in **Local Settings**.
+- **Clip Studio (Clean Edit Defaults + Opt-In Effects):**
+  - **Clean Edit Defaults:** New clips and Auto-Edit reset to single `9:16` layout, center crop (`cropFocusX: 0.5`), captions enabled with **Bold Bottom**, silence trimming off, zoom none, key-moment effects off, no hook banner, `-14 LUFS` / `-1.5 dBTP` loudness normalization on, and logo overlay applied only when required by campaign rules.
+  - **Transcription, Hints & Corrections:** Transcribe locally via `faster-whisper` (RTX CUDA GPU with automatic CPU fallback and word-level timings) cached to your local Whisper model cache. Case-insensitive deduplicated campaign + per-video `Transcription Hints` prime Whisper prompts, and per-campaign `Corrections` fix common mishearings automatically.
+  - **Auto-Find Candidate Plan Approval:** Scans long source footage using hybrid speech + FFmpeg peak-loudness candidate scoring, snaps start/end bounds on word/sentence boundaries (`boundaryService`), lets you approve, adjust timing/framing/prompt hints, or drop candidates before batch clip creation, and preserves progress across tabs.
+  - **9:16 Framing Slider & Safe-Zone Preview:** Dial in exact horizontal framing anywhere from `0.00` (left) to `1.00` (right) with live TikTok / Reels / Shorts safe-zone guides and synchronized caption preview.
+  - **Burned-in ASS Captions & Sidecars:** Renders styled captions (`Bold Bottom`, `Center Highlight`, `Word-by-Word Highlight`, `Minimal Clean`) using the bundled `Poppins ExtraBold` font (falling back to Arial Bold only if missing), and atomically writes `.srt` and `.export.json` sidecar files alongside every exported `.mp4`.
+  - **Opt-In Advanced Edits:** Optional silence trimming (`-38 dB` / `0.7s+`), dynamic zoom (`slow-push` / `punch-in`), key-moment `1.3x` zoom / `0.75x`–`0.5x` slow-mo, split-screen layout, and top hook banner.
+- **Publish Queue & Final Check:**
+  - Every exported clip runs a **Deterministic Final Check** (`ffprobe` H.264/AAC & `1080x1920` check, silence-adjusted duration match, bitrate/size check, FFmpeg `-14 LUFS` loudness measurement, black/frozen opener detection, and `.srt` timing sync check) plus an optional local **Ollama Vision QA** pass when a vision-capable model is online.
+  - Inspect `.mp4`, `.srt`, and `.export.json` artifacts directly from **Publish Queue**, require manual review and approval before posting, copy captions/hashtags, and save live post URLs.
+- **Earnings Ledger & Backup:** Track views, submission status (`pending`, `approved`, `rejected`), and payouts per post; inspect breakdowns by campaign, platform, and month; export CSV reports; and export/restore full JSON workspace backups.
+- **Portable Windows App & 1-Click MCP Connect:** Packaged with Electron (`electron-builder`) as a standalone portable `.exe` that extracts `%APPDATA%\Whop Clipper\mcp-server.cjs` and bundles `assets/fonts` (`Poppins ExtraBold`) automatically, with 1-click connect for **Claude Desktop** and **Cursor**, plus copyable configs for **Hermes Agent**, **Codex CLI**, and **`ollmcp`**.
 
 ---
 
@@ -35,7 +42,7 @@ Rebuilding or replacing the `.exe` **never deletes your data**:
   - `%APPDATA%\Whop Clipper\whop-clipper.db`
   - `%APPDATA%\Whop Clipper\settings.local.json`
 - **Development Mode (`npm run dev`):** Stores files in `.data/` (or `WHOP_CLIPPER_DATA_DIR`, ignored by Git).
-- **Exported Clips:** Saved by default to `%USERPROFILE%\Videos\WhopClipper` (configurable inside **Local Settings**).
+- **Exported Clips & Sidecars:** Saved by default to `%USERPROFILE%\Videos\WhopClipper` as `<NN>_<slug>.mp4`, `<NN>_<slug>.srt`, and `<NN>_<slug>.export.json` (configurable in **Local Settings**).
 - **API Keys / Secrets:** Optional API keys entered in **Local Settings** are written only to `settings.local.json` (never hardcoded, never committed to Git).
 
 ---
@@ -95,7 +102,7 @@ yt-dlp --version
    ollama pull llama3.2
    ```
 2. Open Whop Clipper → **Local Settings** → click **Detect Ollama** → pick your model → click **Save Settings**.
-3. Use **Draft Viral Hooks (AI)** in **Clip Studio** and **Draft Caption & Tags (AI)** in **Publish Queue**.
+3. Use Auto-Find Candidate Scoring, **Auto-Edit Clip**, and Vision QA in **Clip Studio**, plus **Draft Caption & Tags (AI)** in **Publish Queue**.
 
 ### Option B: 1-Click MCP Connect (Claude Desktop, Cursor, Hermes Agent, Codex)
 Whop Clipper automatically extracts its standalone MCP server to `%APPDATA%\Whop Clipper\mcp-server.cjs` every time the `.exe` starts (requires Node.js 22+ installed):
@@ -106,17 +113,20 @@ Whop Clipper automatically extracts its standalone MCP server to `%APPDATA%\Whop
 
 ---
 
-## Building and Running from Source
+## Building, Testing, and Running from Source
 
 ### Prerequisites
 
 - **Node.js 22+** (required for built-in `node:sqlite`)
 - **npm**
+- **FFmpeg & ffprobe** on `PATH` (for full FFmpeg integration tests; tests skip cleanly if FFmpeg is missing)
 
-### Install & Run in Development
+### Install, Typecheck, Test, and Run
 
 ```bash
 npm install
+npm run lint
+npm test
 npm run dev
 ```
 
@@ -142,5 +152,5 @@ Generates `release/Whop-Clipper-1.0.0-Portable-win-x64.exe` and `dist-electron/m
 `.github/workflows/build-windows.yml` runs on `windows-latest`:
 
 1. Triggers automatically on every push to `main` / `master`, version tags (`v*`), or manual **Actions → Build Windows Portable EXE → Run workflow**.
-2. Runs `npm install`, `npm run lint`, and `npm run dist:win`.
+2. Installs dependencies and FFmpeg (`choco install ffmpeg`), runs `npm run lint` and `npm test`, and only builds `npm run dist:win` if both pass.
 3. Uploads `Whop-Clipper-1.0.0-Portable-win-x64.exe` as a workflow artifact **and** attaches it directly to your GitHub **Releases** (`latest` or tag name).

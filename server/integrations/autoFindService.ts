@@ -20,7 +20,12 @@ import {
   scanAudioLoudnessPeaks,
 } from '../media/localCliAdapter.ts';
 import { getPublicLocalSettings } from '../settings.ts';
-import { extractCampaignGlossary, parseCampaignLengthBounds } from './autoEditService.ts';
+import {
+  applyTranscriptCorrections,
+  dedupeTermsCsv,
+  extractCampaignGlossary,
+  parseCampaignLengthBounds,
+} from './autoEditService.ts';
 import { refineClipBoundaries } from './boundaryService.ts';
 import {
   callOllamaChatJson,
@@ -329,7 +334,7 @@ function buildCandidateTitle(text: string, fallback: string): string {
   return `${(sp >= 24 ? cut.slice(0, sp) : cut).trim()}...`;
 }
 
-function buildTranscriptWindows(
+export function buildTranscriptWindows(
   units: SentenceUnit[],
   durationSeconds: number,
   campaignKeywords: string[],
@@ -351,6 +356,9 @@ function buildTranscriptWindows(
     reason: string;
     selectionNotes: string[];
   }> = [];
+
+  const effectiveMinSeconds =
+    durationSeconds >= minSeconds ? minSeconds : Math.max(4, Math.floor(durationSeconds * 0.6));
 
   for (let i = 0; i < units.length; i++) {
     const start = units[i].startSeconds;
@@ -382,7 +390,7 @@ function buildTranscriptWindows(
 
     const paddedStart = Math.max(0, start - 0.4);
     const paddedEnd = durationSeconds > 0 ? Math.min(durationSeconds, end + 0.35) : end + 0.35;
-    if (paddedEnd - paddedStart < 6) continue;
+    if (paddedEnd - paddedStart < effectiveMinSeconds) continue;
     const text = parts.join(' ').replace(/\s+/g, ' ').trim();
     const evaluation = evaluateEditorialCandidate({
       text,
@@ -409,7 +417,7 @@ function buildTranscriptWindows(
   return windows;
 }
 
-function selectNonOverlapping<T extends { startSeconds: number; endSeconds: number; score: number }>(
+export function selectNonOverlapping<T extends { startSeconds: number; endSeconds: number; score: number }>(
   items: T[],
   maxCount: number,
   durationSeconds: number
@@ -565,8 +573,18 @@ async function runAutoFindPipeline(
       snapshot.phase = 'Transcribing spoken audio with faster-whisper...';
       try {
         const { transcriber } = getMediaServices();
-        const glossaryTerms = extractCampaignGlossary(campaign);
-        const termsJargon = [campaign?.termsJargon || '', currentVideo.termsJargon || ''].filter(Boolean).join(', ');
+        const termsJargon = dedupeTermsCsv(campaign?.termsJargon, currentVideo.termsJargon);
+        const glossaryTerms = extractCampaignGlossary(
+          campaign
+            ? {
+                name: campaign.name,
+                termsJargon,
+                rules: campaign.rules,
+              }
+            : termsJargon
+              ? { termsJargon }
+              : null
+        );
         const tr = await transcriber.transcribeAndSuggestSegments({
           audioOrVideoPath: resolvedInput || currentVideo.fileName,
           model: settings.whisperModel,
@@ -575,8 +593,22 @@ async function runAutoFindPipeline(
           terms: glossaryTerms,
           termsJargon,
           videoType: videoTypeRequested,
+          cacheDir: settings.whisperCacheDir,
         });
-        const saved = saveSourceVideoTranscript(currentVideo.id, tr.segments, tr.deviceUsed, tr.adapter);
+        const cleanedSegments = tr.segments.map((seg) => ({
+          ...seg,
+          transcript: applyTranscriptCorrections(
+            seg.transcript,
+            glossaryTerms,
+            campaign?.correctionsDictionary
+          ),
+        }));
+        const saved = saveSourceVideoTranscript(
+          currentVideo.id,
+          cleanedSegments,
+          tr.deviceUsed,
+          tr.adapter
+        );
         if (saved) currentVideo = saved;
       } catch {
         // Silent/non-speech videos or missing whisper should not block Auto-Find Clips
@@ -973,14 +1005,19 @@ async function runAutoFindPipeline(
 
     if (signal.aborted) throw new Error('Cancelled');
 
-    // Refine boundaries of top 10 so cuts breathe naturally and never chop mid-word or leave black lead-in
-    const top10Raw = [...baseCandidates]
+    // Refine boundaries of top candidates, filter to campaign minimum duration, and re-run overlap dedupe after snapping
+    const minDurationRule =
+      totalDuration >= targetMinSeconds
+        ? targetMinSeconds
+        : Math.max(4, Math.floor(totalDuration * 0.6));
+
+    const poolToSnap = [...baseCandidates]
       .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds)
-      .slice(0, 10);
+      .slice(0, 24);
 
     const unitsForSnap = buildSentenceUnits(currentVideo.segments);
-    const top10 = await Promise.all(
-      top10Raw.map(async (cand) => {
+    const snappedCandidates = await Promise.all(
+      poolToSnap.map(async (cand) => {
         const snapped = await refineClipBoundaries({
           startSeconds: cand.startSeconds,
           endSeconds: cand.endSeconds,
@@ -989,8 +1026,8 @@ async function runAutoFindPipeline(
           sentenceUnits: unitsForSnap,
           ffmpegPath: hasLocalFile ? settings.ffmpegPath : undefined,
           inputPath: hasLocalFile ? resolvedInput : undefined,
-          minDurationSeconds: 6,
-          maxDurationSeconds: Math.max(targetMaxSeconds, cand.endSeconds - cand.startSeconds + 2),
+          minDurationSeconds: minDurationRule,
+          maxDurationSeconds: targetMaxSeconds,
         });
         return {
           ...cand,
@@ -1000,6 +1037,14 @@ async function runAutoFindPipeline(
         };
       })
     );
+
+    const validLengthCandidates = snappedCandidates.filter(
+      (c) => c.endSeconds - c.startSeconds >= minDurationRule - 0.15
+    );
+    const dedupePool = validLengthCandidates.length > 0 ? validLengthCandidates : snappedCandidates;
+    const top10 = selectNonOverlapping(dedupePool, 10, totalDuration)
+      .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds)
+      .slice(0, 10);
 
     snapshot.candidates = top10;
     snapshot.status = 'completed';

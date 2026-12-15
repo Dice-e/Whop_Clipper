@@ -26,16 +26,15 @@ import {
   listClips,
   listPublishQueueItems,
   listSourceVideos,
-  saveSourceVideoTranscript,
   updateCampaign,
   updateClip,
   validateCampaignInput,
 } from '../db.ts';
-import { getMediaServices } from '../media/index.ts';
 import { getRequiredLogoOverlayPath } from '../media/naming.ts';
 import { getPublicLocalSettings } from '../settings.ts';
+import { startAutoFindJob } from './autoFindService.ts';
 import { parseCampaignBrief } from './campaignParser.ts';
-import { autoSuggestBestClips, checkOllamaStatus, generateClipHooksAndCaption } from './ollamaAi.ts';
+import { checkOllamaStatus, generateClipHooksAndCaption } from './ollamaAi.ts';
 
 const REFUSAL_MESSAGE =
   'I can only help with tasks inside Whop Clipper—like importing campaigns, managing rules and materials, editing clips in Clip Studio, drafting hooks/captions, using Publish Queue, tracking Earnings, or configuring local tools (FFmpeg, Whisper, Ollama, Hermes MCP).';
@@ -607,61 +606,21 @@ async function executeAssistantAction(
         };
       }
 
-      let segments = video.segments;
-      if (segments.length === 0) {
-        const settings = getPublicLocalSettings();
-        const { transcriber } = getMediaServices();
-        const tr = await transcriber.transcribeAndSuggestSegments({
-          audioOrVideoPath: video.filePath || video.fileName,
-          model: settings.whisperModel,
-          preferredDevice: settings.whisperDevice,
-          durationHintSeconds: video.durationSeconds,
-        });
-        saveSourceVideoTranscript(video.id, tr.segments, tr.deviceUsed, tr.adapter);
-        segments = tr.segments;
-      }
-
-      const suggestions = await autoSuggestBestClips({
-        segments,
-        campaignName: campaign.name,
-        campaignRules: campaign.rules.map((r) => r.ruleText),
-        maxClips: 3,
+      const job = startAutoFindJob({
+        videoId: video.id,
+        campaignId: campaign.id,
+        videoType: 'auto',
       });
 
-      const defaultLogoPath = getRequiredLogoOverlayPath(campaign);
-
-      for (const pick of suggestions.picks) {
-        createClip({
-          campaignId: campaign.id,
-          sourceVideoId: video.id,
-          title: pick.title,
-          sourceFileName: video.fileName,
-          sourceFilePath: video.filePath,
-          sourceDuration: video.durationSeconds,
-          startSeconds: pick.startSeconds,
-          endSeconds: pick.endSeconds,
-          transcriptText: pick.transcriptText,
-          captionStyle: 'bold-bottom',
-          captionsEnabled: true,
-          cropFocus: 'center',
-          trimSilence: false,
-          hookText: '',
-          zoomMode: 'none',
-          layoutMode: 'single',
-          overlayAssetPath: defaultLogoPath,
-          loudnessNormalize: true,
-        });
-      }
-
       return {
-        mutated: true,
+        mutated: false,
         navigateTo: 'clip-studio',
         log: {
           tool: 'auto_find_clips',
-          label: `Auto-created ${suggestions.picks.length} clip(s) from "${video.fileName}"`,
+          label: `Started Auto-Find Clip Plan for "${video.fileName}"`,
           ok: true,
         },
-        detailsText: suggestions.notes,
+        detailsText: `Started Auto-Find Clips job (${job.jobId}) for "${video.fileName}" using campaign "${campaign.name}". Open Clip Studio to review and approve candidate clips once scoring completes.`,
       };
     }
 

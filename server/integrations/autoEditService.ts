@@ -23,6 +23,7 @@ import {
 import { extractSampleFrames, inspectLocalMediaFile } from '../media/localCliAdapter.ts';
 import { getRequiredLogoOverlayPath } from '../media/naming.ts';
 import { getPublicLocalSettings } from '../settings.ts';
+import { refineClipBoundaries } from './boundaryService.ts';
 import { findLoudestTimestampInRange } from './keyMomentService.ts';
 import {
   callOllamaChatJson,
@@ -98,7 +99,28 @@ export function splitJargonTermsList(raw?: string): string[] {
     .slice(0, 40);
 }
 
-export function extractCampaignGlossary(campaign: Campaign | null): string[] {
+export function dedupeTermsCsv(...sources: Array<string | undefined | null>): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const src of sources) {
+    if (!src) continue;
+    for (const part of splitJargonTermsList(src)) {
+      const key = part.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(part);
+    }
+  }
+  return out.join(', ');
+}
+
+export function extractCampaignGlossary(
+  campaign: {
+    name?: string;
+    termsJargon?: string;
+    rules?: Array<{ ruleText: string }>;
+  } | null
+): string[] {
   if (!campaign) return [];
   const terms = new Map<string, string>();
   const addTerm = (raw: string, allowLower = false) => {
@@ -119,7 +141,7 @@ export function extractCampaignGlossary(campaign: Campaign | null): string[] {
   }
 
   // Extract explicit @handles and #hashtags
-  const fullPool = [campaign.name, ...campaign.rules.map((r) => r.ruleText)].join(' ');
+  const fullPool = [campaign.name || '', ...(campaign.rules ?? []).map((r) => r.ruleText)].join(' ');
   for (const m of fullPool.matchAll(/[@#][A-Za-z0-9_]{2,32}/g)) {
     addTerm(m[0]);
   }
@@ -136,7 +158,7 @@ export function extractCampaignGlossary(campaign: Campaign | null): string[] {
     }
   }
   // Also include multi-character words in campaign name specifically
-  for (const word of campaign.name.split(/[^A-Za-z0-9@#-]+/)) {
+  for (const word of (campaign.name || '').split(/[^A-Za-z0-9@#-]+/)) {
     addTerm(word);
   }
 
@@ -654,8 +676,20 @@ export async function autoEditFromCandidate(input: {
     videoType: input.videoType,
   });
 
-  const finalStart = ai.ok && ai.startSeconds !== undefined ? ai.startSeconds : Math.round(baseStart * 10) / 10;
-  const finalEnd = ai.ok && ai.endSeconds !== undefined ? ai.endSeconds : Math.round(baseEnd * 10) / 10;
+  const rawStart = ai.ok && ai.startSeconds !== undefined ? ai.startSeconds : Math.round(baseStart * 10) / 10;
+  const rawEnd = ai.ok && ai.endSeconds !== undefined ? ai.endSeconds : Math.round(baseEnd * 10) / 10;
+  const snapped = await refineClipBoundaries({
+    startSeconds: rawStart,
+    endSeconds: rawEnd,
+    sourceDuration,
+    segments: video.segments,
+    ffmpegPath: hasLocalFile ? settings.ffmpegPath : undefined,
+    inputPath: hasLocalFile ? resolvedInput : undefined,
+    minDurationSeconds: Math.min(minSeconds, Math.max(2, Math.floor(sourceDuration))),
+    maxDurationSeconds: maxSeconds,
+  });
+  const finalStart = snapped.startSeconds;
+  const finalEnd = snapped.endSeconds;
 
   const finalTranscriptRaw =
     ai.ok && ai.correctedTranscript
@@ -710,7 +744,10 @@ export async function autoEditFromCandidate(input: {
   };
 }
 
-export async function autoEditExistingClip(clipId: string): Promise<AutoEditResult> {
+export async function autoEditExistingClip(
+  clipId: string,
+  options?: { keepAdvancedEdits?: boolean }
+): Promise<AutoEditResult> {
   const existing: Clip | null = getClipById(clipId);
   if (!existing) {
     throw new Error('Clip not found.');
@@ -762,8 +799,21 @@ export async function autoEditExistingClip(clipId: string): Promise<AutoEditResu
     };
   }
 
-  const nextStart = ai.startSeconds ?? existing.startSeconds;
-  const nextEnd = ai.endSeconds ?? existing.endSeconds;
+  const rawNextStart = ai.startSeconds ?? existing.startSeconds;
+  const rawNextEnd = ai.endSeconds ?? existing.endSeconds;
+  const snapped = await refineClipBoundaries({
+    startSeconds: rawNextStart,
+    endSeconds: rawNextEnd,
+    sourceDuration,
+    segments: video?.segments,
+    ffmpegPath: hasLocalFile ? settings.ffmpegPath : undefined,
+    inputPath: hasLocalFile ? resolvedInput : undefined,
+    minDurationSeconds: Math.min(minSeconds, Math.max(2, Math.floor(sourceDuration))),
+    maxDurationSeconds: maxSeconds,
+  });
+  const nextStart = snapped.startSeconds;
+  const nextEnd = snapped.endSeconds;
+
   const baseTranscript =
     ai.correctedTranscript ||
     (video ? collectTranscriptForWindow(video.segments, nextStart, nextEnd) : '') ||
@@ -774,6 +824,7 @@ export async function autoEditExistingClip(clipId: string): Promise<AutoEditResu
     campaign?.correctionsDictionary
   );
 
+  const keepAdv = Boolean(options?.keepAdvancedEdits);
   const suggestedHookNote =
     ai.hookText && ai.hookText !== existing.hookText
       ? ` Suggested hook banner (optional in Advanced edits): "${ai.hookText}".`
@@ -784,12 +835,22 @@ export async function autoEditExistingClip(clipId: string): Promise<AutoEditResu
     startSeconds: nextStart,
     endSeconds: nextEnd,
     transcriptText: nextTranscript,
-    hookText: existing.hookText,
+    captionStyle: keepAdv ? existing.captionStyle : 'bold-bottom',
+    captionsEnabled: keepAdv ? existing.captionsEnabled : true,
     cropFocus: ai.cropFocus || existing.cropFocus,
+    hookText: keepAdv ? existing.hookText : '',
     postCaption: ai.postCaption || existing.postCaption,
-    zoomMode: 'none',
-    trimSilence: false,
-    layoutMode: 'single',
+    zoomMode: keepAdv ? existing.zoomMode : 'none',
+    trimSilence: keepAdv ? existing.trimSilence : false,
+    layoutMode: keepAdv ? existing.layoutMode : 'single',
+    loudnessNormalize: keepAdv ? existing.loudnessNormalize : true,
+    overlayAssetPath: keepAdv ? existing.overlayAssetPath : getRequiredLogoOverlayPath(campaign),
+    keyMomentStart: keepAdv ? existing.keyMomentStart : null,
+    keyMomentEnd: keepAdv ? existing.keyMomentEnd : null,
+    keyMomentSlowMo: keepAdv ? existing.keyMomentSlowMo : 1,
+    keyMomentZoom: keepAdv ? existing.keyMomentZoom : false,
+    zoomCenterX: keepAdv ? existing.zoomCenterX : 0.5,
+    zoomCenterY: keepAdv ? existing.zoomCenterY : 0.5,
   });
 
   if (!updated) {
@@ -802,7 +863,7 @@ export async function autoEditExistingClip(clipId: string): Promise<AutoEditResu
     usedVision: ai.usedVision,
     modelUsed: ai.modelUsed,
     keptExisting: false,
-    notes: `Auto-Edited with ${ai.modelUsed} (${updated.startSeconds.toFixed(1)}s–${updated.endSeconds.toFixed(1)}s, crop: ${updated.cropFocus}, single 9:16, zoom none, silence trimming off).${suggestedHookNote}`,
+    notes: `Auto-Edited Clean Edit with ${ai.modelUsed} (${updated.startSeconds.toFixed(1)}s–${updated.endSeconds.toFixed(1)}s, crop: ${updated.cropFocus}, bold-bottom captions, -14 LUFS loudness normalization, zoom: none, silence trimming: off).${suggestedHookNote}`,
   };
 }
 

@@ -80,6 +80,8 @@ export async function runLayer1DeterministicChecks(params: {
   let durationSeconds = 0;
   let hasVideo = false;
   let hasAudio = false;
+  let videoCodec = '';
+  let audioCodec = '';
   let fileSizeBytes = 0;
 
   try {
@@ -100,13 +102,20 @@ export async function runLayer1DeterministicChecks(params: {
     ]);
     const parsed = JSON.parse(stdout) as {
       format?: { duration?: string };
-      streams?: Array<{ codec_type?: string; width?: number; height?: number }>;
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        width?: number;
+        height?: number;
+      }>;
     };
     const streams = parsed.streams ?? [];
     const videoStream = streams.find((s) => s.codec_type === 'video');
     const audioStream = streams.find((s) => s.codec_type === 'audio');
     hasVideo = Boolean(videoStream);
     hasAudio = Boolean(audioStream);
+    videoCodec = String(videoStream?.codec_name ?? '').trim().toLowerCase();
+    audioCodec = String(audioStream?.codec_name ?? '').trim().toLowerCase();
     width = Number(videoStream?.width ?? 0);
     height = Number(videoStream?.height ?? 0);
     durationSeconds = Number(parsed.format?.duration ?? 0);
@@ -120,13 +129,17 @@ export async function runLayer1DeterministicChecks(params: {
     return { passed: false, checks, durationSeconds: 0, hasAudioStream: false };
   }
 
-  // 1. Resolution & streams
-  if (hasVideo && width === 1080 && height === 1920 && (!params.requireAudioStream || hasAudio)) {
+  // 1. Resolution & codec/stream checks
+  const videoOk = hasVideo && width === 1080 && height === 1920 && videoCodec === 'h264';
+  const audioOk = hasAudio ? audioCodec === 'aac' : !params.requireAudioStream;
+  if (videoOk && audioOk) {
     checks.push({
       id: 'resolution_streams',
       label: 'Resolution & streams',
       status: 'pass',
-      detail: hasAudio ? '1080x1920 vertical H.264 + AAC audio.' : '1080x1920 vertical video-only stream.',
+      detail: hasAudio
+        ? '1080x1920 vertical H.264 + AAC audio.'
+        : '1080x1920 vertical H.264 video-only stream.',
     });
   } else {
     checks.push({
@@ -137,7 +150,11 @@ export async function runLayer1DeterministicChecks(params: {
         ? 'Exported file has no video stream.'
         : width !== 1080 || height !== 1920
           ? `Expected 1080x1920 but exported ${width}x${height}.`
-          : 'Expected audio stream is missing in exported MP4.',
+          : videoCodec !== 'h264'
+            ? `Expected H.264 video codec but found "${videoCodec || 'unknown'}".`
+            : !hasAudio
+              ? 'Expected audio stream is missing in exported MP4.'
+              : `Expected AAC audio codec but found "${audioCodec || 'unknown'}".`,
     });
   }
 
@@ -219,13 +236,20 @@ export async function runLayer1DeterministicChecks(params: {
               ? `Measured ${lufs.toFixed(1)} LUFS, ${tp.toFixed(1)} dBTP (target -14 LUFS <= -1.0 dBTP).`
               : 'Measured audio stats outside nominal range.',
         });
+      } else {
+        checks.push({
+          id: 'loudness_range',
+          label: 'Audio loudness',
+          status: 'warn',
+          detail: 'Could not measure audio loudness from FFmpeg output.',
+        });
       }
     } catch {
       checks.push({
         id: 'loudness_range',
         label: 'Audio loudness',
-        status: 'info',
-        detail: 'Loudness measurement skipped (short silent track).',
+        status: 'warn',
+        detail: 'Audio loudness measurement failed (unmeasurable or silent track).',
       });
     }
   } else if (!hasAudio) {
@@ -282,7 +306,12 @@ export async function runLayer1DeterministicChecks(params: {
         : 'Opening frames contain active visual change.',
     });
   } catch {
-    // Non-fatal probe skip on ultra-short test fixtures
+    checks.push({
+      id: 'black_opening',
+      label: 'Opening visibility',
+      status: 'warn',
+      detail: 'Could not run FFmpeg black/freeze opening inspection.',
+    });
   }
 
   // 6. Captions sidecar existence & timing bounds
@@ -301,11 +330,15 @@ export async function runLayer1DeterministicChecks(params: {
       const cues = parseSrtCues(fs.readFileSync(srtPath, 'utf8'));
       const firstCue = cues[0];
       const lastCue = cues[cues.length - 1];
+      const effectiveFirstSpeechOffset =
+        params.firstSpeechOffsetSeconds !== undefined
+          ? params.firstSpeechOffsetSeconds
+          : manifest?.firstSpeechOffsetSeconds;
       const lateStart =
-        params.firstSpeechOffsetSeconds !== undefined &&
-        params.firstSpeechOffsetSeconds !== null &&
+        effectiveFirstSpeechOffset !== undefined &&
+        effectiveFirstSpeechOffset !== null &&
         firstCue &&
-        firstCue.start - params.firstSpeechOffsetSeconds > 2.0;
+        firstCue.start - effectiveFirstSpeechOffset > 2.0;
       const pastEnd = Boolean(lastCue && durationSeconds > 0 && lastCue.end > durationSeconds + 0.55);
       const ok = cues.length > 0 && !lateStart && !pastEnd;
       checks.push({

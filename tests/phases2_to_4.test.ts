@@ -1,13 +1,27 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
-import path from 'path';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, test } from 'node:test';
 import { promisify } from 'node:util';
-import type { Campaign, ExportManifest, TranscriptWordTiming } from '../src/types/clipper.ts';
+import type { Campaign, ExportManifest, TranscriptSegmentSuggestion, TranscriptWordTiming } from '../src/types/clipper.ts';
 
 const execFileAsync = promisify(execFile);
+
+let cachedFfmpegAvailable: boolean | null = null;
+async function hasFfmpeg(): Promise<boolean> {
+  if (cachedFfmpegAvailable !== null) return cachedFfmpegAvailable;
+  try {
+    await execFileAsync('ffmpeg', ['-version']);
+    cachedFfmpegAvailable = true;
+  } catch {
+    cachedFfmpegAvailable = false;
+  }
+  return cachedFfmpegAvailable;
+}
 
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'whop-clipper-p2to4-'));
 const TEST_DATA_DIR = path.join(TEST_ROOT, 'data');
@@ -16,15 +30,22 @@ fs.mkdirSync(TEST_DATA_DIR, { recursive: true });
 fs.mkdirSync(TEST_OUT_DIR, { recursive: true });
 
 process.env.WHOP_CLIPPER_DATA_DIR = TEST_DATA_DIR;
+process.env.WHOP_CLIPPER_EMBEDDED = '1';
 
 const {
   closeDb,
   createCampaign,
   createClip,
   createSourceVideo,
+  getCampaignById,
+  getClipById,
+  getDb,
   listClips,
+  saveSourceVideoTranscript,
+  updateClip,
   updateSourceVideoTerms,
 } = await import('../server/db.ts');
+const { createApp } = await import('../server.ts');
 const { getPublicLocalSettings, updateLocalSettings } = await import('../server/settings.ts');
 const {
   buildWhisperInitialPrompt,
@@ -38,20 +59,32 @@ const {
   renderCroppedFramingPreview,
   resolveCropFocusX,
 } = await import('../server/media/localCliAdapter.ts');
+const { MockMediaProcessorAdapter } = await import('../server/media/mockAdapter.ts');
 const { parseKeepRanges, timeTranscriptWords } = await import('../server/media/timing.ts');
 const { buildExportBaseName } = await import('../server/media/naming.ts');
 const {
   applyCorrectionsDictionary,
   applyTranscriptCorrections,
+  autoEditExistingClip,
+  dedupeTermsCsv,
   extractCampaignGlossary,
   parseCampaignLengthBounds,
 } = await import('../server/integrations/autoEditService.ts');
-const { evaluateEditorialCandidate } = await import('../server/integrations/autoFindService.ts');
+const {
+  buildTranscriptWindows,
+  evaluateEditorialCandidate,
+  selectNonOverlapping,
+} = await import('../server/integrations/autoFindService.ts');
 const { refineClipBoundaries } = await import('../server/integrations/boundaryService.ts');
 const {
   runLayer1DeterministicChecks,
   runPostExportFinalCheck,
 } = await import('../server/integrations/finalCheckService.ts');
+const {
+  chunkWords,
+  getActiveCaptionSlice,
+  splitCaptionWordsIntoBalancedLines,
+} = await import('../src/shared/captions.ts');
 
 async function createSplitColorVideo(
   ffmpegPath: string,
@@ -224,7 +257,11 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
     assert.ok(Math.abs(retimed[3].start - 0.95) < 0.2 && Math.abs(retimed[3].end - 1.45) < 0.25);
   });
 
-  test('Phase 3: Length bounds default 25-45s, editorial scoring favors complete openers/closers, and boundary snapping avoids cutting words & trims dead black', async () => {
+  test('Phase 3: Length bounds default 25-45s, editorial scoring favors complete openers/closers, and boundary snapping avoids cutting words & trims dead black', async (t) => {
+    if (!(await hasFfmpeg())) {
+      t.skip('ffmpeg not found on PATH — skipping FFmpeg integration test');
+      return;
+    }
     const defaultBounds = parseCampaignLengthBounds(['Include captions', 'No watermarks']);
     assert.deepEqual(defaultBounds, { minSeconds: 25, maxSeconds: 45 });
 
@@ -291,7 +328,11 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
     assert.ok(deadBlackSnapped.startSeconds >= 1.2, `Expected dead black lead-in trim >= 1.2s, got ${deadBlackSnapped.startSeconds}`);
   });
 
-  test('Phase 3: Continuous cropFocusX shifts FFmpeg crop accurately, 3-frame preview renders, and silence guardrails protect pacing', async () => {
+  test('Phase 3: Continuous cropFocusX shifts FFmpeg crop accurately, 3-frame preview renders, and silence guardrails protect pacing', async (t) => {
+    if (!(await hasFfmpeg())) {
+      t.skip('ffmpeg not found on PATH — skipping FFmpeg integration test');
+      return;
+    }
     assert.equal(resolveCropFocusX('left'), 0);
     assert.equal(resolveCropFocusX('center'), 0.5);
     assert.equal(resolveCropFocusX('right'), 1);
@@ -390,7 +431,11 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
     assert.equal(silenceStats.shouldWarn, true, 'Removing >25% or hitting >190 WPM must trigger guardrail warning');
   });
 
-  test('Phase 4: Layer 1 deterministic checks run offline, verify technical QA, and flag issues without mutating settings', async () => {
+  test('Phase 4: Layer 1 deterministic checks run offline, verify technical QA, and flag issues without mutating settings', async (t) => {
+    if (!(await hasFfmpeg())) {
+      t.skip('ffmpeg not found on PATH — skipping FFmpeg integration test');
+      return;
+    }
     const cleanSrc = path.join(TEST_ROOT, 'clean_qa_src.mp4');
     await createSplitColorVideo('ffmpeg', cleanSrc, { durationSec: 8.0, withAudio: true });
 
@@ -467,7 +512,11 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
     assert.ok(blackQa.checks.some((c) => c.id === 'black_opening' && c.status === 'warn'));
   });
 
-  test('Regression Fixture (Dune 6:56 multi-moment plan -> 6 approved Clean Edit 9:16 exports -> Layer 1 QA pass)', async () => {
+  test('Regression Fixture (Dune 6:56 multi-moment plan -> 6 approved Clean Edit 9:16 exports -> Layer 1 QA pass)', async (t) => {
+    if (!(await hasFfmpeg())) {
+      t.skip('ffmpeg not found on PATH — skipping FFmpeg integration test');
+      return;
+    }
     const camp = createCampaign({
       name: 'Dune Trailer Reaction & Breakdowns',
       link: 'https://whop.com/dune-clipping',
@@ -575,5 +624,546 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
       assert.equal(qa.layer1Passed, true, `Dune clip ${i + 1} failed Layer 1 QA: ${JSON.stringify(qa.layer1Checks)}`);
       assert.equal(qa.layer2Status, 'skipped_offline');
     }
+  });
+
+  test('Fix #1 & #2: Idempotent crop_focus_x backfill migration and label-only vs explicit crop updates', () => {
+    // 1. Pre-existing DB migration test in isolated directory
+    const migDir = path.join(TEST_ROOT, 'mig_crop_backfill');
+    fs.mkdirSync(migDir, { recursive: true });
+    const migDbPath = path.join(migDir, 'whop-clipper.db');
+    const seedDb = new DatabaseSync(migDbPath);
+    seedDb.exec(`
+      CREATE TABLE campaigns (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        link TEXT NOT NULL,
+        pay_per_1k_views REAL NOT NULL,
+        budget REAL NOT NULL,
+        allowed_platforms TEXT NOT NULL,
+        deadline TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE clips (
+        id TEXT PRIMARY KEY,
+        campaign_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'in_progress',
+        source_file_name TEXT NOT NULL DEFAULT '',
+        source_file_path TEXT NOT NULL DEFAULT '',
+        source_duration REAL NOT NULL DEFAULT 60,
+        start_seconds REAL NOT NULL DEFAULT 0,
+        end_seconds REAL NOT NULL DEFAULT 30,
+        transcript_text TEXT NOT NULL DEFAULT '',
+        caption_style TEXT NOT NULL DEFAULT 'bold-bottom',
+        captions_enabled INTEGER NOT NULL DEFAULT 1,
+        crop_focus TEXT NOT NULL DEFAULT 'center',
+        crop_focus_x REAL NOT NULL DEFAULT 0.5,
+        trim_silence INTEGER NOT NULL DEFAULT 0,
+        output_file_path TEXT NOT NULL DEFAULT '',
+        adapter_mode TEXT NOT NULL DEFAULT 'mock',
+        export_notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO campaigns VALUES ('c_mig', 'Legacy', 'https://whop.com/c', 1, 100, '["TikTok"]', '2027-01-01', 'active', '2026-01-01', '2026-01-01');
+      INSERT INTO clips (id, campaign_id, title, crop_focus, crop_focus_x, created_at, updated_at) VALUES
+        ('clip_left', 'c_mig', 'Left Unmigrated', 'left', 0.5, '2026-01-01', '2026-01-01'),
+        ('clip_right', 'c_mig', 'Right Unmigrated', 'right', 0.5, '2026-01-01', '2026-01-01'),
+        ('clip_custom', 'c_mig', 'Custom Slider', 'left', 0.22, '2026-01-01', '2026-01-01');
+    `);
+    seedDb.close();
+
+    closeDb();
+    const prevDataDir = process.env.WHOP_CLIPPER_DATA_DIR;
+    process.env.WHOP_CLIPPER_DATA_DIR = migDir;
+    try {
+      // First open runs backfill
+      getDb();
+      let migClips = listClips('c_mig');
+      const byId = new Map(migClips.map((c) => [c.id, c]));
+      assert.equal(byId.get('clip_left')?.cropFocusX, 0, 'Pre-existing left row must backfill to 0.0');
+      assert.equal(byId.get('clip_left')?.cropFocus, 'left');
+      assert.equal(byId.get('clip_right')?.cropFocusX, 1, 'Pre-existing right row must backfill to 1.0');
+      assert.equal(byId.get('clip_right')?.cropFocus, 'right');
+      assert.equal(byId.get('clip_custom')?.cropFocusX, 0.22, 'Explicit slider value 0.22 must remain untouched');
+
+      // Re-opening is idempotent and saving unrelated field preserves framing
+      closeDb();
+      getDb();
+      const resaved = updateClip('clip_left', { title: 'Left Unmigrated (Renamed)' });
+      assert.equal(resaved?.cropFocus, 'left');
+      assert.equal(resaved?.cropFocusX, 0);
+
+      // 2. Label-only vs explicit cropFocusX update semantics (Fix #2)
+      const labelLeft = updateClip('clip_custom', { cropFocus: 'left' });
+      assert.equal(labelLeft?.cropFocus, 'left');
+      assert.equal(labelLeft?.cropFocusX, 0);
+
+      const labelRight = updateClip('clip_custom', { cropFocus: 'right' });
+      assert.equal(labelRight?.cropFocus, 'right');
+      assert.equal(labelRight?.cropFocusX, 1);
+
+      const explicitWins = updateClip('clip_custom', { cropFocus: 'left', cropFocusX: 0.72 });
+      assert.equal(explicitWins?.cropFocusX, 0.72);
+      assert.equal(explicitWins?.cropFocus, 'right');
+    } finally {
+      closeDb();
+      process.env.WHOP_CLIPPER_DATA_DIR = prevDataDir;
+      getDb();
+    }
+  });
+
+  test('Fix #4 & #6: Partial campaign updates preserve omitted fields unless explicitly cleared, and legacy /auto-clips route is removed', async () => {
+    const camp = createCampaign({
+      name: 'Partial Test Campaign',
+      link: 'https://whop.com/partial',
+      payPer1kViews: 1.5,
+      budget: 500,
+      allowedPlatforms: ['TikTok'],
+      deadline: '2027-06-01',
+      sourceFootageLink: 'https://example.com/vod',
+      requiredOverlayText: 'USE CODE TEST',
+      termsJargon: 'Arrakis, MuadDib',
+      correctionsDictionary: [{ heard: 'arakas', correct: 'Arrakis' }],
+      status: 'active',
+      rules: [{ ruleText: 'Include captions', isRequired: true }],
+    });
+
+    const server = http.createServer(createApp({ localOnly: true }));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      // Partial update with only `name` must NOT wipe termsJargon, correctionsDictionary, or requiredOverlayText
+      const partialRes = await fetch(`${baseUrl}/api/campaigns/${camp.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Renamed Campaign Only' }),
+      });
+      assert.equal(partialRes.status, 200);
+      const afterPartial = getCampaignById(camp.id)!;
+      assert.equal(afterPartial.name, 'Renamed Campaign Only');
+      assert.equal(afterPartial.termsJargon, 'Arrakis, MuadDib');
+      assert.deepEqual(afterPartial.correctionsDictionary, [{ heard: 'arakas', correct: 'Arrakis' }]);
+      assert.equal(afterPartial.requiredOverlayText, 'USE CODE TEST');
+
+      // Explicit empty values DO clear those fields
+      const clearRes = await fetch(`${baseUrl}/api/campaigns/${camp.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          termsJargon: '',
+          correctionsDictionary: [],
+          requiredOverlayText: '',
+        }),
+      });
+      assert.equal(clearRes.status, 200);
+      const afterClear = getCampaignById(camp.id)!;
+      assert.equal(afterClear.termsJargon, '');
+      assert.deepEqual(afterClear.correctionsDictionary, []);
+      assert.equal(afterClear.requiredOverlayText, '');
+
+      // Legacy bypass route /api/videos/:id/auto-clips must not exist
+      const legacyRes = await fetch(`${baseUrl}/api/videos/nonexistent/auto-clips`, {
+        method: 'POST',
+      });
+      assert.equal(legacyRes.status, 404);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+  });
+
+  test('Fix #5, #9 & #12: Case-insensitive terms deduplication, shared preview/export caption parity, and honest mock sidecars', async () => {
+    const deduped = dedupeTermsCsv('Arrakis, MuadDib, arakis', 'arrakis, Chani, muaddib, Feyd');
+    assert.equal(deduped, 'Arrakis, MuadDib, arakis, Chani, Feyd');
+    const dedupedPrompt = buildWhisperInitialPrompt({
+      termsJargon: dedupeTermsCsv('Arrakis, MuadDib', 'arrakis, Chani'),
+      videoType: 'sports',
+    });
+    assert.equal(dedupedPrompt, 'Arrakis, MuadDib, Chani');
+
+    // Fix #9: Preview caption slice matches chunkWords + splitCaptionWordsIntoBalancedLines
+    const sourceWords: TranscriptWordTiming[] = [
+      { word: 'Watch', start: 10.0, end: 10.25 },
+      { word: 'how', start: 10.28, end: 10.45 },
+      { word: 'fast', start: 10.48, end: 10.72 },
+      { word: 'this', start: 10.75, end: 10.95 },
+      { word: 'plays', start: 10.98, end: 11.2 },
+      { word: 'out.', start: 11.25, end: 11.6 },
+      { word: 'Next', start: 11.8, end: 12.1 },
+      { word: 'frame', start: 12.15, end: 12.45 },
+      { word: 'wins.', start: 12.5, end: 12.85 },
+    ];
+    const transcript = sourceWords.map((w) => w.word).join(' ');
+    const serverTimed = timeTranscriptWords(transcript, sourceWords, 10.0, 14.0);
+    const serverChunks = chunkWords(serverTimed, 6);
+    assert.equal(serverChunks.length, 2);
+
+    const previewFirst = getActiveCaptionSlice(transcript, 10.55, 10.0, 14.0, sourceWords);
+    assert.deepEqual(
+      previewFirst.lines,
+      splitCaptionWordsIntoBalancedLines(serverChunks[0].words).map((l) => l.map((w) => w.word))
+    );
+    assert.equal(previewFirst.words[previewFirst.activeWordIndex], 'fast');
+
+    const previewSecond = getActiveCaptionSlice(transcript, 12.2, 10.0, 14.0, sourceWords);
+    assert.deepEqual(
+      previewSecond.lines,
+      splitCaptionWordsIntoBalancedLines(serverChunks[1].words).map((l) => l.map((w) => w.word))
+    );
+    assert.equal(previewSecond.words[previewSecond.activeWordIndex], 'frame');
+
+    // Fix #12: Mock adapter does not emit fake sidecars or fake manifest
+    const mockAdapter = new MockMediaProcessorAdapter();
+    const mockExport = await mockAdapter.exportVerticalClip({
+      inputPath: 'demo.mp4',
+      outputFileName: '01_demo.mp4',
+      startSeconds: 0,
+      endSeconds: 12,
+      captionsEnabled: true,
+      captionStyle: 'bold-bottom',
+      transcriptText: 'Hello world',
+      cropFocus: 'center',
+      trimSilence: false,
+    });
+    assert.equal(mockExport.srtPath, undefined);
+    assert.equal(mockExport.manifestPath, undefined);
+    assert.equal(mockExport.manifest, undefined);
+  });
+
+  test('Fix #8 & Boundary Edge Cases 1–6: Clean Edit reset on autoEditExistingClip, no neighbor bleed, word-boundary bounds & min duration floor', async () => {
+    const camp = createCampaign({
+      name: 'Edge & Clean Edit Camp',
+      link: 'https://whop.com/edges',
+      payPer1kViews: 1,
+      budget: 500,
+      allowedPlatforms: ['TikTok'],
+      deadline: '2027-01-01',
+      sourceFootageLink: '',
+      status: 'active',
+      rules: [{ ruleText: 'Clips 25-45 seconds', isRequired: true }],
+    });
+
+    const words: TranscriptWordTiming[] = [
+      { word: 'Prior', start: 0.8, end: 1.92 }, // within 0.15s of clipStart=2.0 -> must NOT be pulled in
+      { word: 'Wait', start: 2.05, end: 2.35 },
+      { word: 'for', start: 2.38, end: 2.58 },
+      { word: 'the', start: 2.6, end: 2.8 },
+      { word: 'drop', start: 2.82, end: 3.18 },
+      { word: 'right', start: 3.2, end: 3.55 },
+      { word: 'now.', start: 3.6, end: 4.1 },
+      { word: 'Trailing', start: 4.15, end: 4.9 }, // within 0.15s of clipEnd=4.2 -> must NOT be pulled in
+    ];
+
+    // Edge case 1, 2, 3: no 0.15s neighbor bleed, snappedStart <= firstWord.start, outward 0.1s guard
+    const snapped = await refineClipBoundaries({
+      startSeconds: 2.0,
+      endSeconds: 4.2,
+      sourceDuration: 12,
+      words,
+      ffmpegPath: 'nonexistent-ffmpeg',
+      inputPath: '',
+      minDurationSeconds: 1.5,
+      maxDurationSeconds: 10,
+    });
+    assert.ok(snapped.startSeconds >= 1.92, `Outward rounding must stay >= prevWord.end (1.92), got ${snapped.startSeconds}`);
+    assert.ok(snapped.startSeconds <= 2.05, `Snapped start must not cut into first word Wait (2.05), got ${snapped.startSeconds}`);
+    assert.ok(snapped.endSeconds <= 4.15, `Snapped end must not cross into Trailing (4.15), got ${snapped.endSeconds}`);
+    assert.ok(snapped.endSeconds >= 4.1, `Snapped end must cover last word now. (4.1), got ${snapped.endSeconds}`);
+
+    // Edge case 4: maxDurationSeconds cap ends on word boundary, never mid-word
+    const cappedWords: TranscriptWordTiming[] = [
+      { word: 'First', start: 1.0, end: 1.8 },
+      { word: 'Second', start: 1.9, end: 2.7 },
+      { word: 'Midway', start: 2.8, end: 3.9 }, // crosses maxDuration=2.5 (1.0 + 2.5 = 3.5)
+    ];
+    const capped = await refineClipBoundaries({
+      startSeconds: 1.0,
+      endSeconds: 4.2,
+      sourceDuration: 10,
+      words: cappedWords,
+      ffmpegPath: 'nonexistent-ffmpeg',
+      inputPath: '',
+      minDurationSeconds: 1.0,
+      maxDurationSeconds: 2.5,
+    });
+    assert.ok(capped.endSeconds <= 3.5, `Must respect maxDuration cap (3.5), got ${capped.endSeconds}`);
+    assert.ok(capped.endSeconds >= 2.7 && capped.endSeconds < 2.85, `Must snap to end of "Second" (2.7) instead of slicing "Midway", got ${capped.endSeconds}`);
+
+    // Edge case 5: selectNonOverlapping removes overlaps created after snapping
+    const deduped = selectNonOverlapping(
+      [
+        { startSeconds: 10, endSeconds: 36, score: 9.2 },
+        { startSeconds: 34, endSeconds: 60, score: 8.8 }, // overlaps post-snap
+        { startSeconds: 65, endSeconds: 95, score: 8.1 },
+      ],
+      10,
+      120
+    );
+    assert.equal(deduped.length, 2);
+    assert.equal(deduped[1].startSeconds, 65);
+
+    // Edge case 6: buildTranscriptWindows rejects windows below campaign min (25s) on long video
+    const units: TranscriptSegmentSuggestion[] = [
+      { id: 'u1', startSeconds: 0, endSeconds: 8, title: 'Short 8s', transcript: 'Short 8s block.', confidence: 0.9 },
+      { id: 'u2', startSeconds: 30, endSeconds: 38, title: 'Short 8s 2', transcript: 'Another isolated 8s.', confidence: 0.9 },
+    ];
+    const sentenceUnits = units.map((u) => ({
+      startSeconds: u.startSeconds,
+      endSeconds: u.endSeconds,
+      text: u.transcript,
+    }));
+    const windows = buildTranscriptWindows(sentenceUnits, 180, ['test'], 25, 45);
+    assert.equal(windows.length, 0, 'Short 8s windows must be rejected when video duration >= 25s');
+
+    // Fix #8: autoEditExistingClip resets advanced edits unless keepAdvancedEdits is true
+    const cleanCamp = createCampaign({
+      name: 'Clean Edit Reset Camp',
+      link: 'https://whop.com/clean-reset',
+      payPer1kViews: 1,
+      budget: 500,
+      allowedPlatforms: ['TikTok'],
+      deadline: '2027-01-01',
+      sourceFootageLink: '',
+      status: 'active',
+      rules: [{ ruleText: 'Clips 3-12 seconds', isRequired: true }],
+    });
+    const srcVid = createSourceVideo({
+      campaignId: cleanCamp.id,
+      fileName: 'clean_reset.mp4',
+      filePath: '',
+      durationSeconds: 120,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      adapterMode: 'mock',
+    });
+    const cleanResetWords: TranscriptWordTiming[] = [
+      { word: 'Prior', start: 5.8, end: 6.92 },
+      { word: 'Wait', start: 7.05, end: 7.55 },
+      { word: 'for', start: 7.6, end: 8.1 },
+      { word: 'the', start: 8.15, end: 8.65 },
+      { word: 'drop', start: 8.7, end: 9.35 },
+      { word: 'right', start: 9.4, end: 9.9 },
+      { word: 'now.', start: 9.95, end: 10.45 },
+      { word: 'Next', start: 11.2, end: 11.8 },
+    ];
+    saveSourceVideoTranscript(
+      srcVid.id,
+      [
+        {
+          id: 's1',
+          startSeconds: 5,
+          endSeconds: 40,
+          title: 'Main',
+          transcript: 'Wait for the drop right now.',
+          confidence: 0.92,
+          words: cleanResetWords,
+        },
+      ],
+      'cpu',
+      'mock'
+    );
+    const dirtyClip = createClip({
+      campaignId: cleanCamp.id,
+      sourceVideoId: srcVid.id,
+      title: 'Dirty Clip',
+      sourceFileName: 'clean_reset.mp4',
+      sourceFilePath: '',
+      sourceDuration: 120,
+      startSeconds: 6.95,
+      endSeconds: 11.4,
+      transcriptText: 'Wait for the drop right now.',
+      captionStyle: 'word-highlight',
+      captionsEnabled: false,
+      cropFocus: 'center',
+      cropFocusX: 0.5,
+      trimSilence: true,
+      hookText: 'OLD HOOK BANNER',
+      zoomMode: 'punch-in',
+      layoutMode: 'split-screen',
+      loudnessNormalize: false,
+      keyMomentStart: 1,
+      keyMomentEnd: 3,
+      keyMomentSlowMo: 0.5,
+      keyMomentZoom: true,
+    });
+
+    const mockOllama = http.createServer((req, res) => {
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }));
+        return;
+      }
+      if (req.url === '/api/show') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ capabilities: ['completion'] }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                title: 'AI Snapped Title',
+                startSeconds: 6.95,
+                endSeconds: 11.4,
+                cropFocus: 'left',
+                hookText: 'Suggested Only Banner',
+                postCaption: 'Updated social caption',
+                correctedTranscript: 'Wait for the drop right now.',
+              }),
+            },
+          })
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => mockOllama.listen(0, '127.0.0.1', () => resolve()));
+    const ollamaAddr = mockOllama.address();
+    assert.ok(ollamaAddr && typeof ollamaAddr === 'object');
+    updateLocalSettings({ ollamaUrl: `http://127.0.0.1:${ollamaAddr.port}`, ollamaModel: 'llama3.2:latest' });
+
+    try {
+      const resetRes = await autoEditExistingClip(dirtyClip.id, { keepAdvancedEdits: false });
+      assert.equal(resetRes.usedAi, true);
+      const resetClip = resetRes.clip;
+      assert.equal(resetClip.cropFocus, 'left');
+      assert.equal(resetClip.cropFocusX, 0);
+      assert.ok(resetClip.startSeconds >= 6.92 && resetClip.startSeconds <= 7.05);
+      assert.ok(resetClip.endSeconds >= 10.45 && resetClip.endSeconds <= 11.15);
+      assert.equal(resetClip.hookText, '');
+      assert.equal(resetClip.trimSilence, false);
+      assert.equal(resetClip.zoomMode, 'none');
+      assert.equal(resetClip.layoutMode, 'single');
+      assert.equal(resetClip.captionStyle, 'bold-bottom');
+      assert.equal(resetClip.captionsEnabled, true);
+      assert.equal(resetClip.loudnessNormalize, true);
+      assert.equal(resetClip.keyMomentZoom, false);
+      assert.equal(resetClip.keyMomentSlowMo, 1);
+
+      // keepAdvancedEdits: true preserves opted-in effects
+      updateClip(dirtyClip.id, { hookText: 'KEEP HOOK', zoomMode: 'slow-push' });
+      const keptRes = await autoEditExistingClip(dirtyClip.id, { keepAdvancedEdits: true });
+      assert.equal(keptRes.clip.hookText, 'KEEP HOOK');
+      assert.equal(keptRes.clip.zoomMode, 'slow-push');
+    } finally {
+      updateLocalSettings({ ollamaUrl: 'http://127.0.0.1:19999', ollamaModel: '' });
+      await new Promise<void>((resolve, reject) =>
+        mockOllama.close((err) => (err ? reject(err) : resolve()))
+      );
+    }
+  });
+
+  test('Fix #10: Final Check warns (never passes) on unmeasurable loudness/blackdetect or wrong codec, and checks silence-trimmed speech offset', async (t) => {
+    const adapter = new LocalCliMediaProcessorAdapter();
+    const cleanCheckUnavailable = await runLayer1DeterministicChecks({
+      ffmpegPath: 'nonexistent-ffmpeg-binary',
+      exportedFilePath: path.join(TEST_OUT_DIR, 'does_not_exist.mp4'),
+      expectedDurationSeconds: 5,
+      loudnessNormalizeEnabled: true,
+      captionsEnabled: true,
+    });
+    assert.equal(cleanCheckUnavailable.passed, false);
+    assert.ok(cleanCheckUnavailable.checks.some((c) => c.status === 'warn'));
+
+    if (!(await hasFfmpeg())) {
+      t.skip('ffmpeg not found on PATH — skipping FFmpeg Layer 1 codec/silence-trim tests');
+      return;
+    }
+
+    // Wrong audio codec (mp3 instead of aac) must trigger resolution_streams warning
+    const wrongCodecPath = path.join(TEST_ROOT, 'wrong_audio_codec.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=#224466:s=1080x1920:d=2.0:r=30',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-c:a', 'libmp3lame', '-b:a', '128k',
+      wrongCodecPath,
+    ]).catch(async () => {
+      // Fallback if libmp3lame isn't compiled in FFmpeg build: use mpeg4 video + aac
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-f', 'lavfi', '-i', 'color=c=#224466:s=1080x1920:d=2.0:r=30',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2.0',
+        '-c:v', 'mpeg4', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '128k',
+        wrongCodecPath,
+      ]);
+    });
+    const wrongCodecQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: wrongCodecPath,
+      requireAudioStream: true,
+    });
+    assert.equal(wrongCodecQa.passed, false);
+    assert.ok(wrongCodecQa.checks.some((c) => c.id === 'resolution_streams' && c.status === 'warn'));
+
+    // Unmeasurable loudness (zero-amplitude silent audio stream triggers -inf LUFS / NaN parse edge or failure)
+    const silentAudioMp4 = path.join(TEST_ROOT, 'anull_loudness.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=#224466:s=1080x1920:d=1.2:r=30',
+      '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo:d=1.2',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '128k',
+      silentAudioMp4,
+    ]);
+    const loudWarnQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: silentAudioMp4,
+      expectedDurationSeconds: 1.2,
+      loudnessNormalizeEnabled: true,
+      requireAudioStream: true,
+    });
+    const loudItem = loudWarnQa.checks.find((c) => c.id === 'loudness_range');
+    assert.equal(loudItem?.status, 'warn', `Unmeasurable loudness must emit warn, got ${JSON.stringify(loudItem)}`);
+
+    // Silence-trimmed clip checks post-trim exportedDurationSeconds and post-trim firstSpeechOffsetSeconds from manifest
+    const leadSilenceSrc = path.join(TEST_ROOT, 'lead_silence_for_qa.mp4');
+    await createSplitColorVideo('ffmpeg', leadSilenceSrc, {
+      durationSec: 5.5,
+      gapAtSec: [0.0, 2.5],
+      withAudio: true,
+    });
+    const trimmedExp = await adapter.exportVerticalClip({
+      inputPath: leadSilenceSrc,
+      outputFileName: 'trimmed_manifest_qa.mp4',
+      startSeconds: 0,
+      endSeconds: 5.5,
+      captionsEnabled: true,
+      captionStyle: 'bold-bottom',
+      transcriptText: 'After the silence speech starts cleanly.',
+      words: [
+        { word: 'After', start: 2.6, end: 2.9 },
+        { word: 'the', start: 2.95, end: 3.15 },
+        { word: 'silence', start: 3.2, end: 3.6 },
+        { word: 'speech', start: 3.65, end: 4.0 },
+        { word: 'starts', start: 4.05, end: 4.4 },
+        { word: 'cleanly.', start: 4.45, end: 4.9 },
+      ],
+      cropFocus: 'center',
+      cropFocusX: 0.5,
+      trimSilence: true,
+      loudnessNormalize: true,
+    });
+    const postTrimQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: trimmedExp.outputPath,
+      captionsEnabled: true,
+      hasSpeech: true,
+      requireAudioStream: true,
+    });
+    assert.equal(postTrimQa.passed, true, `Silence-trimmed QA should pass using manifest metadata: ${JSON.stringify(postTrimQa.checks)}`);
+    assert.ok((trimmedExp.manifest?.exportedDurationSeconds ?? 99) < 4.5);
   });
 });

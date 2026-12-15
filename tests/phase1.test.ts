@@ -9,6 +9,18 @@ import type { Campaign, Clip, ExportManifest, TranscriptWordTiming } from '../sr
 
 const execFileAsync = promisify(execFile);
 
+let cachedFfmpegAvailable: boolean | null = null;
+async function hasFfmpeg(): Promise<boolean> {
+  if (cachedFfmpegAvailable !== null) return cachedFfmpegAvailable;
+  try {
+    await execFileAsync('ffmpeg', ['-version']);
+    cachedFfmpegAvailable = true;
+  } catch {
+    cachedFfmpegAvailable = false;
+  }
+  return cachedFfmpegAvailable;
+}
+
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'whop-clipper-phase1-'));
 const TEST_DATA_DIR = path.join(TEST_ROOT, 'data');
 const TEST_OUT_DIR = path.join(TEST_ROOT, 'exports');
@@ -297,7 +309,7 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
       'Pause >0.85s must hide subtitle 0.45s after last word'
     );
 
-    // Trailing 1-2 word orphan merging when <= 7 words total & gap <= 0.85s
+    // Orphan merging must enforce BOTH max 6 words AND <= 36 characters (Fix #14)
     const orphanWords: TranscriptWordTiming[] = [
       { word: 'Never', start: 0.0, end: 0.25 },
       { word: 'ever', start: 0.28, end: 0.5 },
@@ -308,8 +320,29 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
       { word: 'shot', start: 1.35, end: 1.55 },
     ];
     const orphanChunks = chunkWords(orphanWords, 6);
-    assert.equal(orphanChunks.length, 1, '7th trailing orphan word should merge into previous caption');
-    assert.equal(orphanChunks[0].words.length, 7);
+    assert.equal(orphanChunks.length, 2, '7th word must NOT merge past max 6 words');
+    assert.deepEqual(orphanChunks[1].words.map((w) => w.word), ['shot']);
+
+    // Respect <= 36 char limit during orphan merge even when combined word count <= 6
+    const charBoundWords: TranscriptWordTiming[] = [
+      { word: 'Extraordinary', start: 0.0, end: 0.4 },
+      { word: 'circumstances', start: 0.45, end: 0.85 },
+      { word: 'today', start: 0.9, end: 1.2 },
+      { word: 'persistently', start: 1.25, end: 1.7 },
+    ];
+    const charChunks = chunkWords(charBoundWords, 6);
+    assert.equal(charChunks.length, 2, 'Trailing word pushing length > 36 chars must stay its own caption');
+
+    // Short orphan <= 6 words and <= 36 chars still merges cleanly
+    const validMergeWords: TranscriptWordTiming[] = [
+      { word: 'Wait', start: 0.0, end: 0.25 },
+      { word: 'for', start: 0.28, end: 0.45 },
+      { word: 'the', start: 0.48, end: 0.65 },
+      { word: 'real', start: 0.68, end: 0.88 },
+      { word: 'shot', start: 0.9, end: 1.1 },
+    ];
+    const validMergedChunks = chunkWords(validMergeWords, 6);
+    assert.equal(validMergedChunks.length, 1);
 
     // Balanced <=2 lines
     const lines = splitCaptionWordsIntoBalancedLines(orphanChunks[0].words);
@@ -450,10 +483,33 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
     const stem2 = buildExportBaseName(c2, allUpdated, allUpdated, TEST_OUT_DIR);
     assert.equal(stem2, '02_the_sandworm_hunts_you');
 
+    // Fix #13: Orphan .srt or .export.json without an .mp4 must trigger collision suffix
+    const orphanSrt = path.join(TEST_OUT_DIR, `${stem2}.srt`);
+    fs.writeFileSync(orphanSrt, '1\n00:00:00,000 --> 00:00:01,000\nOrphan\n');
+    assert.equal(
+      buildExportBaseName(c2, allUpdated, allUpdated, TEST_OUT_DIR),
+      '02_the_sandworm_hunts_you_2',
+      'Existing orphan .srt must prevent overwriting the same stem'
+    );
+    fs.unlinkSync(orphanSrt);
+
+    const orphanManifest = path.join(TEST_OUT_DIR, `${stem2}.export.json`);
+    fs.writeFileSync(orphanManifest, '{}');
+    assert.equal(
+      buildExportBaseName(c2, allUpdated, allUpdated, TEST_OUT_DIR),
+      '02_the_sandworm_hunts_you_2',
+      'Existing orphan .export.json must prevent overwriting the same stem'
+    );
+    fs.unlinkSync(orphanManifest);
+
     fs.unlinkSync(path.join(TEST_OUT_DIR, `${stem1}.mp4`));
   });
 
-  test('1.2, 1.3 & 1.4 Real FFmpeg exports: loudness -14 LUFS across quiet/normal/loud/trim/slowmo, video-only, sidecars & frame caption geometry', async () => {
+  test('1.2, 1.3 & 1.4 Real FFmpeg exports: loudness -14 LUFS across quiet/normal/loud/trim/slowmo, video-only, sidecars & frame caption geometry', async (t) => {
+    if (!(await hasFfmpeg())) {
+      t.skip('ffmpeg not found on PATH — skipping FFmpeg integration test');
+      return;
+    }
     const adapter = new LocalCliMediaProcessorAdapter();
     const sourcesDir = path.join(TEST_ROOT, 'sources');
     fs.mkdirSync(sourcesDir, { recursive: true });
@@ -607,6 +663,10 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
       assert.equal(info.width, 1080, `${sc.label} width`);
       assert.equal(info.height, 1920, `${sc.label} height`);
       assert.equal(info.pixFmt, 'yuv420p', `${sc.label} pix_fmt`);
+      assert.equal(manifest.fps, Math.round(info.fps * 100) / 100, `${sc.label} manifest.fps must match encoded output fps`);
+      assert.equal(manifest.captionFont, 'Poppins ExtraBold');
+      assert.equal(manifest.usedFallbackFont, false);
+      assert.equal(typeof manifest.firstSpeechOffsetSeconds, 'number');
 
       if (sc.noAudio) {
         assert.equal(info.audioCodec, null, 'Video-only export must have no audio stream');
@@ -616,6 +676,10 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
         );
         assert.equal(manifest.loudnessNormalization.applied, false);
         assert.equal(manifest.encoder.audioCodec, null);
+        assert.ok(
+          manifest.exportWarnings?.some((w) => w.includes('No decodable audio stream')),
+          `Video-only manifest must include exportWarnings: ${JSON.stringify(manifest.exportWarnings)}`
+        );
         telemetrySummary.push(`${sc.label}: ${info.width}x${info.height} v=${info.videoDuration.toFixed(3)}s video-only`);
       } else {
         assert.equal(info.audioCodec, 'aac', `${sc.label} audioCodec`);
@@ -676,6 +740,61 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
         }
       }
     }
+
+    // Fix #13: Atomic .srt handling on FFmpeg failure — temp .srt.tmp must be cleaned and .srt must not exist
+    const dirCollisionPath = path.join(TEST_OUT_DIR, 'failing_atomic_test.mp4');
+    fs.mkdirSync(dirCollisionPath, { recursive: true });
+    await assert.rejects(
+      () =>
+        adapter.exportVerticalClip({
+          inputPath: normalSrc,
+          outputFileName: 'failing_atomic_test.mp4',
+          startSeconds: 0,
+          endSeconds: 4.0,
+          captionsEnabled: true,
+          captionStyle: 'bold-bottom',
+          transcriptText: sampleTranscript,
+          words: sampleWords,
+          cropFocus: 'center',
+          trimSilence: false,
+          zoomMode: 'none',
+          layoutMode: 'single',
+          loudnessNormalize: true,
+        }),
+      /./
+    );
+    assert.equal(
+      fs.existsSync(path.join(TEST_OUT_DIR, 'failing_atomic_test.srt')),
+      false,
+      'Failed FFmpeg export must never leave an orphan .srt file'
+    );
+    assert.equal(
+      fs.existsSync(path.join(TEST_OUT_DIR, 'failing_atomic_test.srt.tmp')),
+      false,
+      'Failed FFmpeg export must clean up temporary .srt.tmp'
+    );
+    fs.rmSync(dirCollisionPath, { recursive: true, force: true });
+
+    // Fix #15: Trim requested on clip with no removable pauses must add exportWarning
+    const unTrimmed = await adapter.exportVerticalClip({
+      inputPath: normalSrc,
+      outputFileName: 'no_pause_trim_warn.mp4',
+      startSeconds: 0,
+      endSeconds: 4.0,
+      captionsEnabled: true,
+      captionStyle: 'bold-bottom',
+      transcriptText: sampleTranscript,
+      words: sampleWords,
+      cropFocus: 'center',
+      trimSilence: true,
+      zoomMode: 'none',
+      layoutMode: 'single',
+      loudnessNormalize: true,
+    });
+    assert.ok(
+      unTrimmed.manifest?.exportWarnings?.some((w) => w.includes('Silence trimming requested')),
+      `Expected silence trim skipped warning, got ${JSON.stringify(unTrimmed.manifest?.exportWarnings)}`
+    );
 
     console.log('\n[Phase 1 Verification Telemetry]\n' + telemetrySummary.join('\n'));
   });

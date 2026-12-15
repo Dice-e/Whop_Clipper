@@ -41,6 +41,7 @@ import {
   updateSourceVideoTerms,
   updateSubmission,
   validateCampaignInput,
+  validateCampaignUpdateInput,
 } from './server/db.ts';
 import { runScopedAppAssistant } from './server/integrations/appAssistant.ts';
 import {
@@ -48,6 +49,7 @@ import {
   autoEditExistingClip,
   autoEditFromCandidate,
   buildPostingPackForClips,
+  dedupeTermsCsv,
   extractCampaignGlossary,
 } from './server/integrations/autoEditService.ts';
 import {
@@ -62,7 +64,6 @@ import { runPostExportFinalCheck } from './server/integrations/finalCheckService
 import { suggestKeyMomentForClip } from './server/integrations/keyMomentService.ts';
 import { getMcpConnectionInfo, installMcpClientConfig } from './server/integrations/mcpInstaller.ts';
 import {
-  autoSuggestBestClips,
   checkOllamaStatus,
   generateClipHooksAndCaption,
 } from './server/integrations/ollamaAi.ts';
@@ -75,7 +76,6 @@ import {
 } from './server/media/localCliAdapter.ts';
 import {
   buildExportBaseName,
-  getRequiredLogoOverlayPath,
   resolvePublishQueueArtifactPaths,
 } from './server/media/naming.ts';
 import { isLoopbackHostHeader, isLoopbackRemoteAddress, isValidOverlayImageExtension } from './server/security.ts';
@@ -234,7 +234,12 @@ export function createApp(options: { localOnly?: boolean } = {}) {
 
   app.put('/api/campaigns/:id', (req, res) => {
     try {
-      const validation = validateCampaignInput(req.body);
+      const existing = getCampaignById(req.params.id);
+      if (!existing) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      const validation = validateCampaignUpdateInput(req.body, existing);
       if (!validation.ok) {
         res.status(400).json({ error: validation.error });
         return;
@@ -326,7 +331,8 @@ export function createApp(options: { localOnly?: boolean } = {}) {
   app.put('/api/videos/:id/terms', (req, res) => {
     try {
       const body = (req.body ?? {}) as { termsJargon?: unknown };
-      const termsJargon = typeof body.termsJargon === 'string' ? body.termsJargon : '';
+      const rawTerms = typeof body.termsJargon === 'string' ? body.termsJargon : '';
+      const termsJargon = dedupeTermsCsv(rawTerms);
       const updated = updateSourceVideoTerms(req.params.id, termsJargon);
       if (!updated) {
         res.status(404).json({ error: 'Imported video not found.' });
@@ -356,17 +362,18 @@ export function createApp(options: { localOnly?: boolean } = {}) {
 
       const settings = getPublicLocalSettings();
       const campaign = video.campaignId ? getCampaignById(video.campaignId) : null;
-      const effectiveVideoTerms = bodyTerms !== undefined ? bodyTerms : video.termsJargon || '';
-      const combinedTermsJargon = [campaign?.termsJargon || '', effectiveVideoTerms]
-        .filter(Boolean)
-        .join(', ');
+      const videoOnlyTerms = dedupeTermsCsv(bodyTerms !== undefined ? bodyTerms : video.termsJargon || '');
+      const combinedTermsJargon = dedupeTermsCsv(campaign?.termsJargon, videoOnlyTerms);
       const glossary = extractCampaignGlossary(
         campaign
           ? {
-              ...campaign,
-              termsJargon: [campaign.termsJargon || '', effectiveVideoTerms].filter(Boolean).join(', '),
+              name: campaign.name,
+              termsJargon: combinedTermsJargon,
+              rules: campaign.rules,
             }
-          : null
+          : videoOnlyTerms
+            ? { termsJargon: videoOnlyTerms }
+            : null
       );
 
       const { transcriber } = getMediaServices();
@@ -392,7 +399,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         cleanedSegments,
         result.deviceUsed,
         result.adapter,
-        effectiveVideoTerms
+        videoOnlyTerms
       );
 
       res.json({
@@ -404,93 +411,6 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Transcription failed.' });
-    }
-  });
-
-  app.post('/api/videos/:id/auto-clips', async (req, res) => {
-    try {
-      const video = getSourceVideoById(req.params.id);
-      if (!video) {
-        res.status(404).json({ error: 'Imported video not found.' });
-        return;
-      }
-
-      const body = (req.body ?? {}) as { campaignId?: unknown; maxClips?: unknown };
-      const allCampaigns = listCampaigns();
-      const targetCampaignId =
-        typeof body.campaignId === 'string' && body.campaignId.trim()
-          ? body.campaignId.trim()
-          : video.campaignId || allCampaigns[0]?.id || '';
-
-      const campaign = targetCampaignId ? getCampaignById(targetCampaignId) : null;
-      if (!campaign) {
-        res.status(400).json({ error: 'Create or select a campaign before running Auto-Find Clips.' });
-        return;
-      }
-
-      let currentVideo = video;
-      if (currentVideo.segments.length === 0) {
-        const settings = getPublicLocalSettings();
-        const { transcriber } = getMediaServices();
-        const transcription = await transcriber.transcribeAndSuggestSegments({
-          audioOrVideoPath: currentVideo.filePath || currentVideo.fileName,
-          model: settings.whisperModel,
-          preferredDevice: settings.whisperDevice,
-          durationHintSeconds: currentVideo.durationSeconds,
-          terms: extractCampaignGlossary(campaign),
-        });
-        const saved = saveSourceVideoTranscript(
-          currentVideo.id,
-          transcription.segments,
-          transcription.deviceUsed,
-          transcription.adapter
-        );
-        if (saved) currentVideo = saved;
-      }
-
-      const suggested = await autoSuggestBestClips({
-        segments: currentVideo.segments,
-        campaignName: campaign.name,
-        campaignRules: campaign.rules.map((r) => r.ruleText),
-        maxClips: typeof body.maxClips === 'number' ? body.maxClips : 3,
-      });
-
-      const defaultOverlayAsset = getRequiredLogoOverlayPath(campaign);
-
-      const createdClips: Clip[] = [];
-      for (const pick of suggested.picks) {
-        const clip = createClip({
-          campaignId: campaign.id,
-          sourceVideoId: currentVideo.id,
-          title: pick.title,
-          sourceFileName: currentVideo.fileName,
-          sourceFilePath: currentVideo.filePath,
-          sourceDuration: currentVideo.durationSeconds,
-          startSeconds: pick.startSeconds,
-          endSeconds: pick.endSeconds,
-          transcriptText: pick.transcriptText,
-          captionStyle: 'bold-bottom',
-          captionsEnabled: true,
-          cropFocus: 'center',
-          trimSilence: false,
-          hookText: '',
-          zoomMode: 'none',
-          layoutMode: 'single',
-          overlayAssetPath: defaultOverlayAsset,
-          loudnessNormalize: true,
-        });
-        createdClips.push(clip);
-      }
-
-      res.status(201).json({
-        video: currentVideo,
-        clips: createdClips,
-        usedAi: suggested.usedAi,
-        modelUsed: suggested.modelUsed,
-        notes: suggested.notes,
-      });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Auto-Find Clips failed.' });
     }
   });
 
@@ -709,7 +629,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         captionStyle,
         captionsEnabled: body.captionsEnabled !== false,
         cropFocus,
-        cropFocusX: body.cropFocusX !== undefined && body.cropFocusX !== null ? Number(body.cropFocusX) : undefined,
+        cropFocusX:
+          body.cropFocusX !== undefined && body.cropFocusX !== null && Number.isFinite(Number(body.cropFocusX))
+            ? Number(body.cropFocusX)
+            : undefined,
         trimSilence: body.trimSilence === true,
         hookText: typeof body.hookText === 'string' ? body.hookText.slice(0, 90) : '',
         postCaption: typeof body.postCaption === 'string' ? body.postCaption.slice(0, 800) : '',
@@ -762,7 +685,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         cropFocus: validCrops.includes(body.cropFocus as CropFocus)
           ? (body.cropFocus as CropFocus)
           : undefined,
-        cropFocusX: body.cropFocusX !== undefined && body.cropFocusX !== null ? Number(body.cropFocusX) : undefined,
+        cropFocusX:
+          body.cropFocusX !== undefined && body.cropFocusX !== null && Number.isFinite(Number(body.cropFocusX))
+            ? Number(body.cropFocusX)
+            : undefined,
         trimSilence: typeof body.trimSilence === 'boolean' ? body.trimSilence : undefined,
         hookText: typeof body.hookText === 'string' ? body.hookText.slice(0, 90) : undefined,
         postCaption: typeof body.postCaption === 'string' ? body.postCaption.slice(0, 800) : undefined,
@@ -942,7 +868,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
 
   app.post('/api/clips/:id/auto-edit', async (req, res) => {
     try {
-      const result = await autoEditExistingClip(req.params.id);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await autoEditExistingClip(req.params.id, {
+        keepAdvancedEdits: Boolean(body.keepAdvancedEdits),
+      });
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Auto-Edit failed.' });
@@ -1033,15 +962,19 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       const firstClipWord = extractWordsFromSegments(
         clip.sourceVideoId ? (getSourceVideoById(clip.sourceVideoId)?.segments ?? []) : []
       ).find((w) => w.end > clip.startSeconds && w.start < clip.endSeconds);
-      const firstSpeechOffset = firstClipWord
+      const rawFirstSpeechOffset = firstClipWord
         ? Math.max(0, firstClipWord.start - clip.startSeconds)
         : null;
+      const firstSpeechOffset =
+        exportRes.manifest?.firstSpeechOffsetSeconds !== undefined
+          ? exportRes.manifest.firstSpeechOffsetSeconds
+          : rawFirstSpeechOffset;
 
       const finalCheck = await runPostExportFinalCheck({
         exportedFilePath: exportRes.outputPath,
         hookText: clip.hookText,
         requiredOverlayText: campaign?.requiredOverlayText || '',
-        expectedDurationSeconds: exportRes.durationSeconds,
+        expectedDurationSeconds: exportRes.manifest?.exportedDurationSeconds ?? exportRes.durationSeconds,
         loudnessNormalizeEnabled: Boolean(exportRes.manifest?.loudnessNormalization?.applied),
         captionsEnabled: clip.captionsEnabled,
         hasSpeech: clip.transcriptText.trim().length > 0,
@@ -1087,17 +1020,35 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       const firstClipWord = extractWordsFromSegments(
         clip.sourceVideoId ? (getSourceVideoById(clip.sourceVideoId)?.segments ?? []) : []
       ).find((w) => w.end > clip.startSeconds && w.start < clip.endSeconds);
-      const firstSpeechOffset = firstClipWord
+      const rawFirstSpeechOffset = firstClipWord
         ? Math.max(0, firstClipWord.start - clip.startSeconds)
         : null;
+
+      let manifest: ExportManifest | null = null;
+      if (clip.outputFilePath) {
+        const manifestPath = path.resolve(clip.outputFilePath).replace(/\.mp4$/i, '.export.json');
+        if (fs.existsSync(manifestPath)) {
+          try {
+            manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ExportManifest;
+          } catch {
+            manifest = null;
+          }
+        }
+      }
 
       const finalCheck = await runPostExportFinalCheck({
         exportedFilePath: clip.outputFilePath,
         hookText: clip.hookText,
         requiredOverlayText: campaign?.requiredOverlayText || '',
+        expectedDurationSeconds: manifest?.exportedDurationSeconds,
+        loudnessNormalizeEnabled: manifest ? Boolean(manifest.loudnessNormalization?.applied) : undefined,
         captionsEnabled: clip.captionsEnabled,
         hasSpeech: clip.transcriptText.trim().length > 0,
-        firstSpeechOffsetSeconds: firstSpeechOffset,
+        firstSpeechOffsetSeconds:
+          manifest?.firstSpeechOffsetSeconds !== undefined
+            ? manifest.firstSpeechOffsetSeconds
+            : rawFirstSpeechOffset,
+        requireAudioStream: manifest ? Boolean(manifest.encoder?.audioCodec) : undefined,
       });
       res.json({ finalCheck });
     } catch (err) {
@@ -1255,6 +1206,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       }
 
       const payload: PublishQueueArtifactsResult = {
+        adapterMode: settings.mediaMode,
         mp4Path,
         srtPath,
         manifestPath,

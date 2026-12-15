@@ -27,8 +27,14 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      - name: Install FFmpeg
+        run: choco install ffmpeg -y --no-progress
+
       - name: Typecheck TypeScript
         run: npm run lint
+
+      - name: Run tests
+        run: npm test
 
       - name: Build portable Windows executable
         env:

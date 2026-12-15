@@ -40,107 +40,21 @@ import type {
   TranscriberAdapter,
 } from './interfaces.ts';
 
+import {
+  chunkWords,
+  formatSrtTimestamp,
+  splitCaptionWordsIntoBalancedLines,
+  type CaptionChunk,
+} from '../../src/shared/captions.ts';
+
+export {
+  chunkWords,
+  formatSrtTimestamp,
+  splitCaptionWordsIntoBalancedLines,
+  type CaptionChunk,
+};
+
 const execFileAsync = promisify(execFile);
-
-function formatSrtTimestamp(seconds: number): string {
-  const safe = Math.max(0, seconds);
-  const hrs = Math.floor(safe / 3600);
-  const mins = Math.floor((safe % 3600) / 60);
-  const secs = Math.floor(safe % 60);
-  const ms = Math.round((safe - Math.floor(safe)) * 1000);
-  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
-}
-
-export interface CaptionChunk {
-  words: TranscriptWordTiming[];
-  start: number;
-  end: number;
-}
-
-export function chunkWords(words: TranscriptWordTiming[], maxWords = 6): CaptionChunk[] {
-  const cleanWords = words.filter((w) => w.word && w.word.trim().length > 0);
-  if (cleanWords.length === 0) return [];
-
-  const rawChunks: TranscriptWordTiming[][] = [];
-  let current: TranscriptWordTiming[] = [];
-
-  for (const word of cleanWords) {
-    const previous = current[current.length - 1];
-    const token = word.word.trim();
-    const prevToken = previous?.word.trim() || '';
-    const gap = previous ? word.start - previous.end : 0;
-    const candidateLen =
-      current.reduce((acc, w) => acc + w.word.trim().length, 0) + current.length + token.length;
-
-    const shouldBreak =
-      current.length > 0 &&
-      (gap > 0.85 ||
-        /[.!?]["')\]]*$/.test(prevToken) ||
-        (/[,;:]$/.test(prevToken) && current.length >= 3) ||
-        current.length >= maxWords ||
-        candidateLen > 36);
-
-    if (shouldBreak) {
-      rawChunks.push(current);
-      current = [];
-    }
-    current.push(word);
-  }
-  if (current.length) rawChunks.push(current);
-
-  // Merge lonely 1-2 word trailing fragments into the preceding caption when combined stays <= 7 words.
-  const merged: TranscriptWordTiming[][] = [];
-  for (const chunk of rawChunks) {
-    const prev = merged[merged.length - 1];
-    if (prev && chunk.length <= 2 && prev.length + chunk.length <= 7) {
-      const gap = chunk[0].start - prev[prev.length - 1].end;
-      const prevEndsHard = /[.!?]["')\]]*$/.test(prev[prev.length - 1].word.trim());
-      if (gap <= 0.85 && (!prevEndsHard || chunk.length === 1)) {
-        prev.push(...chunk);
-        continue;
-      }
-    }
-    merged.push([...chunk]);
-  }
-
-  return merged.map((chunk, i) => {
-    const start = chunk[0].start;
-    const lastEnd = chunk[chunk.length - 1].end;
-    const nextStart = merged[i + 1]?.[0].start;
-    const hasNext = nextStart !== undefined;
-    const pauseToNext = hasNext ? nextStart - lastEnd : Infinity;
-    const end =
-      hasNext && pauseToNext <= 0.85
-        ? Math.max(start + 0.15, nextStart)
-        : Math.max(start + 0.15, lastEnd + 0.45);
-    return { words: chunk, start, end };
-  });
-}
-
-export function splitCaptionWordsIntoBalancedLines(words: TranscriptWordTiming[]): TranscriptWordTiming[][] {
-  const joined = words.map((w) => w.word.trim()).join(' ');
-  if (words.length < 3 || joined.length <= 18) {
-    return [words];
-  }
-  let bestIdx = 1;
-  let bestDiff = Infinity;
-  for (let i = 1; i < words.length; i++) {
-    const l1 = words
-      .slice(0, i)
-      .map((w) => w.word.trim())
-      .join(' ').length;
-    const l2 = words
-      .slice(i)
-      .map((w) => w.word.trim())
-      .join(' ').length;
-    const diff = Math.abs(l1 - l2);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      bestIdx = i;
-    }
-  }
-  return [words.slice(0, bestIdx), words.slice(bestIdx)];
-}
 
 export function buildSrt(words: TranscriptWordTiming[]): string {
   return chunkWords(words, 6)
@@ -1264,17 +1178,20 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       );
     }
 
-    // 3. Optional Burned-In Captions (1080x1920 ASS across all styles) + .srt sidecar
+    // 3. Optional Burned-In Captions (1080x1920 ASS across all styles) + atomic .srt sidecar
     const fontInfo = resolveBundledFontsDir();
     let hasSubtitles = false;
+    let tempSrtPath: string | undefined;
+    let finalSrtPath: string | undefined;
     let savedSrtPath: string | undefined;
     let usedFallbackFont = false;
     if (words.length > 0) {
       const srtSidecarContent = buildSrt(words);
       if (srtSidecarContent) {
-        const sidecarPath = resolveInsideDir(settings.outputDir, `${baseName}.srt`);
-        fs.writeFileSync(sidecarPath, srtSidecarContent, 'utf8');
-        savedSrtPath = sidecarPath;
+        tempSrtPath = resolveInsideDir(settings.outputDir, `${baseName}.srt.tmp`);
+        finalSrtPath = resolveInsideDir(settings.outputDir, `${baseName}.srt`);
+        fs.writeFileSync(tempSrtPath, srtSidecarContent, 'utf8');
+        tempFilesToCleanup.push(tempSrtPath);
       }
     }
 
@@ -1492,6 +1409,10 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
     try {
       await execFileAsync(settings.ffmpegPath, args, { maxBuffer: 20 * 1024 * 1024 });
+      if (tempSrtPath && finalSrtPath && fs.existsSync(tempSrtPath)) {
+        fs.renameSync(tempSrtPath, finalSrtPath);
+        savedSrtPath = finalSrtPath;
+      }
     } finally {
       for (const tempFile of tempFilesToCleanup) {
         try {
@@ -1502,6 +1423,35 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       }
     }
 
+    const probedOutput = await this.inspectMediaForExport(settings.ffmpegPath, outputPath).catch(
+      () => null
+    );
+    const outputFps =
+      Math.round(
+        ((probedOutput?.fps && Number.isFinite(probedOutput.fps) && probedOutput.fps > 0
+          ? probedOutput.fps
+          : mediaInfo.fps) || 30) * 100
+      ) / 100;
+
+    const exportWarnings: string[] = [];
+    if (!mappedAudioSpec) {
+      exportWarnings.push(
+        'No decodable audio stream found; exported video-only clip without audio or loudness normalization.'
+      );
+    }
+    if (options.trimSilence && !trim) {
+      exportWarnings.push(
+        'Silence trimming requested, but no removable pauses >= 0.4s were applied.'
+      );
+    }
+    if (usedFallbackFont) {
+      exportWarnings.push(
+        'Bundled Poppins ExtraBold font unavailable; rendered captions with Arial Bold fallback.'
+      );
+    }
+
+    const firstSpeechOffsetSeconds =
+      words.length > 0 ? Math.round(Math.max(0, words[0].start) * 100) / 100 : null;
     const exportedDurationSeconds = Math.round(duration * 100) / 100;
     const manifestPath = resolveInsideDir(settings.outputDir, `${baseName}.export.json`);
     const manifest: ExportManifest = {
@@ -1514,6 +1464,9 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       layoutMode: options.layoutMode || 'single',
       captionStyle: options.captionStyle,
       captionsEnabled: Boolean(options.captionsEnabled),
+      captionFont: hasSubtitles ? fontInfo.fontFamily : undefined,
+      usedFallbackFont: hasSubtitles ? usedFallbackFont : false,
+      firstSpeechOffsetSeconds,
       advancedEdits: {
         trimSilence: Boolean(trim),
         zoomMode: options.zoomMode || 'none',
@@ -1544,7 +1497,8 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         channels: mappedAudioSpec ? 2 : null,
       },
       resolution: '1080x1920',
-      fps: Math.round((mediaInfo.fps || 30) * 100) / 100,
+      fps: outputFps,
+      exportWarnings,
       finalCheckWarnings: [],
       appVersion: getAppVersion(),
       exportedAt: new Date().toISOString(),
@@ -1588,7 +1542,9 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
       manifestPath,
       manifest,
       durationSeconds: exportedDurationSeconds,
-      notes: `Exported locally to 1080x1920 MP4 (${activeEffects.join(', ')}) via FFmpeg.`,
+      notes:
+        `Exported locally to 1080x1920 MP4 (${activeEffects.join(', ')}) via FFmpeg.` +
+        (exportWarnings.length > 0 ? ` Warnings: ${exportWarnings.join(' ')}` : ''),
     };
   }
 

@@ -816,7 +816,7 @@ export function PublishQueueView({
                           <h3 className="font-display text-sm font-semibold text-slate-100">
                             Exported Clip &amp; Sidecars
                           </h3>
-                          {artifacts?.manifest && (
+                          {artifacts?.manifest ? (
                             <p className="text-xs text-slate-400 mt-0.5 font-mono-tabular">
                               {artifacts.manifest.resolution} · {artifacts.manifest.fps} fps ·{' '}
                               {artifacts.manifest.captionStyle} ·{' '}
@@ -824,16 +824,21 @@ export function PublishQueueView({
                                 ? `${artifacts.manifest.loudnessNormalization.targetLufs} LUFS`
                                 : 'Loudness norm off'}
                             </p>
-                          )}
+                          ) : artifacts?.adapterMode === 'mock' && !artifacts.mp4Exists ? (
+                            <p className="text-xs text-amber-300 mt-0.5">
+                              Preview sandbox active: MP4, .srt, and .export.json files are only created on disk during a local FFmpeg export.
+                            </p>
+                          ) : null}
                         </div>
                         <div className="flex items-center gap-2 flex-wrap">
                           <button
                             type="button"
+                            disabled={artifacts?.adapterMode === 'mock' && !artifacts?.mp4Exists}
                             onClick={() => handleOpenArtifact('mp4')}
-                            className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                            className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-45"
                           >
                             <FolderOpen className="h-3.5 w-3.5 text-slate-400" />
-                            <span>Open MP4</span>
+                            <span>{artifacts?.mp4Exists ? 'Open MP4' : 'No local MP4'}</span>
                           </button>
                           <button
                             type="button"
@@ -860,7 +865,11 @@ export function PublishQueueView({
                         <div className="flex items-center justify-between gap-3">
                           <span className="text-slate-400">MP4</span>
                           <span className="font-mono-tabular text-slate-200 truncate">
-                            {artifacts?.mp4Path || activeItem.outputFilePath}
+                            {artifacts?.mp4Exists
+                              ? artifacts.mp4Path
+                              : artifacts?.adapterMode === 'mock'
+                                ? 'Not created in preview mode'
+                                : artifacts?.mp4Path || activeItem.outputFilePath}
                           </span>
                         </div>
                         {artifacts?.srtPath && (
@@ -874,7 +883,11 @@ export function PublishQueueView({
                               {showSrtPreview ? 'Hide .srt' : 'Preview .srt'}
                             </button>
                             <span className="font-mono-tabular text-slate-400 truncate">
-                              {artifacts.srtExists ? artifacts.srtPath : 'Not saved yet'}
+                              {artifacts.srtExists
+                                ? artifacts.srtPath
+                                : artifacts.adapterMode === 'mock'
+                                  ? 'Unavailable in preview mode'
+                                  : 'Not found on disk'}
                             </span>
                           </div>
                         )}
@@ -889,7 +902,11 @@ export function PublishQueueView({
                               {showManifestPreview ? 'Hide .export.json' : 'Inspect .export.json'}
                             </button>
                             <span className="font-mono-tabular text-slate-400 truncate">
-                              {artifacts.manifestExists ? artifacts.manifestPath : 'Not saved yet'}
+                              {artifacts.manifestExists
+                                ? artifacts.manifestPath
+                                : artifacts.adapterMode === 'mock'
+                                  ? 'Unavailable in preview mode'
+                                  : 'Not found on disk'}
                             </span>
                           </div>
                         )}

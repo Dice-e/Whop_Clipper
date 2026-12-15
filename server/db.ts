@@ -246,6 +246,20 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'source_videos', 'terms_jargon', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'crop_focus_x', 'REAL NOT NULL DEFAULT 0.5');
 
+  // Backfill legacy left/right clips that predate continuous crop_focus_x.
+  // Because pre-existing rows received the column default (0.5), we only backfill
+  // rows still at exact 0.5 so explicit slider adjustments remain untouched.
+  db.exec(`
+    UPDATE clips
+    SET crop_focus_x = CASE crop_focus
+      WHEN 'left' THEN 0.0
+      WHEN 'right' THEN 1.0
+      ELSE crop_focus_x
+    END
+    WHERE crop_focus IN ('left', 'right')
+      AND ABS(crop_focus_x - 0.5) < 0.0001;
+  `);
+
   dbInstance = db;
   return db;
 }
@@ -634,14 +648,60 @@ export function validateCampaignInput(payload: unknown): { ok: true; data: Campa
       allowedPlatforms,
       deadline,
       sourceFootageLink,
-      requiredOverlayText,
-      termsJargon,
-      correctionsDictionary,
+      requiredOverlayText: Object.prototype.hasOwnProperty.call(p, 'requiredOverlayText') && p.requiredOverlayText !== undefined
+        ? requiredOverlayText
+        : undefined,
+      termsJargon: Object.prototype.hasOwnProperty.call(p, 'termsJargon') && p.termsJargon !== undefined
+        ? termsJargon
+        : undefined,
+      correctionsDictionary: Object.prototype.hasOwnProperty.call(p, 'correctionsDictionary') && p.correctionsDictionary !== undefined
+        ? correctionsDictionary
+        : undefined,
       status,
       rules,
-      materials,
+      materials: Array.isArray(p.materials) ? materials : undefined,
     },
   };
+}
+
+export function validateCampaignUpdateInput(
+  payload: unknown,
+  existing: Campaign
+): { ok: true; data: CampaignInput } | { ok: false; error: string } {
+  if (!payload || typeof payload !== 'object') {
+    return { ok: false, error: 'Campaign payload must be a JSON object.' };
+  }
+
+  const p = payload as Record<string, unknown>;
+  const hasField = (key: string): boolean =>
+    Object.prototype.hasOwnProperty.call(p, key) && p[key] !== undefined;
+
+  const merged: Record<string, unknown> = {
+    name: hasField('name') ? p.name : existing.name,
+    link: hasField('link') ? p.link : existing.link,
+    payPer1kViews: hasField('payPer1kViews') ? p.payPer1kViews : existing.payPer1kViews,
+    budget: hasField('budget') ? p.budget : existing.budget,
+    allowedPlatforms: hasField('allowedPlatforms') ? p.allowedPlatforms : existing.allowedPlatforms,
+    deadline: hasField('deadline') ? p.deadline : existing.deadline,
+    sourceFootageLink: hasField('sourceFootageLink') ? p.sourceFootageLink : existing.sourceFootageLink,
+    requiredOverlayText: hasField('requiredOverlayText')
+      ? p.requiredOverlayText
+      : existing.requiredOverlayText,
+    termsJargon: hasField('termsJargon') ? p.termsJargon : existing.termsJargon,
+    correctionsDictionary: hasField('correctionsDictionary')
+      ? p.correctionsDictionary
+      : existing.correctionsDictionary,
+    status: hasField('status') ? p.status : existing.status,
+    rules: hasField('rules')
+      ? p.rules
+      : existing.rules.map((r) => ({ id: r.id, ruleText: r.ruleText, isRequired: r.isRequired })),
+  };
+
+  if (hasField('materials')) {
+    merged.materials = p.materials;
+  }
+
+  return validateCampaignInput(merged);
 }
 
 export function createCampaign(input: CampaignInput): Campaign {
@@ -727,6 +787,10 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
   const now = new Date().toISOString();
 
   const existingFull = getCampaignById(id);
+  const nextRequiredOverlay =
+    input.requiredOverlayText !== undefined
+      ? input.requiredOverlayText.trim().slice(0, 240)
+      : existingFull?.requiredOverlayText ?? '';
   const nextTermsJargon =
     input.termsJargon !== undefined
       ? input.termsJargon.trim().slice(0, 600)
@@ -778,7 +842,7 @@ export function updateCampaign(id: string, input: CampaignInput): Campaign | nul
       JSON.stringify(input.allowedPlatforms),
       input.deadline,
       input.sourceFootageLink,
-      (input.requiredOverlayText ?? '').trim().slice(0, 240),
+      nextRequiredOverlay,
       nextTermsJargon,
       JSON.stringify(nextCorrections),
       input.status,
@@ -1271,12 +1335,15 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
   const nextTranscript = patch.transcriptText !== undefined ? patch.transcriptText : existing.transcriptText;
   const nextStyle = patch.captionStyle ?? existing.captionStyle;
   const nextCaptionsEnabled = patch.captionsEnabled !== undefined ? patch.captionsEnabled : existing.captionsEnabled;
-  const resolvedCrop =
-    patch.cropFocusX !== undefined
-      ? resolveCropFocusPair(patch.cropFocus, patch.cropFocusX)
-      : patch.cropFocus !== undefined
-        ? resolveCropFocusPair(patch.cropFocus, undefined)
-        : resolveCropFocusPair(existing.cropFocus, existing.cropFocusX);
+  const hasValidCropX =
+    patch.cropFocusX !== undefined &&
+    patch.cropFocusX !== null &&
+    Number.isFinite(Number(patch.cropFocusX));
+  const resolvedCrop = hasValidCropX
+    ? resolveCropFocusPair(patch.cropFocus, patch.cropFocusX)
+    : patch.cropFocus !== undefined
+      ? resolveCropFocusPair(patch.cropFocus, undefined)
+      : resolveCropFocusPair(existing.cropFocus, existing.cropFocusX);
   const nextCropFocus = resolvedCrop.cropFocus;
   const nextCropFocusX = resolvedCrop.cropFocusX;
   const nextTrimSilence = patch.trimSilence !== undefined ? patch.trimSilence : existing.trimSilence;

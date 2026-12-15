@@ -543,6 +543,10 @@ export interface ExportManifest {
   };
   resolution: string;
   fps: number;
+  captionFont?: string;
+  usedFallbackFont?: boolean;
+  firstSpeechOffsetSeconds?: number | null;
+  exportWarnings?: string[];
   finalCheckWarnings: FinalCheckWarning[];
   appVersion: string;
   exportedAt: string;
@@ -554,6 +558,7 @@ export interface ExportManifest {
 }
 
 export interface PublishQueueArtifactsResult {
+  adapterMode?: 'mock' | 'local';
   mp4Path: string;
   srtPath: string;
   manifestPath: string;

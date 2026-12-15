@@ -102,15 +102,19 @@ export function buildExportBaseName(
   );
 
   const ownExistingResolved = clip.outputFilePath ? path.resolve(clip.outputFilePath).toLowerCase() : '';
+  const ownExistingStem = ownExistingResolved
+    ? path.basename(ownExistingResolved, path.extname(ownExistingResolved)).toLowerCase()
+    : '';
 
   const isTaken = (stem: string): boolean => {
-    if (otherClaimedStems.has(stem.toLowerCase())) return true;
-    const candidateMp4 = resolveSafeChild(normalizedOutDir, `${stem}.mp4`);
-    if (
-      fs.existsSync(candidateMp4) &&
-      (!ownExistingResolved || candidateMp4.toLowerCase() !== ownExistingResolved)
-    ) {
-      return true;
+    const normalizedStem = stem.toLowerCase();
+    if (otherClaimedStems.has(normalizedStem)) return true;
+    const isOwnStem = Boolean(ownExistingStem && normalizedStem === ownExistingStem);
+    for (const ext of ['.mp4', '.srt', '.export.json']) {
+      const candidatePath = resolveSafeChild(normalizedOutDir, `${stem}${ext}`);
+      if (fs.existsSync(candidatePath) && !isOwnStem) {
+        return true;
+      }
     }
     return false;
   };

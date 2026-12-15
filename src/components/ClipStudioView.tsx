@@ -57,6 +57,7 @@ import {
   updateClipApi,
   updateSourceVideoTermsApi,
 } from '../api/client';
+import { getActiveCaptionSlice } from '../shared/captions';
 import type {
   AutoFindCandidate,
   AutoFindJobStatus,
@@ -132,28 +133,6 @@ function getRequiredLogoOverlayClientPath(campaign: Campaign | null | undefined)
       /\.(png|jpe?g|webp)$/i.test(m.filePath || m.fileName)
   );
   return matched ? matched.filePath || matched.fileName || '' : '';
-}
-
-function getCaptionSliceData(
-  transcript: string,
-  currentTime: number,
-  start: number,
-  end: number
-): { words: string[]; activeWordIndex: number } {
-  const allWords = transcript.trim().split(/\s+/).filter(Boolean);
-  if (allWords.length === 0) return { words: [], activeWordIndex: -1 };
-  const span = Math.max(1, end - start);
-  const progress = Math.min(0.999, Math.max(0, (currentTime - start) / span));
-  const chunkSize = 5;
-  const totalChunks = Math.ceil(allWords.length / chunkSize);
-  const globalWordIdx = Math.min(allWords.length - 1, Math.floor(progress * allWords.length));
-  const chunkIndex = Math.min(totalChunks - 1, Math.floor(globalWordIdx / chunkSize));
-  const sliceStart = chunkIndex * chunkSize;
-  const words = allWords.slice(sliceStart, sliceStart + chunkSize);
-  return {
-    words,
-    activeWordIndex: globalWordIdx - sliceStart,
-  };
 }
 
 function readBrowserVideoMetadata(file: File): Promise<{
@@ -361,62 +340,60 @@ export function ClipStudioView({
     [activeClipCampaign]
   );
 
-  // Sync draft state when activeClip changes
-  useEffect(() => {
-    if (!activeClip) return;
-    setDraftTitle(activeClip.title);
-    setDraftStart(String(activeClip.startSeconds));
-    setDraftEnd(String(activeClip.endSeconds));
-    setDraftTranscript(activeClip.transcriptText);
-    setDraftCaptionStyle(activeClip.captionStyle);
-    setDraftCaptionsEnabled(activeClip.captionsEnabled);
-    setDraftCropFocus(activeClip.cropFocus);
+  const syncDraftFromClip = useCallback((clip: Clip) => {
+    setDraftTitle(clip.title);
+    setDraftStart(String(clip.startSeconds));
+    setDraftEnd(String(clip.endSeconds));
+    setDraftTranscript(clip.transcriptText);
+    setDraftCaptionStyle(clip.captionStyle);
+    setDraftCaptionsEnabled(clip.captionsEnabled);
+    setDraftCropFocus(clip.cropFocus);
     setDraftCropFocusX(
-      typeof activeClip.cropFocusX === 'number' && Number.isFinite(activeClip.cropFocusX)
-        ? activeClip.cropFocusX
-        : activeClip.cropFocus === 'left'
+      typeof clip.cropFocusX === 'number' && Number.isFinite(clip.cropFocusX)
+        ? clip.cropFocusX
+        : clip.cropFocus === 'left'
           ? 0
-          : activeClip.cropFocus === 'right'
+          : clip.cropFocus === 'right'
             ? 1
             : 0.5
     );
-    setDraftTrimSilence(activeClip.trimSilence);
-    setDraftHookText(activeClip.hookText || '');
-    setDraftPostCaption(activeClip.postCaption || '');
-    setDraftZoomMode(activeClip.zoomMode || 'none');
-    setDraftLayoutMode(activeClip.layoutMode || 'single');
-    setDraftOverlayAssetPath(activeClip.overlayAssetPath || '');
-    setDraftLoudnessNormalize(activeClip.loudnessNormalize !== false);
+    setDraftTrimSilence(clip.trimSilence);
+    setDraftHookText(clip.hookText || '');
+    setDraftPostCaption(clip.postCaption || '');
+    setDraftZoomMode(clip.zoomMode || 'none');
+    setDraftLayoutMode(clip.layoutMode || 'single');
+    setDraftOverlayAssetPath(clip.overlayAssetPath || '');
+    setDraftLoudnessNormalize(clip.loudnessNormalize !== false);
     setShowAdvancedEdits(
       Boolean(
-        activeClip.trimSilence ||
-          (activeClip.zoomMode && activeClip.zoomMode !== 'none') ||
-          activeClip.layoutMode === 'split-screen' ||
-          (activeClip.hookText && activeClip.hookText.trim()) ||
-          activeClip.keyMomentZoom ||
-          activeClip.keyMomentSlowMo < 1
+        clip.trimSilence ||
+          (clip.zoomMode && clip.zoomMode !== 'none') ||
+          clip.layoutMode === 'split-screen' ||
+          (clip.hookText && clip.hookText.trim()) ||
+          clip.keyMomentZoom ||
+          clip.keyMomentSlowMo < 1
       )
     );
     setDraftKmStart(
-      activeClip.keyMomentStart !== null && activeClip.keyMomentStart !== undefined
-        ? String(activeClip.keyMomentStart)
+      clip.keyMomentStart !== null && clip.keyMomentStart !== undefined
+        ? String(clip.keyMomentStart)
         : ''
     );
     setDraftKmEnd(
-      activeClip.keyMomentEnd !== null && activeClip.keyMomentEnd !== undefined
-        ? String(activeClip.keyMomentEnd)
+      clip.keyMomentEnd !== null && clip.keyMomentEnd !== undefined
+        ? String(clip.keyMomentEnd)
         : ''
     );
-    setDraftKmSlowMo(activeClip.keyMomentSlowMo || 1);
-    setDraftKmZoom(Boolean(activeClip.keyMomentZoom));
-    setDraftZoomCenterX(Number.isFinite(activeClip.zoomCenterX) ? activeClip.zoomCenterX : 0.5);
-    setDraftZoomCenterY(Number.isFinite(activeClip.zoomCenterY) ? activeClip.zoomCenterY : 0.5);
+    setDraftKmSlowMo(clip.keyMomentSlowMo || 1);
+    setDraftKmZoom(Boolean(clip.keyMomentZoom));
+    setDraftZoomCenterX(Number.isFinite(clip.zoomCenterX) ? clip.zoomCenterX : 0.5);
+    setDraftZoomCenterY(Number.isFinite(clip.zoomCenterY) ? clip.zoomCenterY : 0.5);
     setKmSuggestion(null);
     setFramingPreview(null);
     setSilencePreview(null);
     setActiveFixToken(null);
     setReplacementWordInput('');
-    setPlayheadSeconds(activeClip.startSeconds);
+    setPlayheadSeconds(clip.startSeconds);
     setIsPlaying(false);
     setConfirmDeleteClipId(null);
     setHookSuggestions([]);
@@ -424,9 +401,15 @@ export function ClipStudioView({
 
     if (videoRef.current) {
       videoRef.current.pause();
-      videoRef.current.currentTime = activeClip.startSeconds;
+      videoRef.current.currentTime = clip.startSeconds;
     }
-  }, [activeClip?.id]);
+  }, []);
+
+  // Sync draft state when activeClip changes
+  useEffect(() => {
+    if (!activeClip) return;
+    syncDraftFromClip(activeClip);
+  }, [activeClip?.id, syncDraftFromClip]);
 
   const activePreviewUrl = useMemo(() => {
     if (!activeClip) return null;
@@ -553,8 +536,7 @@ export function ClipStudioView({
     if (Object.prototype.hasOwnProperty.call(videoTermsById, video.id)) {
       return videoTermsById[video.id];
     }
-    const camp = campaigns.find((c) => c.id === (video.campaignId || selectedCampaignId));
-    return video.termsJargon || camp?.termsJargon || '';
+    return video.termsJargon || '';
   }
 
   async function handleSaveVideoTerms(video: SourceVideo) {
@@ -805,33 +787,21 @@ export function ClipStudioView({
     try {
       const result = await autoEditClipApi(activeClip.id);
       if (!result.keptExisting) {
-        const updated = result.clip;
-        setClips((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-        setDraftTitle(updated.title);
-        setDraftStart(String(updated.startSeconds));
-        setDraftEnd(String(updated.endSeconds));
-        setDraftTranscript(updated.transcriptText);
-        setDraftCropFocus(updated.cropFocus);
-        setDraftTrimSilence(updated.trimSilence);
-        setDraftHookText(updated.hookText || '');
-        setDraftPostCaption(updated.postCaption || '');
-        setDraftZoomMode(updated.zoomMode || 'none');
-        setDraftLayoutMode(updated.layoutMode || 'single');
-        setDraftLoudnessNormalize(updated.loudnessNormalize !== false);
-        setDraftKmStart(
-          updated.keyMomentStart !== null && updated.keyMomentStart !== undefined
-            ? String(updated.keyMomentStart)
-            : ''
-        );
-        setDraftKmEnd(
-          updated.keyMomentEnd !== null && updated.keyMomentEnd !== undefined
-            ? String(updated.keyMomentEnd)
-            : ''
-        );
-        setDraftKmSlowMo(updated.keyMomentSlowMo || 1);
-        setDraftKmZoom(Boolean(updated.keyMomentZoom));
-        setDraftZoomCenterX(Number.isFinite(updated.zoomCenterX) ? updated.zoomCenterX : 0.5);
-        setDraftZoomCenterY(Number.isFinite(updated.zoomCenterY) ? updated.zoomCenterY : 0.5);
+        const refreshedClips = await fetchClips().catch(() => null);
+        const freshClip =
+          refreshedClips?.find((c) => c.id === result.clip.id) ?? result.clip;
+        if (refreshedClips) {
+          setClips(refreshedClips);
+        } else {
+          setClips((prev) => prev.map((c) => (c.id === freshClip.id ? freshClip : c)));
+        }
+        syncDraftFromClip(freshClip);
+        setFinalCheckByClipId((prev) => {
+          const next = { ...prev };
+          delete next[freshClip.id];
+          return next;
+        });
+        await onWorkspaceChanged();
         setNotice(result.notes);
       } else {
         setError(result.notes);
@@ -1437,9 +1407,25 @@ export function ClipStudioView({
     ? activeClip.ruleChecklist.filter((r) => r.isRequired && !r.checked)
     : [];
 
-  const liveCaptionSlice = draftCaptionsEnabled
-    ? getCaptionSliceData(draftTranscript, playheadSeconds, parsedStart, parsedEnd)
-    : { words: [], activeWordIndex: -1 };
+  const activeClipSourceWords = useMemo(() => {
+    if (!activeClip?.sourceVideoId) return [];
+    const sourceVid = videos.find((v) => v.id === activeClip.sourceVideoId) ?? activeVideo;
+    return sourceVid ? sourceVid.segments.flatMap((s) => s.words ?? []) : [];
+  }, [activeClip?.sourceVideoId, videos, activeVideo]);
+
+  const liveCaptionSlice = useMemo(
+    () =>
+      draftCaptionsEnabled
+        ? getActiveCaptionSlice(
+            draftTranscript,
+            playheadSeconds,
+            parsedStart,
+            parsedEnd,
+            activeClipSourceWords
+          )
+        : { lines: [], words: [], activeWordIndex: -1 },
+    [draftCaptionsEnabled, draftTranscript, playheadSeconds, parsedStart, parsedEnd, activeClipSourceWords]
+  );
 
   // Proofreader: map overlapping source Whisper word timings (<60% probability flagged) onto current draftTranscript tokens
   const proofreadTokens = useMemo(() => {
@@ -1809,31 +1795,47 @@ export function ClipStudioView({
                         </button>
                       </div>
                       {/* Per-Video Names & Jargon Hints */}
-                      {isActive && (
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="flex items-center gap-1.5 pt-1"
-                        >
-                          <input
-                            type="text"
-                            value={getVideoTermsValue(vid)}
-                            onChange={(e) =>
-                              setVideoTermsById((prev) => ({ ...prev, [vid.id]: e.target.value }))
-                            }
-                            placeholder="Names & jargon hints (e.g. Chalamet, Arrakis, Whop)"
-                            aria-label={`Names and jargon hints for ${vid.fileName}`}
-                            className="flex-1 min-w-0 rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            disabled={savingTermsId === vid.id}
-                            onClick={() => handleSaveVideoTerms(vid)}
-                            className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap"
+                      {isActive && (() => {
+                        const videoCampaign = vid.campaignId
+                          ? campaigns.find((c) => c.id === vid.campaignId) ?? null
+                          : null;
+                        return (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="space-y-1 pt-1"
                           >
-                            {savingTermsId === vid.id ? 'Saving...' : 'Save Hints'}
-                          </button>
-                        </div>
-                      )}
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={getVideoTermsValue(vid)}
+                                onChange={(e) =>
+                                  setVideoTermsById((prev) => ({ ...prev, [vid.id]: e.target.value }))
+                                }
+                                placeholder={
+                                  videoCampaign?.termsJargon
+                                    ? `Extra video-only hints (campaign has: ${videoCampaign.termsJargon})`
+                                    : 'Names & jargon hints for this video (e.g. Chalamet, Arrakis)'
+                                }
+                                aria-label={`Names and jargon hints for ${vid.fileName}`}
+                                className="flex-1 min-w-0 rounded border border-slate-700 bg-[#0B0F17] px-2.5 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={savingTermsId === vid.id}
+                                onClick={() => handleSaveVideoTerms(vid)}
+                                className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap"
+                              >
+                                {savingTermsId === vid.id ? 'Saving...' : 'Save Hints'}
+                              </button>
+                            </div>
+                            {videoCampaign?.termsJargon && (
+                              <p className="text-[10px] text-slate-500 truncate">
+                                Campaign hints included automatically: {videoCampaign.termsJargon}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })}
@@ -2585,7 +2587,7 @@ export function ClipStudioView({
                         </div>
                       )}
 
-                      {/* Live Burned-In Caption Overlay (300px/1920 = 15.6% safe margin) */}
+                      {/* Live Burned-In Caption Overlay (matched to shared ASS chunkWords + balanced lines) */}
                       {draftCaptionsEnabled && liveCaptionSlice.words.length > 0 && (
                         <div
                           className={`pointer-events-none absolute inset-x-3 flex justify-center text-center ${
@@ -2597,32 +2599,46 @@ export function ClipStudioView({
                           }`}
                         >
                           {draftCaptionStyle === 'word-highlight' ? (
-                            <span className="px-2 py-0.5 text-xs font-extrabold tracking-wide drop-shadow-[0_2px_2px_rgba(0,0,0,0.95)]">
-                              {liveCaptionSlice.words.map((word, idx) => (
-                                <span
-                                  key={`${idx}-${word}`}
-                                  className={
-                                    idx === liveCaptionSlice.activeWordIndex
-                                      ? 'text-amber-300'
-                                      : 'text-white'
-                                  }
-                                >
-                                  {idx > 0 ? ' ' : ''}
-                                  {word}
-                                </span>
-                              ))}
+                            <span className="px-2 py-0.5 text-xs font-extrabold tracking-wide leading-tight drop-shadow-[0_2px_2px_rgba(0,0,0,0.95)]">
+                              {(() => {
+                                let runningIdx = 0;
+                                return liveCaptionSlice.lines.map((lineWords, lineIdx) => (
+                                  <span key={`line-${lineIdx}`} className="block">
+                                    {lineWords.map((word, wIdx) => {
+                                      const flatIdx = runningIdx++;
+                                      return (
+                                        <span
+                                          key={`${flatIdx}-${word}`}
+                                          className={
+                                            flatIdx === liveCaptionSlice.activeWordIndex
+                                              ? 'text-amber-300'
+                                              : 'text-white'
+                                          }
+                                        >
+                                          {wIdx > 0 ? ' ' : ''}
+                                          {word}
+                                        </span>
+                                      );
+                                    })}
+                                  </span>
+                                ));
+                              })()}
                             </span>
                           ) : (
                             <span
                               className={
                                 draftCaptionStyle === 'center-highlight'
-                                  ? 'rounded bg-black/65 px-2.5 py-1 text-xs font-extrabold text-white tracking-wide shadow-sm'
+                                  ? 'rounded bg-black/65 px-2.5 py-1 text-xs font-extrabold text-white tracking-wide leading-tight shadow-sm'
                                   : draftCaptionStyle === 'minimal-clean'
-                                    ? 'px-2 py-0.5 text-[11px] font-semibold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]'
-                                    : 'px-2 py-0.5 text-sm font-extrabold text-white drop-shadow-[0_2px_2px_rgba(0,0,0,0.95)]'
+                                    ? 'px-2 py-0.5 text-[11px] font-semibold text-white leading-tight drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]'
+                                    : 'px-2 py-0.5 text-sm font-extrabold text-white leading-tight drop-shadow-[0_2px_2px_rgba(0,0,0,0.95)]'
                               }
                             >
-                              {liveCaptionSlice.words.join(' ')}
+                              {liveCaptionSlice.lines.map((lineWords, lineIdx) => (
+                                <span key={`line-${lineIdx}`} className="block">
+                                  {lineWords.join(' ')}
+                                </span>
+                              ))}
                             </span>
                           )}
                         </div>
@@ -3757,7 +3773,7 @@ export function ClipStudioView({
               <div className="flex items-center justify-between gap-3 border-t border-slate-800 bg-[#0E131D] px-5 py-4 flex-wrap">
                 <button
                   type="button"
-                  disabled={savingClip}
+                  disabled={savingClip || autoEditingActiveClip}
                   onClick={handleSaveClip}
                   className="rounded-md border border-slate-700 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
                 >
@@ -3778,7 +3794,7 @@ export function ClipStudioView({
 
                   <button
                     type="button"
-                    disabled={exportingClip}
+                    disabled={exportingClip || autoEditingActiveClip}
                     onClick={handleExportClip}
                     className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors whitespace-nowrap"
                   >
