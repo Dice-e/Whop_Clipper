@@ -266,7 +266,7 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
 
   after(() => {
     closeDb();
-    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+    fs.rmSync(TEST_ROOT, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   test('1.3 Readability chunking, orphan merging, line balancing, timing, and ASS escaping', () => {
@@ -782,7 +782,7 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
       [],
       `Failed export left temporary files behind: ${JSON.stringify(remainingFailTemps)}`
     );
-    fs.rmSync(dirCollisionPath, { recursive: true, force: true });
+    fs.rmSync(dirCollisionPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 
     // Item 18: Stale/empty WHOP_CLIPPER_FONTS_DIR must fall through to bundled Poppins ExtraBold
     const emptyFontsDir = path.join(TEST_ROOT, 'empty_fonts_dir');

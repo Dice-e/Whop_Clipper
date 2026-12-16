@@ -275,7 +275,7 @@ export async function suggestKeyMomentForClip(
     };
   } finally {
     try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });
     } catch {
       // ignore temp cleanup errors
     }

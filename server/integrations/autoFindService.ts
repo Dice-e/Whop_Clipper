@@ -1062,7 +1062,7 @@ async function runAutoFindPipeline(
           );
           framesB64 = frameFiles.map((fp) => fs.readFileSync(fp).toString('base64'));
         } finally {
-          fs.rmSync(candDir, { recursive: true, force: true });
+          fs.rmSync(candDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });
         }
 
         if (signal.aborted) throw new Error('Cancelled');
@@ -1177,7 +1177,7 @@ async function runAutoFindPipeline(
   } finally {
     job.finishedMs = Date.now();
     try {
-      fs.rmSync(tempRoot, { recursive: true, force: true });
+      fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });
     } catch {
       // ignore temp cleanup errors
     }

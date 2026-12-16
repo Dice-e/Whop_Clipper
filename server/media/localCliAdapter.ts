@@ -944,7 +944,7 @@ export async function renderCroppedFramingPreview(params: {
     };
   } finally {
     try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });
     } catch {
       // ignore cleanup error
     }
@@ -1443,6 +1443,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
 
       let mappedAudioSpec: string | null =
         trim && mediaInfo.audioStreamSpecifier ? '[aout]' : mediaInfo.audioStreamSpecifier;
+      let kmOutFps: number | null = null;
 
       if (!kmActive) {
         if (isSplitScreen) {
@@ -1528,13 +1529,13 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
           graphParts.push(`[vkm_s2]trim=start=${activeKmEnd.toFixed(3)},setpts=PTS-STARTPTS[vkm_p2]`);
         }
 
-        const outFps = Math.max(24, Math.min(60, Math.round(mediaInfo.fps ?? 30)));
+        kmOutFps = Math.max(24, Math.min(60, Math.round(mediaInfo.fps ?? 30)));
         if (vConcatInputs.length > 1) {
           graphParts.push(
-            `${vConcatInputs.join('')}concat=n=${vConcatInputs.length}:v=1:a=0,fps=${outFps}${postChain}[vbase]`
+            `${vConcatInputs.join('')}concat=n=${vConcatInputs.length}:v=1:a=0${postChain}[vbase]`
           );
         } else {
-          graphParts.push(`[vkm_p1]fps=${outFps}${postChain}[vbase]`);
+          graphParts.push(`[vkm_p1]null${postChain}[vbase]`);
         }
 
         if (kmSlowActive && mediaInfo.audioStreamSpecifier) {
@@ -1608,6 +1609,9 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         args.push('-map', mappedAudioSpec);
       }
 
+      if (kmOutFps !== null) {
+        args.push('-r', String(kmOutFps));
+      }
       args.push('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'fast', '-crf', '20');
       if (mappedAudioSpec) {
         args.push('-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-ac', '2');

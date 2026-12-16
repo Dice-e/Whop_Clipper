@@ -42,6 +42,11 @@ let dbInstance: DatabaseSync | null = null;
 export function closeDb(): void {
   if (dbInstance) {
     try {
+      dbInstance.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // ignore checkpoint error on shutdown
+    }
+    try {
       dbInstance.close();
     } catch {
       // ignore if already closed

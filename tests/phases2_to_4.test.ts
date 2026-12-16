@@ -181,7 +181,7 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
 
   after(() => {
     closeDb();
-    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+    fs.rmSync(TEST_ROOT, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   test('Phase 2: Default Whisper model is small, cache dir set, prompt honors videoType & jargon, real probabilities & clean errors', () => {
@@ -1059,6 +1059,7 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
       });
       assert.equal(legacyRes.status, 404);
     } finally {
+      server.closeAllConnections?.();
       await new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve()))
       );
@@ -1343,6 +1344,7 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
       assert.equal(keptRes.clip.zoomMode, 'slow-push');
     } finally {
       updateLocalSettings({ ollamaUrl: 'http://127.0.0.1:19999', ollamaModel: '' });
+      mockOllama.closeAllConnections?.();
       await new Promise<void>((resolve, reject) =>
         mockOllama.close((err) => (err ? reject(err) : resolve()))
       );
@@ -1672,6 +1674,11 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
     assert.equal(exec.log.ok, true);
     assert.equal(exec.mutated, true, 'auto_find_clips must report mutated: true');
     assert.ok(exec.startedJob?.jobId && exec.startedJob.videoId === vid.id, 'auto_find_clips must report startedJob');
+    for (let i = 0; i < 200; i++) {
+      const started = getAutoFindJob(exec.startedJob.jobId);
+      if (started && started.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
   });
 
   test('Items 4, 5, 12, 23 & 24: Over-24 valid scanning, zero-AI label, mock transcript safety, candidate edit clamping & snapping min boundaries', async () => {
@@ -2036,6 +2043,7 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
       assert.ok(zeroAiJob.notes.includes('AI scoring ran'), `Expected AI-ran zero note, got: ${zeroAiJob.notes}`);
     } finally {
       updateLocalSettings({ ollamaUrl: 'http://127.0.0.1:19999', ollamaModel: '' });
+      mockAiServer.closeAllConnections?.();
       await new Promise<void>((resolve, reject) => mockAiServer.close((err) => (err ? reject(err) : resolve())));
     }
 
@@ -2254,8 +2262,9 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
         .filter((f) => f.includes('item6_7_22_clip.export.json') && f.endsWith('.tmp'));
       assert.deepEqual(leftoverTmps, [], `Manifest save failure leaked temp files: ${JSON.stringify(leftoverTmps)}`);
     } finally {
+      httpServer.closeAllConnections?.();
       await new Promise<void>((resolve, reject) => httpServer.close((err) => (err ? reject(err) : resolve())));
-      fs.rmSync(targetManifestPath, { recursive: true, force: true });
+      fs.rmSync(targetManifestPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       fs.writeFileSync(targetManifestPath, savedManifestJson, 'utf8');
     }
   });
