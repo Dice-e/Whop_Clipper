@@ -132,9 +132,20 @@ export class MockTranscriberAdapter implements TranscriberAdapter {
   public readonly mode = 'mock' as const;
 
   async transcribeAndSuggestSegments(options: TranscribeOptions): Promise<TranscriptionPreviewResult> {
-    const maxDur = options.durationHintSeconds && options.durationHintSeconds > 10
-      ? options.durationHintSeconds
-      : 180;
+    if (!options.durationHintSeconds || options.durationHintSeconds <= 10) {
+      return {
+        adapter: 'mock',
+        deviceUsed: 'mock',
+        model: options.model,
+        language: 'en',
+        isMock: true,
+        segments: [],
+        notes:
+          'Mock mode (preview only): source duration is unknown, so no synthetic transcript timeline was invented. Connect faster-whisper locally for real speech segments.',
+      };
+    }
+
+    const maxDur = options.durationHintSeconds;
 
     const seg1Start = Math.min(Math.round(maxDur * 0.08 * 10) / 10, Math.max(0, maxDur - 28));
     const seg1End = Math.min(maxDur, Math.round((seg1Start + Math.min(32, maxDur * 0.35)) * 10) / 10);
@@ -158,24 +169,26 @@ export class MockTranscriberAdapter implements TranscriberAdapter {
     const t2 = 'Here is the exact three-step process we used to double viewer watch time without changing the camera setup.';
     const w2 = buildMockWords(t2, seg2Start, Math.max(seg2Start + 2, seg2End));
 
-    const segments = [
+    const segments: TranscriptionPreviewResult['segments'] = [
       {
         id: 'seg_mock_1',
         startSeconds: seg1Start,
         endSeconds: Math.max(seg1Start + 2, seg1End),
-        title: 'Opening Hook & Key Claim',
+        title: 'Opening Hook & Key Claim (Mock Preview)',
         transcript: t1,
         confidence: w1.meanProbability,
         words: w1.words,
+        isMock: true,
       },
       {
         id: 'seg_mock_2',
         startSeconds: seg2Start,
         endSeconds: Math.max(seg2Start + 2, seg2End),
-        title: 'Tactical Step-by-Step Breakdown',
+        title: 'Tactical Step-by-Step Breakdown (Mock Preview)',
         transcript: t2,
         confidence: w2.meanProbability,
         words: w2.words,
+        isMock: true,
       },
     ];
 
@@ -186,10 +199,11 @@ export class MockTranscriberAdapter implements TranscriberAdapter {
         id: 'seg_mock_3',
         startSeconds: seg3Start,
         endSeconds: seg3End,
-        title: 'Closing Takeaway & Callout',
+        title: 'Closing Takeaway & Callout (Mock Preview)',
         transcript: t3,
         confidence: w3.meanProbability,
         words: w3.words,
+        isMock: true,
       });
     }
 
@@ -198,8 +212,9 @@ export class MockTranscriberAdapter implements TranscriberAdapter {
       deviceUsed: 'mock',
       model: options.model,
       language: 'en',
+      isMock: true,
       segments,
-      notes: 'Preview sandbox active: simulated faster-whisper segment suggestions with word-level probabilities.',
+      notes: 'Mock transcript (preview only): simulated faster-whisper segment suggestions. Not usable for real plans, auto-edit, or export.',
     };
   }
 }

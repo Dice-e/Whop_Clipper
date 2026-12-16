@@ -522,6 +522,71 @@ function formatVisionRubric(videoType: ResolvedVideoType): string {
   }
 }
 
+export async function snapAndFilterAutoFindCandidates(params: {
+  baseCandidates: AutoFindCandidate[];
+  totalDuration: number;
+  segments: TranscriptSegmentSuggestion[];
+  minDurationSeconds: number;
+  maxDurationSeconds: number;
+  ffmpegPath?: string;
+  inputPath?: string;
+  signal?: AbortSignal;
+}): Promise<AutoFindCandidate[]> {
+  const sortedPool = [...params.baseCandidates].sort(
+    (a, b) => b.score - a.score || a.startSeconds - b.startSeconds
+  );
+  const unitsForSnap = buildSentenceUnits(params.segments);
+  const validCandidates: AutoFindCandidate[] = [];
+  const batchSize = 12;
+
+  for (let offset = 0; offset < sortedPool.length; offset += batchSize) {
+    if (params.signal?.aborted) throw new Error('Cancelled');
+    const batch = sortedPool.slice(offset, offset + batchSize);
+    const snappedBatch = await Promise.all(
+      batch.map(async (cand) => {
+        const snapped = await refineClipBoundaries({
+          startSeconds: cand.startSeconds,
+          endSeconds: cand.endSeconds,
+          sourceDuration: params.totalDuration,
+          segments: params.segments,
+          sentenceUnits: unitsForSnap,
+          ffmpegPath: params.ffmpegPath,
+          inputPath: params.inputPath,
+          minDurationSeconds: params.minDurationSeconds,
+          maxDurationSeconds: params.maxDurationSeconds,
+        });
+        return {
+          ...cand,
+          startSeconds: snapped.startSeconds,
+          endSeconds: snapped.endSeconds,
+          scoreIsEstimated: true,
+        };
+      })
+    );
+
+    for (const c of snappedBatch) {
+      const span = Math.round((c.endSeconds - c.startSeconds) * 100) / 100;
+      if (span >= params.minDurationSeconds && span <= params.maxDurationSeconds) {
+        validCandidates.push(c);
+      }
+    }
+
+    const nonOverlappingSoFar = selectNonOverlapping(
+      validCandidates,
+      10,
+      Math.max(1, params.totalDuration)
+    );
+    if (nonOverlappingSoFar.length >= 10) {
+      break;
+    }
+  }
+
+  if (validCandidates.length === 0) return [];
+  return selectNonOverlapping(validCandidates, 10, Math.max(1, params.totalDuration))
+    .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds)
+    .slice(0, 10);
+}
+
 async function runAutoFindPipeline(
   job: InternalAutoFindJob,
   video: SourceVideo,
@@ -545,15 +610,15 @@ async function runAutoFindPipeline(
     const mediaInfo = hasLocalFile
       ? await inspectLocalMediaFile(settings.ffmpegPath, resolvedInput)
       : {
-          fps: video.fps || 0,
-          durationSeconds: video.durationSeconds || lastSegEnd,
-          width: video.width || 0,
-          height: video.height || 0,
+          fps: video.fps,
+          durationSeconds: video.durationSeconds,
+          width: video.width,
+          height: video.height,
           isHdr: false,
           audioStreamSpecifier: hasLocalFile ? null : 'mock:0',
         };
 
-    const totalDuration = Math.max(0, mediaInfo.durationSeconds || video.durationSeconds || lastSegEnd);
+    const totalDuration = Math.max(0, mediaInfo.durationSeconds ?? video.durationSeconds ?? lastSegEnd);
 
     const ollamaStatus = await checkOllamaStatus();
     const modelUsed = ollamaStatus.online ? ollamaStatus.selectedModel : '';
@@ -564,6 +629,7 @@ async function runAutoFindPipeline(
     snapshot.modelUsed = modelUsed;
     snapshot.usedAi = Boolean(ollamaStatus.online && modelUsed);
     snapshot.usedVision = Boolean(hasVision && hasLocalFile);
+    let aiScoringRan = false;
 
     // Ensure we have whatever transcript exists or transcribe if needed for Auto/Talking/Other
     let currentVideo = video;
@@ -594,7 +660,7 @@ async function runAutoFindPipeline(
           audioOrVideoPath: resolvedInput || currentVideo.fileName,
           model: settings.whisperModel,
           preferredDevice: settings.whisperDevice,
-          durationHintSeconds: totalDuration,
+          durationHintSeconds: totalDuration > 0 ? totalDuration : undefined,
           terms: glossaryTerms,
           termsJargon,
           videoType: videoTypeRequested,
@@ -612,12 +678,32 @@ async function runAutoFindPipeline(
           currentVideo.id,
           cleanedSegments,
           tr.deviceUsed,
-          tr.adapter
+          tr.adapter,
+          undefined,
+          tr.isMock
         );
         if (saved) currentVideo = saved;
       } catch {
         // Silent/non-speech videos or missing whisper should not block Auto-Find Clips
       }
+    }
+
+    // Item 5: Refuse to generate real candidates from a mock transcript (preview only)
+    const hasMockTranscript =
+      Boolean(currentVideo.transcriptIsMock) ||
+      currentVideo.transcribedDevice.toLowerCase() === 'mock' ||
+      currentVideo.segments.some((s) => Boolean(s.isMock));
+    if (hasMockTranscript) {
+      snapshot.candidates = [];
+      snapshot.isPreviewOnly = true;
+      snapshot.usedAi = false;
+      snapshot.usedVision = false;
+      snapshot.status = 'completed';
+      snapshot.phase = 'Done';
+      snapshot.etaSeconds = 0;
+      snapshot.notes =
+        'Mock transcript (preview only): Auto-Find refuses to generate real clip candidates from simulated mock segments. Transcribe locally with faster-whisper first.';
+      return;
     }
 
     if (signal.aborted) throw new Error('Cancelled');
@@ -799,6 +885,7 @@ async function runAutoFindPipeline(
         let transcriptJsonError = false;
 
         if (ollamaStatus.online && modelUsed) {
+          aiScoringRan = true;
           const chunkSize = 10;
           for (let offset = 0; offset < allWindows.length; offset += chunkSize) {
             if (signal.aborted) throw new Error('Cancelled');
@@ -857,8 +944,17 @@ async function runAutoFindPipeline(
           };
         });
 
-        const selected = selectNonOverlapping(scoredWindows, 30, totalDuration);
-        baseCandidates = selected.map((w, idx) => ({
+        // Keep full ranked pool (spreading non-overlapping first, then preserving all scored windows)
+        // so valid lower-ranked windows survive if top candidates snap out of campaign bounds.
+        const selectedSpread = selectNonOverlapping(scoredWindows, 30, totalDuration);
+        const spreadSet = new Set(selectedSpread);
+        const orderedPool = [
+          ...selectedSpread,
+          ...scoredWindows
+            .filter((w) => !spreadSet.has(w))
+            .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds),
+        ];
+        baseCandidates = orderedPool.map((w, idx) => ({
           id: `cand_${idx + 1}`,
           title: buildCandidateTitle(w.text, `Clip ${idx + 1}`),
           startSeconds: w.startSeconds,
@@ -930,20 +1026,22 @@ async function runAutoFindPipeline(
 
     if (signal.aborted) throw new Error('Cancelled');
 
-    snapshot.total = baseCandidates.length;
-    snapshot.processed = 0;
-
     // Step 3: Score up to 30 candidates with 6 x 432px SDR frames via Ollama vision model
     const canRunVision = Boolean(ollamaStatus.online && modelUsed && hasVision && hasLocalFile);
+    const visionPoolCount = Math.min(30, baseCandidates.length);
+    snapshot.total = canRunVision ? visionPoolCount : baseCandidates.length;
+    snapshot.processed = 0;
+
     let visionSuccessCount = 0;
     let visionFailureCount = 0;
 
-    if (canRunVision && baseCandidates.length > 0) {
+    if (canRunVision && visionPoolCount > 0) {
+      aiScoringRan = true;
       const loopStart = Date.now();
-      for (let i = 0; i < baseCandidates.length; i++) {
+      for (let i = 0; i < visionPoolCount; i++) {
         if (signal.aborted) throw new Error('Cancelled');
         const cand = baseCandidates[i];
-        snapshot.phase = `Scoring candidate ${i + 1}/${baseCandidates.length} with ${modelUsed}...`;
+        snapshot.phase = `Scoring candidate ${i + 1}/${visionPoolCount} with ${modelUsed}...`;
 
         const candDir = path.join(tempRoot, `c_${i}`);
         const span = Math.max(1, cand.endSeconds - cand.startSeconds);
@@ -1022,47 +1120,18 @@ async function runAutoFindPipeline(
 
     if (signal.aborted) throw new Error('Cancelled');
 
-    // Refine boundaries of top candidates, then apply strict campaign length bounds (no below-min tolerance or fallback).
-    const minDurationRule = targetMinSeconds;
-
-    const poolToSnap = [...baseCandidates]
-      .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds)
-      .slice(0, 24);
-
-    const unitsForSnap = buildSentenceUnits(currentVideo.segments);
-    const snappedCandidates = await Promise.all(
-      poolToSnap.map(async (cand) => {
-        const snapped = await refineClipBoundaries({
-          startSeconds: cand.startSeconds,
-          endSeconds: cand.endSeconds,
-          sourceDuration: totalDuration,
-          segments: currentVideo.segments,
-          sentenceUnits: unitsForSnap,
-          ffmpegPath: hasLocalFile ? settings.ffmpegPath : undefined,
-          inputPath: hasLocalFile ? resolvedInput : undefined,
-          minDurationSeconds: minDurationRule,
-          maxDurationSeconds: targetMaxSeconds,
-        });
-        return {
-          ...cand,
-          startSeconds: snapped.startSeconds,
-          endSeconds: snapped.endSeconds,
-          scoreIsEstimated: true,
-        };
-      })
-    );
-
-    const validLengthCandidates = snappedCandidates.filter((c) => {
-      // Exact 2-decimal check avoids float noise while rejecting any candidate even 0.1s under min.
-      const span = Math.round((c.endSeconds - c.startSeconds) * 100) / 100;
-      return span >= minDurationRule && span <= targetMaxSeconds;
+    // Item 4: Snap & scan sorted candidates in batches without discarding valid lower-ranked moments
+    // when earlier top candidates snap invalid.
+    const top10 = await snapAndFilterAutoFindCandidates({
+      baseCandidates,
+      totalDuration,
+      segments: currentVideo.segments,
+      minDurationSeconds: targetMinSeconds,
+      maxDurationSeconds: targetMaxSeconds,
+      ffmpegPath: hasLocalFile ? settings.ffmpegPath : undefined,
+      inputPath: hasLocalFile ? resolvedInput : undefined,
+      signal,
     });
-    const top10 =
-      validLengthCandidates.length > 0
-        ? selectNonOverlapping(validLengthCandidates, 10, totalDuration)
-            .sort((a, b) => b.score - a.score || a.startSeconds - b.startSeconds)
-            .slice(0, 10)
-        : [];
 
     snapshot.candidates = top10;
     snapshot.status = 'completed';
@@ -1070,9 +1139,11 @@ async function runAutoFindPipeline(
     snapshot.etaSeconds = 0;
 
     if (top10.length === 0) {
-      snapshot.usedAi = false;
-      snapshot.usedVision = false;
-      snapshot.notes = `No moments met the campaign length of ${targetMinSeconds}-${targetMaxSeconds}s. Try lowering the minimum or pick moments manually.`;
+      snapshot.usedAi = aiScoringRan;
+      snapshot.usedVision = visionSuccessCount > 0;
+      snapshot.notes = aiScoringRan
+        ? `AI scoring ran (${modelUsed}), but no moments met the campaign length of ${targetMinSeconds}-${targetMaxSeconds}s. Try lowering the minimum or pick moments manually.`
+        : `No moments met the campaign length of ${targetMinSeconds}-${targetMaxSeconds}s. Try lowering the minimum or pick moments manually.`;
     } else if (!ollamaStatus.online || !modelUsed) {
       snapshot.usedAi = false;
       snapshot.usedVision = false;
@@ -1084,11 +1155,11 @@ async function runAutoFindPipeline(
       snapshot.usedVision = false;
       snapshot.notes = `Preview mode (no local video file on disk). Ranked top ${top10.length} without vision frames.`;
     } else if (visionSuccessCount === 0 && visionFailureCount > 0) {
-      snapshot.notes = `Ollama vision returned invalid JSON or failed (${visionFailureCount}/${baseCandidates.length}). Kept loudness and transcript ranking.`;
+      snapshot.notes = `Ollama vision returned invalid JSON or failed (${visionFailureCount}/${visionPoolCount}). Kept loudness and transcript ranking.`;
     } else if (visionFailureCount > 0) {
-      snapshot.notes = `Scored ${visionSuccessCount}/${baseCandidates.length} candidates with ${modelUsed} vision (${visionFailureCount} fell back to loudness/transcript). Showing top ${top10.length}.`;
+      snapshot.notes = `Scored ${visionSuccessCount}/${visionPoolCount} candidates with ${modelUsed} vision (${visionFailureCount} fell back to loudness/transcript). Showing top ${top10.length}.`;
     } else {
-      snapshot.notes = `Scored ${baseCandidates.length} non-overlapping candidates with ${modelUsed} vision (${resolvedType}). Showing top ${top10.length}.`;
+      snapshot.notes = `Scored ${visionPoolCount} non-overlapping candidates with ${modelUsed} vision (${resolvedType}). Showing top ${top10.length}.`;
     }
   } catch (err) {
     if (signal.aborted || (err instanceof Error && err.message === 'Cancelled')) {

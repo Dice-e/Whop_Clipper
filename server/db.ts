@@ -50,12 +50,22 @@ export function closeDb(): void {
   }
 }
 
-function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  const exists = columns.some((c) => c.name === column);
-  if (!exists) {
+  return columns.some((c) => c.name === column);
+}
+
+function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+  if (!hasColumn(db, table, column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
+}
+
+function toPositiveOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num;
 }
 
 export function getDb(): DatabaseSync {
@@ -109,12 +119,13 @@ export function getDb(): DatabaseSync {
       campaign_id TEXT,
       file_name TEXT NOT NULL,
       file_path TEXT NOT NULL DEFAULT '',
-      duration_seconds REAL NOT NULL DEFAULT 0,
-      width INTEGER NOT NULL DEFAULT 0,
-      height INTEGER NOT NULL DEFAULT 0,
-      fps REAL NOT NULL DEFAULT 30,
+      duration_seconds REAL,
+      width INTEGER,
+      height INTEGER,
+      fps REAL,
       transcript_json TEXT NOT NULL DEFAULT '[]',
       transcribed_device TEXT NOT NULL DEFAULT '',
+      transcript_is_mock INTEGER NOT NULL DEFAULT 0,
       terms_jargon TEXT NOT NULL DEFAULT '',
       adapter_mode TEXT NOT NULL DEFAULT 'mock',
       created_at TEXT NOT NULL,
@@ -129,7 +140,7 @@ export function getDb(): DatabaseSync {
       status TEXT NOT NULL CHECK (status IN ('in_progress', 'ready', 'posted')),
       source_file_name TEXT NOT NULL DEFAULT '',
       source_file_path TEXT NOT NULL DEFAULT '',
-      source_duration REAL NOT NULL DEFAULT 0,
+      source_duration REAL,
       start_seconds REAL NOT NULL DEFAULT 0,
       end_seconds REAL NOT NULL DEFAULT 30,
       transcript_text TEXT NOT NULL DEFAULT '',
@@ -137,6 +148,7 @@ export function getDb(): DatabaseSync {
       captions_enabled INTEGER NOT NULL DEFAULT 1,
       crop_focus TEXT NOT NULL DEFAULT 'center',
       crop_focus_x REAL NOT NULL DEFAULT 0.5,
+      crop_focus_version INTEGER NOT NULL DEFAULT 0,
       trim_silence INTEGER NOT NULL DEFAULT 0,
       hook_text TEXT NOT NULL DEFAULT '',
       post_caption TEXT NOT NULL DEFAULT '',
@@ -206,11 +218,15 @@ export function getDb(): DatabaseSync {
     );
   `);
 
+  // Capture column presence BEFORE ensureColumn so migrations know which historical schema shape is upgrading.
+  const hadCropFocusXColumn = hasColumn(db, 'clips', 'crop_focus_x');
+  const hadCropFocusVersionColumn = hasColumn(db, 'clips', 'crop_focus_version');
+
   // Idempotent column migrations for existing Stage 1/2/3 databases
   ensureColumn(db, 'clips', 'source_video_id', 'TEXT');
   ensureColumn(db, 'clips', 'source_file_name', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'clips', 'source_file_path', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(db, 'clips', 'source_duration', 'REAL NOT NULL DEFAULT 0');
+  ensureColumn(db, 'clips', 'source_duration', 'REAL');
   ensureColumn(db, 'clips', 'start_seconds', 'REAL NOT NULL DEFAULT 0');
   ensureColumn(db, 'clips', 'end_seconds', 'REAL NOT NULL DEFAULT 30');
   ensureColumn(db, 'clips', 'transcript_text', "TEXT NOT NULL DEFAULT ''");
@@ -240,11 +256,14 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'submissions', 'posted_date', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'submissions', 'notes', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'submissions', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'campaigns', 'source_footage_link', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'campaigns', 'required_overlay_text', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'campaigns', 'terms_jargon', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'campaigns', 'corrections_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'source_videos', 'terms_jargon', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'source_videos', 'transcript_is_mock', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'clips', 'crop_focus_x', 'REAL NOT NULL DEFAULT 0.5');
+  ensureColumn(db, 'clips', 'crop_focus_version', 'INTEGER NOT NULL DEFAULT 0');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -253,8 +272,16 @@ export function getDb(): DatabaseSync {
     );
   `);
 
-  // One-time backfill for legacy left/right clips that predate continuous crop_focus_x.
-  // Gated in schema_migrations so subsequent restarts never re-rewrite clips centered with the slider.
+  /**
+   * Crop framing upgrade rule (one-time, guarded by schema_migrations + crop_focus_version + pre-column check):
+   * - Truly pre-crop_focus_x databases (!hadCropFocusXColumn) never ran slider-aware code;
+   *   their left/right rows received SQLite DEFAULT 0.5 on column add, so backfill left->0.0 and right->1.0
+   *   only on rows with crop_focus_version = 0.
+   * - Databases upgrading from the previous every-startup-backfill or slider-aware schemas
+   *   already had the crop_focus_x column (hadCropFocusXColumn = true); any ('left'|'right', 0.5) row
+   *   there was already past legacy migration and must NOT be flipped back to 0.0/1.0.
+   * - Stamp crop_focus_version = 1 on all existing rows so future upgrades never touch them again.
+   */
   const cropBackfillMigrationId = '20261215_backfill_crop_focus_x';
   const hasCropBackfill = db
     .prepare('SELECT 1 FROM schema_migrations WHERE id = ?')
@@ -262,18 +289,257 @@ export function getDb(): DatabaseSync {
   if (!hasCropBackfill) {
     db.exec('BEGIN');
     try {
-      db.exec(`
-        UPDATE clips
-        SET crop_focus_x = CASE crop_focus
-          WHEN 'left' THEN 0.0
-          WHEN 'right' THEN 1.0
-          ELSE crop_focus_x
-        END
-        WHERE crop_focus IN ('left', 'right')
-          AND ABS(crop_focus_x - 0.5) < 0.0001;
-      `);
+      if (!hadCropFocusXColumn) {
+        db.exec(`
+          UPDATE clips
+          SET crop_focus_x = CASE crop_focus
+            WHEN 'left' THEN 0.0
+            WHEN 'right' THEN 1.0
+            ELSE crop_focus_x
+          END,
+          crop_focus_version = 1
+          WHERE crop_focus_version = 0
+            AND crop_focus IN ('left', 'right')
+            AND ABS(crop_focus_x - 0.5) < 0.0001;
+        `);
+      }
+      db.exec('UPDATE clips SET crop_focus_version = 1 WHERE crop_focus_version = 0;');
       db.prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)').run(
         cropBackfillMigrationId,
+        new Date().toISOString()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  const cropV2MigrationId = '20261215_crop_focus_v2';
+  const hasCropV2 = db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(cropV2MigrationId);
+  if (!hasCropV2) {
+    db.exec('BEGIN');
+    try {
+      if (!hadCropFocusVersionColumn) {
+        db.exec('UPDATE clips SET crop_focus_version = 1 WHERE crop_focus_version = 0;');
+      }
+      db.prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)').run(
+        cropV2MigrationId,
+        new Date().toISOString()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  // Upgrade pre-nullable SQLite tables where duration/resolution/fps had NOT NULL constraints.
+  const ensureNullableColumnRebuild = () => {
+    const sourceInfo = db.prepare('PRAGMA table_info(source_videos)').all() as Array<{
+      name: string;
+      notnull: number;
+    }>;
+    const needsSourceRebuild = sourceInfo.some(
+      (col) =>
+        ['duration_seconds', 'width', 'height', 'fps'].includes(col.name) && col.notnull === 1
+    );
+
+    const clipInfo = db.prepare('PRAGMA table_info(clips)').all() as Array<{
+      name: string;
+      notnull: number;
+    }>;
+    const needsClipsRebuild = clipInfo.some(
+      (col) => col.name === 'source_duration' && col.notnull === 1
+    );
+
+    if (!needsSourceRebuild && !needsClipsRebuild) return;
+
+    db.exec('PRAGMA foreign_keys = OFF;');
+    db.exec('BEGIN;');
+    try {
+      if (needsSourceRebuild) {
+        const targetSourceCols = [
+          'id',
+          'campaign_id',
+          'file_name',
+          'file_path',
+          'duration_seconds',
+          'width',
+          'height',
+          'fps',
+          'transcript_json',
+          'transcribed_device',
+          'transcript_is_mock',
+          'terms_jargon',
+          'adapter_mode',
+          'created_at',
+        ];
+        const existingSourceColSet = new Set(sourceInfo.map((c) => c.name));
+        const copySourceCols = targetSourceCols.filter((c) => existingSourceColSet.has(c));
+        const copySourceList = copySourceCols.join(', ');
+        db.exec(`
+          CREATE TABLE source_videos__nullable_mig (
+            id TEXT PRIMARY KEY,
+            campaign_id TEXT,
+            file_name TEXT NOT NULL,
+            file_path TEXT NOT NULL DEFAULT '',
+            duration_seconds REAL,
+            width INTEGER,
+            height INTEGER,
+            fps REAL,
+            transcript_json TEXT NOT NULL DEFAULT '[]',
+            transcribed_device TEXT NOT NULL DEFAULT '',
+            transcript_is_mock INTEGER NOT NULL DEFAULT 0,
+            terms_jargon TEXT NOT NULL DEFAULT '',
+            adapter_mode TEXT NOT NULL DEFAULT 'mock',
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE SET NULL
+          );
+          INSERT INTO source_videos__nullable_mig (${copySourceList})
+          SELECT ${copySourceList}
+          FROM source_videos;
+          DROP TABLE source_videos;
+          ALTER TABLE source_videos__nullable_mig RENAME TO source_videos;
+        `);
+      }
+
+      if (needsClipsRebuild) {
+        const targetClipCols = [
+          'id',
+          'campaign_id',
+          'source_video_id',
+          'title',
+          'status',
+          'source_file_name',
+          'source_file_path',
+          'source_duration',
+          'start_seconds',
+          'end_seconds',
+          'transcript_text',
+          'caption_style',
+          'captions_enabled',
+          'crop_focus',
+          'crop_focus_x',
+          'crop_focus_version',
+          'trim_silence',
+          'hook_text',
+          'post_caption',
+          'zoom_mode',
+          'layout_mode',
+          'overlay_asset_path',
+          'key_moment_start',
+          'key_moment_end',
+          'key_moment_slow_mo',
+          'key_moment_zoom',
+          'zoom_center_x',
+          'zoom_center_y',
+          'loudness_normalize',
+          'output_file_path',
+          'adapter_mode',
+          'export_notes',
+          'created_at',
+          'updated_at',
+        ];
+        const existingClipColSet = new Set(clipInfo.map((c) => c.name));
+        const copyClipCols = targetClipCols.filter((c) => existingClipColSet.has(c));
+        const copyClipList = copyClipCols.join(', ');
+        db.exec(`
+          CREATE TABLE clips__nullable_mig (
+            id TEXT PRIMARY KEY,
+            campaign_id TEXT NOT NULL,
+            source_video_id TEXT,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('in_progress', 'ready', 'posted')),
+            source_file_name TEXT NOT NULL DEFAULT '',
+            source_file_path TEXT NOT NULL DEFAULT '',
+            source_duration REAL,
+            start_seconds REAL NOT NULL DEFAULT 0,
+            end_seconds REAL NOT NULL DEFAULT 30,
+            transcript_text TEXT NOT NULL DEFAULT '',
+            caption_style TEXT NOT NULL DEFAULT 'bold-bottom',
+            captions_enabled INTEGER NOT NULL DEFAULT 1,
+            crop_focus TEXT NOT NULL DEFAULT 'center',
+            crop_focus_x REAL NOT NULL DEFAULT 0.5,
+            crop_focus_version INTEGER NOT NULL DEFAULT 0,
+            trim_silence INTEGER NOT NULL DEFAULT 0,
+            hook_text TEXT NOT NULL DEFAULT '',
+            post_caption TEXT NOT NULL DEFAULT '',
+            zoom_mode TEXT NOT NULL DEFAULT 'none',
+            layout_mode TEXT NOT NULL DEFAULT 'single',
+            overlay_asset_path TEXT NOT NULL DEFAULT '',
+            key_moment_start REAL,
+            key_moment_end REAL,
+            key_moment_slow_mo REAL NOT NULL DEFAULT 1,
+            key_moment_zoom INTEGER NOT NULL DEFAULT 0,
+            zoom_center_x REAL NOT NULL DEFAULT 0.5,
+            zoom_center_y REAL NOT NULL DEFAULT 0.5,
+            loudness_normalize INTEGER NOT NULL DEFAULT 1,
+            output_file_path TEXT NOT NULL DEFAULT '',
+            adapter_mode TEXT NOT NULL DEFAULT 'mock',
+            export_notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (campaign_id) REFERENCES campaigns(id) ON DELETE CASCADE,
+            FOREIGN KEY (source_video_id) REFERENCES source_videos(id) ON DELETE SET NULL
+          );
+          INSERT INTO clips__nullable_mig (${copyClipList})
+          SELECT ${copyClipList}
+          FROM clips;
+          DROP TABLE clips;
+          ALTER TABLE clips__nullable_mig RENAME TO clips;
+        `);
+      }
+
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  };
+  ensureNullableColumnRebuild();
+
+  // Convert legacy 0 sentinels for unknown media metadata into SQL NULL (leave valid positive fps/dimensions intact).
+  const nullSentinelsMigrationId = '20261215_null_unknown_media_sentinels';
+  if (!db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(nullSentinelsMigrationId)) {
+    db.exec('BEGIN');
+    try {
+      db.exec(`
+        UPDATE source_videos SET duration_seconds = NULL WHERE duration_seconds IS NOT NULL AND duration_seconds <= 0;
+        UPDATE source_videos SET width = NULL WHERE width IS NOT NULL AND width <= 0;
+        UPDATE source_videos SET height = NULL WHERE height IS NOT NULL AND height <= 0;
+        UPDATE source_videos SET fps = NULL WHERE fps IS NOT NULL AND fps <= 0;
+        UPDATE clips SET source_duration = NULL WHERE source_duration IS NOT NULL AND source_duration <= 0;
+      `);
+      db.prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)').run(
+        nullSentinelsMigrationId,
+        new Date().toISOString()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  // Backfill transcript_is_mock for existing mock-transcribed rows.
+  const mockTranscriptMigrationId = '20261215_flag_mock_transcripts';
+  if (!db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(mockTranscriptMigrationId)) {
+    db.exec('BEGIN');
+    try {
+      db.exec(`
+        UPDATE source_videos
+        SET transcript_is_mock = 1
+        WHERE transcript_json != '[]'
+          AND (
+            LOWER(transcribed_device) = 'mock'
+            OR (transcribed_device = '' AND adapter_mode = 'mock')
+          );
+      `);
+      db.prepare('INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)').run(
+        mockTranscriptMigrationId,
         new Date().toISOString()
       );
       db.exec('COMMIT');
@@ -940,12 +1206,13 @@ interface RawSourceVideoRow {
   campaign_id: string | null;
   file_name: string;
   file_path: string;
-  duration_seconds: number;
-  width: number;
-  height: number;
-  fps: number;
+  duration_seconds: number | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
   transcript_json: string;
   transcribed_device: string;
+  transcript_is_mock?: number;
   terms_jargon?: string;
   adapter_mode: 'mock' | 'local';
   created_at: string;
@@ -959,17 +1226,22 @@ function mapSourceVideoRow(row: RawSourceVideoRow): SourceVideo {
   } catch {
     segments = [];
   }
+  const transcriptIsMock =
+    Boolean(row.transcript_is_mock === 1) ||
+    row.transcribed_device.toLowerCase() === 'mock' ||
+    segments.some((s) => Boolean(s?.isMock));
   return {
     id: row.id,
     campaignId: row.campaign_id,
     fileName: row.file_name,
     filePath: row.file_path,
-    durationSeconds: Number(row.duration_seconds),
-    width: Number(row.width),
-    height: Number(row.height),
-    fps: Number(row.fps),
+    durationSeconds: toPositiveOrNull(row.duration_seconds),
+    width: toPositiveOrNull(row.width),
+    height: toPositiveOrNull(row.height),
+    fps: toPositiveOrNull(row.fps),
     segments,
     transcribedDevice: row.transcribed_device,
+    transcriptIsMock,
     termsJargon: row.terms_jargon ?? '',
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     createdAt: row.created_at,
@@ -996,10 +1268,10 @@ export function createSourceVideo(input: {
   campaignId: string | null;
   fileName: string;
   filePath: string;
-  durationSeconds: number;
-  width: number;
-  height: number;
-  fps: number;
+  durationSeconds: number | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
   termsJargon?: string;
   adapterMode: 'mock' | 'local';
 }): SourceVideo {
@@ -1010,17 +1282,17 @@ export function createSourceVideo(input: {
   db.prepare(`
     INSERT INTO source_videos (
       id, campaign_id, file_name, file_path, duration_seconds, width, height, fps,
-      transcript_json, transcribed_device, terms_jargon, adapter_mode, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', '', ?, ?, ?)
+      transcript_json, transcribed_device, transcript_is_mock, terms_jargon, adapter_mode, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', '', 0, ?, ?, ?)
   `).run(
     id,
     input.campaignId,
     input.fileName,
     input.filePath,
-    input.durationSeconds,
-    input.width,
-    input.height,
-    input.fps,
+    toPositiveOrNull(input.durationSeconds),
+    toPositiveOrNull(input.width),
+    toPositiveOrNull(input.height),
+    toPositiveOrNull(input.fps),
     (input.termsJargon ?? '').trim().slice(0, 600),
     input.adapterMode,
     now
@@ -1036,25 +1308,37 @@ export function saveSourceVideoTranscript(
   segments: TranscriptSegmentSuggestion[],
   deviceUsed: string,
   adapterMode: 'mock' | 'local',
-  termsJargon?: string
+  termsJargon?: string,
+  isMock?: boolean
 ): SourceVideo | null {
   const db = getDb();
+  const mockFlag =
+    isMock !== undefined
+      ? isMock
+      : deviceUsed.toLowerCase() === 'mock' || segments.some((s) => Boolean(s?.isMock));
   const res =
     termsJargon !== undefined
       ? db
           .prepare(`
             UPDATE source_videos
-            SET transcript_json = ?, transcribed_device = ?, adapter_mode = ?, terms_jargon = ?
+            SET transcript_json = ?, transcribed_device = ?, transcript_is_mock = ?, adapter_mode = ?, terms_jargon = ?
             WHERE id = ?
           `)
-          .run(JSON.stringify(segments), deviceUsed, adapterMode, termsJargon.trim().slice(0, 600), id)
+          .run(
+            JSON.stringify(segments),
+            deviceUsed,
+            mockFlag ? 1 : 0,
+            adapterMode,
+            termsJargon.trim().slice(0, 600),
+            id
+          )
       : db
           .prepare(`
             UPDATE source_videos
-            SET transcript_json = ?, transcribed_device = ?, adapter_mode = ?
+            SET transcript_json = ?, transcribed_device = ?, transcript_is_mock = ?, adapter_mode = ?
             WHERE id = ?
           `)
-          .run(JSON.stringify(segments), deviceUsed, adapterMode, id);
+          .run(JSON.stringify(segments), deviceUsed, mockFlag ? 1 : 0, adapterMode, id);
   if (res.changes === 0) return null;
   return getSourceVideoById(id);
 }
@@ -1083,7 +1367,7 @@ interface RawClipRow {
   status: ClipStatus;
   source_file_name: string;
   source_file_path: string;
-  source_duration: number;
+  source_duration: number | null;
   start_seconds: number;
   end_seconds: number;
   transcript_text: string;
@@ -1091,6 +1375,7 @@ interface RawClipRow {
   captions_enabled: number;
   crop_focus: CropFocus;
   crop_focus_x?: number;
+  crop_focus_version?: number;
   trim_silence: number;
   hook_text: string;
   post_caption: string;
@@ -1172,7 +1457,7 @@ export function listClips(campaignId?: string): Clip[] {
       status: row.status,
       sourceFileName: row.source_file_name,
       sourceFilePath: row.source_file_path,
-      sourceDuration: Number(row.source_duration),
+      sourceDuration: toPositiveOrNull(row.source_duration),
       startSeconds: Number(row.start_seconds),
       endSeconds: Number(row.end_seconds),
       transcriptText: row.transcript_text,
@@ -1230,7 +1515,7 @@ export function getClipById(id: string): Clip | null {
     status: row.status,
     sourceFileName: row.source_file_name,
     sourceFilePath: row.source_file_path,
-    sourceDuration: Number(row.source_duration),
+    sourceDuration: toPositiveOrNull(row.source_duration),
     startSeconds: Number(row.start_seconds),
     endSeconds: Number(row.end_seconds),
     transcriptText: row.transcript_text,
@@ -1302,11 +1587,11 @@ export function createClip(input: ClipCreateInput): Clip {
       id, campaign_id, source_video_id, title, status,
       source_file_name, source_file_path, source_duration,
       start_seconds, end_seconds, transcript_text,
-      caption_style, captions_enabled, crop_focus, crop_focus_x, trim_silence,
+      caption_style, captions_enabled, crop_focus, crop_focus_x, crop_focus_version, trim_silence,
       hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path,
       key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y,
       loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
+    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
   `).run(
     id,
     input.campaignId,
@@ -1314,7 +1599,7 @@ export function createClip(input: ClipCreateInput): Clip {
     input.title.trim().slice(0, 140),
     input.sourceFileName.trim(),
     input.sourceFilePath.trim(),
-    Math.max(0, Number(input.sourceDuration) || 0),
+    toPositiveOrNull(input.sourceDuration),
     Math.round(start * 100) / 100,
     Math.round(end * 100) / 100,
     input.transcriptText.trim(),
@@ -1423,6 +1708,7 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
         captions_enabled = ?,
         crop_focus = ?,
         crop_focus_x = ?,
+        crop_focus_version = 1,
         trim_silence = ?,
         hook_text = ?,
         post_caption = ?,
@@ -2269,35 +2555,64 @@ export function restoreWorkspaceBackup(raw: unknown): {
     }
 
     const insVideo = db.prepare(`
-      INSERT INTO source_videos (id, campaign_id, file_name, file_path, duration_seconds, width, height, fps, transcript_json, transcribed_device, terms_jargon, adapter_mode, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO source_videos (id, campaign_id, file_name, file_path, duration_seconds, width, height, fps, transcript_json, transcribed_device, transcript_is_mock, terms_jargon, adapter_mode, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.source_videos) {
+      const transcribedDevice = String(r.transcribed_device ?? '');
+      const adapterMode = String(r.adapter_mode ?? 'mock');
+      const transcriptJson = String(r.transcript_json ?? '[]');
+      const isMockTranscript =
+        r.transcript_is_mock !== undefined && r.transcript_is_mock !== null
+          ? Number(r.transcript_is_mock) ? 1 : 0
+          : transcriptJson !== '[]' &&
+              (transcribedDevice.toLowerCase() === 'mock' ||
+                (transcribedDevice === '' && adapterMode === 'mock'))
+            ? 1
+            : 0;
       insVideo.run(
         String(r.id),
         r.campaign_id ? String(r.campaign_id) : null,
         String(r.file_name),
         String(r.file_path ?? ''),
-        Number(r.duration_seconds ?? 0),
-        Number(r.width ?? 0),
-        Number(r.height ?? 0),
-        Number(r.fps ?? 30),
-        String(r.transcript_json ?? '[]'),
-        String(r.transcribed_device ?? ''),
+        toPositiveOrNull(r.duration_seconds),
+        toPositiveOrNull(r.width),
+        toPositiveOrNull(r.height),
+        toPositiveOrNull(r.fps),
+        transcriptJson,
+        transcribedDevice,
+        isMockTranscript,
         String(r.terms_jargon ?? ''),
-        String(r.adapter_mode ?? 'mock'),
+        adapterMode,
         String(r.created_at ?? new Date().toISOString())
       );
     }
 
     const insClip = db.prepare(`
-      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, crop_focus_x, trim_silence, hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path, key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y, loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, crop_focus_x, crop_focus_version, trim_silence, hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path, key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y, loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.clips) {
       const rawCropFocus = (r.crop_focus === 'left' || r.crop_focus === 'right' ? r.crop_focus : 'center') as CropFocus;
-      const rawCropX = r.crop_focus_x !== undefined && r.crop_focus_x !== null ? Number(r.crop_focus_x) : undefined;
-      const restoredCrop = resolveCropFocusPair(rawCropFocus, rawCropX);
+      const hasNumericCropX =
+        r.crop_focus_x !== undefined &&
+        r.crop_focus_x !== null &&
+        r.crop_focus_x !== '' &&
+        Number.isFinite(Number(r.crop_focus_x));
+      const parsedCropX = hasNumericCropX ? Number(r.crop_focus_x) : undefined;
+      // Restore rule:
+      // - Legacy backups omit crop_focus_x OR hold default 0.5 paired with a 'left'/'right' label.
+      //   Map label -> x (left=0, center=0.5, right=1).
+      // - New backups with explicit slider coordinates (including 'center' at 0.5, or left/right at 0.22/0.78)
+      //   preserve that exact numeric crop_focus_x value.
+      const isLegacyLeftRightAtHalf =
+        parsedCropX !== undefined &&
+        Math.abs(parsedCropX - 0.5) < 0.0001 &&
+        (rawCropFocus === 'left' || rawCropFocus === 'right');
+      const restoredCrop = resolveCropFocusPair(
+        rawCropFocus,
+        isLegacyLeftRightAtHalf ? undefined : parsedCropX
+      );
       insClip.run(
         String(r.id),
         String(r.campaign_id),
@@ -2306,7 +2621,7 @@ export function restoreWorkspaceBackup(raw: unknown): {
         String(r.status ?? 'in_progress'),
         String(r.source_file_name ?? ''),
         String(r.source_file_path ?? ''),
-        Number(r.source_duration ?? 0),
+        toPositiveOrNull(r.source_duration),
         Number(r.start_seconds ?? 0),
         Number(r.end_seconds ?? 30),
         String(r.transcript_text ?? ''),

@@ -359,7 +359,7 @@ export async function executeAssistantAction(
         title: title.slice(0, 140),
         sourceFileName: matchingVideo?.fileName ?? 'pending_source_video.mp4',
         sourceFilePath: matchingVideo?.filePath ?? '',
-        sourceDuration: matchingVideo?.durationSeconds ?? Math.max(60, end + 15),
+        sourceDuration: matchingVideo?.durationSeconds ?? null,
         startSeconds: start,
         endSeconds: end,
         transcriptText: '',

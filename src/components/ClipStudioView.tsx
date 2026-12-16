@@ -58,6 +58,7 @@ import {
   updateSourceVideoTermsApi,
 } from '../api/client';
 import { getActiveCaptionSlice } from '../shared/captions';
+import { clampCandidateEditWindow, parseCampaignLengthBounds } from '../shared/clipRules';
 import type {
   AutoFindCandidate,
   AutoFindJobStatus,
@@ -656,31 +657,33 @@ export function ClipStudioView({
   function updateCandidateEdit(
     cand: AutoFindCandidate,
     patch: { title?: string; startSeconds?: number; endSeconds?: number },
-    sourceDuration: number
+    sourceDuration: number | null,
+    campaignId?: string | null
   ) {
+    const resolvedCampaignId = campaignId || selectedCampaignId || activeVideo?.campaignId || campaigns[0]?.id;
+    const targetCampaign = campaigns.find((c) => c.id === resolvedCampaignId);
+    const { maxSeconds: campaignMaxSeconds } = parseCampaignLengthBounds(
+      (targetCampaign?.rules ?? []).map((r) => r.ruleText)
+    );
     setCandidateEditsById((prev) => {
       const cur = prev[cand.id] || {};
-      const upperStartBound =
-        sourceDuration > 0 ? Math.max(1, sourceDuration - 1) : Math.max(cand.endSeconds - 1, 600);
-      const nextStart =
-        patch.startSeconds !== undefined
-          ? Math.max(0, Math.min(upperStartBound, Math.round(patch.startSeconds * 10) / 10))
-          : cur.startSeconds ?? cand.startSeconds;
-      const rawEnd =
-        patch.endSeconds !== undefined
-          ? patch.endSeconds
-          : cur.endSeconds ?? cand.endSeconds;
-      const nextEnd = Math.min(
-        Math.max(sourceDuration || 600, nextStart + 1),
-        Math.max(nextStart + 1, Math.round(rawEnd * 10) / 10)
-      );
+      const currentStart = cur.startSeconds ?? cand.startSeconds;
+      const currentEnd = cur.endSeconds ?? cand.endSeconds;
+      const clamped = clampCandidateEditWindow({
+        currentStart,
+        currentEnd,
+        patchStart: patch.startSeconds,
+        patchEnd: patch.endSeconds,
+        sourceDuration,
+        campaignMaxSeconds,
+      });
       return {
         ...prev,
         [cand.id]: {
           ...cur,
           ...(patch.title !== undefined ? { title: patch.title } : {}),
-          startSeconds: nextStart,
-          endSeconds: nextEnd,
+          startSeconds: clamped.startSeconds,
+          endSeconds: clamped.endSeconds,
         },
       };
     });
@@ -700,7 +703,8 @@ export function ClipStudioView({
       updateCandidateEdit(
         rawCand,
         { startSeconds: snapped.startSeconds, endSeconds: snapped.endSeconds },
-        video.durationSeconds
+        video.durationSeconds,
+        video.campaignId
       );
       setNotice(
         snapped.notes.length > 0
@@ -1756,9 +1760,16 @@ export function ClipStudioView({
                         <div className="min-w-0">
                           <div className="text-sm font-medium text-slate-100 truncate">{vid.fileName}</div>
                           <div className="mt-0.5 text-xs text-slate-500 font-mono-tabular">
-                            {vid.durationSeconds > 0 ? formatTime(vid.durationSeconds) : 'Unknown duration'} ·{' '}
-                            {vid.width > 0 && vid.height > 0 ? `${vid.width}x${vid.height}` : 'Unknown res'}
-                            {vid.adapterMode === 'mock' ? ' · Preview estimate' : ''}
+                            {vid.durationSeconds !== null && vid.durationSeconds > 0
+                              ? formatTime(vid.durationSeconds)
+                              : 'Unknown duration'}{' '}
+                            ·{' '}
+                            {vid.width !== null && vid.width > 0 && vid.height !== null && vid.height > 0
+                              ? `${vid.width}x${vid.height}`
+                              : 'Unknown res'}
+                            {vid.fps !== null && vid.fps > 0 ? ` · ${vid.fps} fps` : ' · unknown fps'}
+                            {vid.transcriptIsMock ? ' · Mock transcript (preview only)' : ''}
+                            {!vid.transcriptIsMock && vid.adapterMode === 'mock' ? ' · Preview mode' : ''}
                           </div>
                         </div>
                         <button
@@ -1859,23 +1870,56 @@ export function ClipStudioView({
             {/* Top 10 Auto-Find Candidates — Editable Clip Plan Approval */}
             {activeVideo &&
               autoFindResultsByVideo[activeVideo.id] &&
-              autoFindResultsByVideo[activeVideo.id].candidates.length > 0 && (() => {
-                const cands = autoFindResultsByVideo[activeVideo.id].candidates;
+              autoFindResultsByVideo[activeVideo.id].status !== 'running' &&
+              (() => {
+                const jobRes = autoFindResultsByVideo[activeVideo.id];
+                const cands = jobRes.candidates;
+                if (cands.length === 0) {
+                  return (
+                    <div className="border-t border-slate-800 bg-[#0B0F17] p-4 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
+                        <span className="font-medium text-slate-200">
+                          {jobRes.isPreviewOnly
+                            ? 'Auto-Find Blocked · Preview-Only Mock Transcript'
+                            : `Auto-Find Complete · 0 Qualifying Candidates (${jobRes.resolvedVideoType})`}
+                        </span>
+                        <span className="text-[11px] text-slate-400">
+                          {jobRes.usedVision
+                            ? `Vision: ${jobRes.modelUsed}`
+                            : jobRes.usedAi
+                              ? `AI scored: ${jobRes.modelUsed}`
+                              : 'Transcript & loudness scan'}
+                        </span>
+                      </div>
+                      <p
+                        className={`rounded border px-3 py-2 text-[11px] ${
+                          jobRes.isPreviewOnly
+                            ? 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+                            : 'border-slate-800 bg-[#111827] text-slate-300'
+                        }`}
+                      >
+                        {jobRes.notes}
+                      </p>
+                    </div>
+                  );
+                }
                 const selectedCands = cands.filter((c) => selectedCandidateIds[c.id]);
                 return (
                   <div className="border-t border-slate-800 bg-[#0B0F17] p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
                       <span className="font-medium text-slate-200">
-                        Clip Plan Review · {cands.length} Candidates ({autoFindResultsByVideo[activeVideo.id].resolvedVideoType})
+                        Clip Plan Review · {cands.length} Candidates ({jobRes.resolvedVideoType})
                       </span>
                       <span className="text-[11px] text-slate-400">
-                        {autoFindResultsByVideo[activeVideo.id].usedVision
-                          ? `Vision: ${autoFindResultsByVideo[activeVideo.id].modelUsed}`
-                          : 'Loudness & transcript rank'}
+                        {jobRes.usedVision
+                          ? `Vision: ${jobRes.modelUsed}`
+                          : jobRes.usedAi
+                            ? `AI scored: ${jobRes.modelUsed}`
+                            : 'Loudness & transcript rank'}
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-400">
-                      {autoFindResultsByVideo[activeVideo.id].notes} Adjust title or boundaries, then approve selected candidates to create Clean Edit drafts.
+                      {jobRes.notes} Adjust title or boundaries, then approve selected candidates to create Clean Edit drafts.
                     </p>
 
                     {/* Multi-Clip Batch Plan Controls */}
@@ -2098,47 +2142,61 @@ export function ClipStudioView({
               })()}
 
             {/* Suggested Segments for Active Video */}
-            {activeVideo && activeVideo.segments.length > 0 && (
-              <div className="border-t border-slate-800 bg-[#0B0F17] p-4 space-y-3">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-medium text-slate-300">
-                    Suggested Short Segments ({activeVideo.segments.length})
-                  </span>
-                  <span className="font-mono-tabular text-slate-500">
-                    {activeVideo.transcribedDevice.toUpperCase()}
-                  </span>
-                </div>
-                <div className="space-y-2.5">
-                  {activeVideo.segments.map((seg) => (
-                    <div
-                      key={seg.id}
-                      className="rounded-md border border-slate-800 bg-[#111827] p-3 space-y-2"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="text-xs font-medium text-slate-200">{seg.title}</span>
-                        <span className="font-mono-tabular text-[11px] text-blue-400 shrink-0">
-                          {formatTime(seg.startSeconds)} → {formatTime(seg.endSeconds)}
-                          {seg.confidence !== null && seg.confidence !== undefined
-                            ? ` · ${Math.round(seg.confidence * 100)}% conf`
-                            : ''}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
-                        {seg.transcript}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => handleCreateClipFromSegment(activeVideo, seg)}
-                        className="inline-flex items-center gap-1 rounded bg-blue-600/20 border border-blue-500/30 px-2.5 py-1 text-xs font-medium text-blue-300 hover:bg-blue-600/30 transition-colors"
-                      >
-                        <Plus className="h-3 w-3" />
-                        <span>Use Segment</span>
-                      </button>
+            {activeVideo && activeVideo.segments.length > 0 && (() => {
+              const isMockTranscript = Boolean(
+                activeVideo.transcriptIsMock ||
+                  activeVideo.transcribedDevice.toLowerCase() === 'mock' ||
+                  activeVideo.segments.some((s) => s.isMock)
+              );
+              return (
+                <div className="border-t border-slate-800 bg-[#0B0F17] p-4 space-y-3">
+                  <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
+                    <span className="font-medium text-slate-300">
+                      Suggested Short Segments ({activeVideo.segments.length})
+                      {isMockTranscript ? ' · Mock transcript (preview only)' : ''}
+                    </span>
+                    <span className="font-mono-tabular text-slate-500">
+                      {activeVideo.transcribedDevice.toUpperCase()}
+                    </span>
+                  </div>
+                  {isMockTranscript && (
+                    <div className="rounded border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                      Mock transcript (preview only): switch to Local mode with faster-whisper to generate real clip plans and exports.
                     </div>
-                  ))}
+                  )}
+                  <div className="space-y-2.5">
+                    {activeVideo.segments.map((seg) => (
+                      <div
+                        key={seg.id}
+                        className="rounded-md border border-slate-800 bg-[#111827] p-3 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-xs font-medium text-slate-200">{seg.title}</span>
+                          <span className="font-mono-tabular text-[11px] text-blue-400 shrink-0">
+                            {formatTime(seg.startSeconds)} → {formatTime(seg.endSeconds)}
+                            {seg.confidence !== null && seg.confidence !== undefined
+                              ? ` · ${Math.round(seg.confidence * 100)}% conf`
+                              : ''}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
+                          {seg.transcript}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={isMockTranscript}
+                          onClick={() => handleCreateClipFromSegment(activeVideo, seg)}
+                          className="inline-flex items-center gap-1 rounded bg-blue-600/20 border border-blue-500/30 px-2.5 py-1 text-xs font-medium text-blue-300 hover:bg-blue-600/30 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                        >
+                          <Plus className="h-3 w-3" />
+                          <span>{isMockTranscript ? 'Preview Only (Mock)' : 'Use Segment'}</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
           </section>
 
           {/* Clips Queue + Batch Export & Posting Pack */}
@@ -3732,6 +3790,16 @@ export function ClipStudioView({
                               </li>
                             ))}
                           </ul>
+                        )}
+
+                        {finalCheck?.manifestSaved === false && (
+                          <div className="flex items-start gap-2 rounded border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-red-200 text-[11px]">
+                            <AlertTriangle className="h-3.5 w-3.5 text-red-400 shrink-0 mt-0.5" />
+                            <span>
+                              Final check completed, but saving results to <code className="font-mono">.export.json</code> failed:{' '}
+                              {finalCheck.manifestSaveError || 'unknown write error'}
+                            </span>
+                          </div>
                         )}
 
                         {finalCheck ? (

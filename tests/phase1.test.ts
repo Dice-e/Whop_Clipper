@@ -784,16 +784,25 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
     );
     fs.rmSync(dirCollisionPath, { recursive: true, force: true });
 
-    // Cleanup #4 & #6: Missing bundled fonts triggers Arial Bold fallback warning + all warnings merge & dedupe
+    // Item 18: Stale/empty WHOP_CLIPPER_FONTS_DIR must fall through to bundled Poppins ExtraBold
     const emptyFontsDir = path.join(TEST_ROOT, 'empty_fonts_dir');
     fs.mkdirSync(emptyFontsDir, { recursive: true });
     const prevFontsDir = process.env.WHOP_CLIPPER_FONTS_DIR;
+    const prevDisableBundled = process.env.WHOP_CLIPPER_DISABLE_BUNDLED_FONTS;
     process.env.WHOP_CLIPPER_FONTS_DIR = emptyFontsDir;
+    delete process.env.WHOP_CLIPPER_DISABLE_BUNDLED_FONTS;
     try {
+      const bundledStillWins = resolveBundledFontsDir();
+      assert.equal(bundledStillWins.usingBundledFont, true, 'Empty WHOP_CLIPPER_FONTS_DIR must NOT suppress bundled Poppins ExtraBold');
+      assert.equal(bundledStillWins.fontFamily, 'Poppins ExtraBold');
+
+      // Now disable bundled fonts explicitly to test fallback + warning deduplication
+      process.env.WHOP_CLIPPER_DISABLE_BUNDLED_FONTS = '1';
       const fallbackFontRes = resolveBundledFontsDir();
       assert.equal(fallbackFontRes.usingBundledFont, false);
       assert.equal(fallbackFontRes.fontFamily, 'Arial Bold');
 
+      // Item 17: extreme cropFocusX (0.05) WITH hookText warns, while normal Clean Edit left/right (below) does not
       const mergedWarnExport = await adapter.exportVerticalClip({
         inputPath: videoOnlySrc,
         outputFileName: 'merged_warnings_fallback.mp4',
@@ -805,6 +814,7 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
         words: sampleWords,
         cropFocus: 'left',
         cropFocusX: 0.05,
+        hookText: 'Watch closely',
         trimSilence: true,
         zoomMode: 'none',
         layoutMode: 'single',
@@ -832,13 +842,245 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
         warns.some((w) => w.includes('logo/watermark overlay asset was missing')),
         `Expected missing overlay warning, got ${JSON.stringify(warns)}`
       );
+      assert.ok(
+        warns.some((w) => w.includes('Extreme crop') && w.includes('active overlays/split-screen')),
+        `Expected extreme crop-with-overlay warning, got ${JSON.stringify(warns)}`
+      );
+
+      // Item 19: Fallback font recorded even when captions are disabled but a hook banner is burned
+      const hookOnlyFallbackExport = await adapter.exportVerticalClip({
+        inputPath: normalSrc,
+        outputFileName: 'hook_only_fallback_font.mp4',
+        startSeconds: 0,
+        endSeconds: 3.0,
+        captionsEnabled: false,
+        captionStyle: 'bold-bottom',
+        transcriptText: '',
+        cropFocus: 'center',
+        cropFocusX: 0.5,
+        trimSilence: false,
+        hookText: 'Top Hook Uses Font',
+        loudnessNormalize: true,
+      });
+      assert.equal(hookOnlyFallbackExport.manifest?.usedFallbackFont, true, 'Hook-only export must record usedFallbackFont=true');
+      assert.ok(
+        hookOnlyFallbackExport.manifest?.exportWarnings?.some((w) => w.includes('Arial Bold fallback')),
+        `Expected Arial Bold fallback warning when captions are disabled with hookText, got ${JSON.stringify(hookOnlyFallbackExport.manifest?.exportWarnings)}`
+      );
     } finally {
       if (prevFontsDir === undefined) {
         delete process.env.WHOP_CLIPPER_FONTS_DIR;
       } else {
         process.env.WHOP_CLIPPER_FONTS_DIR = prevFontsDir;
       }
+      if (prevDisableBundled === undefined) {
+        delete process.env.WHOP_CLIPPER_DISABLE_BUNDLED_FONTS;
+      } else {
+        process.env.WHOP_CLIPPER_DISABLE_BUNDLED_FONTS = prevDisableBundled;
+      }
     }
+
+    // Item 17: Normal clean left/right export produces ZERO crop-edge warning
+    const cleanLeftExport = await adapter.exportVerticalClip({
+      inputPath: normalSrc,
+      outputFileName: 'clean_left_no_warn.mp4',
+      startSeconds: 0,
+      endSeconds: 3.0,
+      captionsEnabled: true,
+      captionStyle: 'bold-bottom',
+      transcriptText: sampleTranscript,
+      words: sampleWords,
+      cropFocus: 'left',
+      cropFocusX: 0,
+      trimSilence: false,
+      loudnessNormalize: true,
+    });
+    assert.equal(
+      cleanLeftExport.manifest?.exportWarnings?.some((w) => w.toLowerCase().includes('crop')),
+      false,
+      `Normal left export must not emit crop-edge noise: ${JSON.stringify(cleanLeftExport.manifest?.exportWarnings)}`
+    );
+
+    // Item 8: Output probe failure sets exportedDurationSeconds=null plus warning (never copies planned)
+    const probeFailExport = await adapter.exportVerticalClip({
+      inputPath: normalSrc,
+      outputFileName: 'probe_fail_null.mp4',
+      startSeconds: 0,
+      endSeconds: 3.0,
+      captionsEnabled: true,
+      captionStyle: 'bold-bottom',
+      transcriptText: sampleTranscript,
+      words: sampleWords,
+      cropFocus: 'center',
+      cropFocusX: 0.5,
+      trimSilence: false,
+      loudnessNormalize: true,
+      _testHooks: { forceOutputProbeFailure: true },
+    });
+    assert.equal(probeFailExport.durationSeconds, null);
+    assert.equal(probeFailExport.manifest?.exportedDurationSeconds, null);
+    assert.equal(probeFailExport.manifest?.plannedDurationSeconds, 3);
+    assert.ok(
+      probeFailExport.manifest?.exportWarnings?.some((w) => w.includes('Could not probe exported MP4 duration')),
+      `Expected probe failure warning, got ${JSON.stringify(probeFailExport.manifest?.exportWarnings)}`
+    );
+
+    // Item 9: Silent audio track fails loudnorm verification -> applied=false + warning
+    const silentAudioSrc = path.join(TEST_ROOT, 'silent_audio_src.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=#224466:s=1920x1080:d=3.0:r=30',
+      '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo:d=3.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '128k',
+      silentAudioSrc,
+    ]);
+    const silentLoudExport = await adapter.exportVerticalClip({
+      inputPath: silentAudioSrc,
+      outputFileName: 'silent_loudness_warn.mp4',
+      startSeconds: 0,
+      endSeconds: 2.5,
+      captionsEnabled: false,
+      captionStyle: 'bold-bottom',
+      transcriptText: '',
+      cropFocus: 'center',
+      cropFocusX: 0.5,
+      trimSilence: false,
+      loudnessNormalize: true,
+    });
+    assert.equal(silentLoudExport.manifest?.loudnessNormalization?.applied, false);
+    assert.ok(
+      silentLoudExport.manifest?.exportWarnings?.some((w) => w.includes('Loudness normalization could not be applied')),
+      `Expected loudness failure warning on silent track, got ${JSON.stringify(silentLoudExport.manifest?.exportWarnings)}`
+    );
+
+    // Item 13: Pre-FFmpeg write failures clean up ALL temp text/SRT/ASS files
+    for (const hookPoint of ['after_hook', 'after_srt', 'after_ass'] as const) {
+      await assert.rejects(
+        () =>
+          adapter.exportVerticalClip({
+            inputPath: normalSrc,
+            outputFileName: `prefail_${hookPoint}.mp4`,
+            startSeconds: 0,
+            endSeconds: 3.0,
+            captionsEnabled: true,
+            captionStyle: 'bold-bottom',
+            transcriptText: sampleTranscript,
+            words: sampleWords,
+            cropFocus: 'center',
+            trimSilence: false,
+            loudnessNormalize: true,
+            hookText: 'Temp cleanup check',
+            requiredOverlayText: 'REQUIRED LINE',
+            _testHooks: { failBeforeFfmpeg: hookPoint },
+          }),
+        /Injected pre-FFmpeg failure/
+      );
+      const leakedFiles = fs
+        .readdirSync(TEST_OUT_DIR)
+        .filter((f) => f.includes(`prefail_${hookPoint}`));
+      assert.deepEqual(
+        leakedFiles,
+        [],
+        `Pre-FFmpeg failure (${hookPoint}) leaked temp files: ${JSON.stringify(leakedFiles)}`
+      );
+    }
+
+    // Item 3 & Item 16: Atomic 3-file commit & rollback + actionable open-file EBUSY error
+    // Fresh export failing at manifest rename leaves NO partial MP4, SRT, or manifest
+    await assert.rejects(
+      () =>
+        adapter.exportVerticalClip({
+          inputPath: normalSrc,
+          outputFileName: 'atomic_fresh_fail.mp4',
+          startSeconds: 0,
+          endSeconds: 3.0,
+          captionsEnabled: true,
+          captionStyle: 'bold-bottom',
+          transcriptText: sampleTranscript,
+          words: sampleWords,
+          cropFocus: 'center',
+          trimSilence: false,
+          loudnessNormalize: true,
+          _testHooks: { failRenameStage: 'manifest' },
+        }),
+      /Simulated manifest rename failure/
+    );
+    const freshFailLeftovers = fs
+      .readdirSync(TEST_OUT_DIR)
+      .filter((f) => f.startsWith('atomic_fresh_fail'));
+    assert.deepEqual(
+      freshFailLeftovers,
+      [],
+      `Fresh atomic commit failure left files behind: ${JSON.stringify(freshFailLeftovers)}`
+    );
+
+    // Overwriting an existing valid set: if SRT rename fails, previous MP4+SRT+manifest set stays completely untouched
+    const seedSet = await adapter.exportVerticalClip({
+      inputPath: normalSrc,
+      outputFileName: 'atomic_existing_set.mp4',
+      startSeconds: 0,
+      endSeconds: 3.0,
+      captionsEnabled: true,
+      captionStyle: 'bold-bottom',
+      transcriptText: sampleTranscript,
+      words: sampleWords,
+      cropFocus: 'center',
+      trimSilence: false,
+      loudnessNormalize: true,
+    });
+    const origMp4Buf = fs.readFileSync(seedSet.outputPath);
+    const origSrtText = fs.readFileSync(seedSet.srtPath!, 'utf8');
+    const origManifestText = fs.readFileSync(seedSet.manifestPath!, 'utf8');
+
+    await assert.rejects(
+      () =>
+        adapter.exportVerticalClip({
+          inputPath: normalSrc,
+          outputFileName: 'atomic_existing_set.mp4',
+          startSeconds: 1.0,
+          endSeconds: 4.5,
+          captionsEnabled: true,
+          captionStyle: 'bold-bottom',
+          transcriptText: 'Updated transcript should roll back',
+          cropFocus: 'right',
+          trimSilence: false,
+          loudnessNormalize: true,
+          _testHooks: { failRenameStage: 'srt' },
+        }),
+      /Simulated srt rename failure/
+    );
+    assert.deepEqual(fs.readFileSync(seedSet.outputPath), origMp4Buf, 'Rollback must restore exact prior MP4 bytes');
+    assert.equal(fs.readFileSync(seedSet.srtPath!, 'utf8'), origSrtText, 'Rollback must restore exact prior SRT');
+    assert.equal(fs.readFileSync(seedSet.manifestPath!, 'utf8'), origManifestText, 'Rollback must restore exact prior manifest');
+    const setLeftovers = fs
+      .readdirSync(TEST_OUT_DIR)
+      .filter(
+        (f) =>
+          f.startsWith('atomic_existing_set') &&
+          !['atomic_existing_set.mp4', 'atomic_existing_set.srt', 'atomic_existing_set.export.json'].includes(f)
+      );
+    assert.deepEqual(setLeftovers, [], `Rollback left extra backup/temp files behind: ${JSON.stringify(setLeftovers)}`);
+
+    // Item 16: EBUSY on open target file produces clear actionable message & leaves set intact
+    await assert.rejects(
+      () =>
+        adapter.exportVerticalClip({
+          inputPath: normalSrc,
+          outputFileName: 'atomic_existing_set.mp4',
+          startSeconds: 0.5,
+          endSeconds: 3.5,
+          captionsEnabled: true,
+          captionStyle: 'bold-bottom',
+          transcriptText: sampleTranscript,
+          cropFocus: 'center',
+          trimSilence: false,
+          loudnessNormalize: true,
+          _testHooks: { failRenameStage: 'mp4', renameErrorCode: 'EBUSY' },
+        }),
+      /Close the preview\/player using this file and export again \(EBUSY\)/
+    );
+    assert.deepEqual(fs.readFileSync(seedSet.outputPath), origMp4Buf, 'EBUSY abort must leave prior MP4 untouched');
 
     // Loudness disabled warning must also appear in exportWarnings
     const normOffWarnManifest = JSON.parse(

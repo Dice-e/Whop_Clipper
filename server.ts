@@ -315,10 +315,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         campaignId,
         fileName: fileName || probe.fileName,
         filePath: filePath || fileName || probe.fileName,
-        durationSeconds: probe.durationSeconds ?? 0,
-        width: probe.width ?? 0,
-        height: probe.height ?? 0,
-        fps: probe.fps ?? 0,
+        durationSeconds: probe.durationSeconds ?? null,
+        width: probe.width ?? null,
+        height: probe.height ?? null,
+        fps: probe.fps ?? null,
         adapterMode: probe.adapter,
       });
 
@@ -381,7 +381,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         audioOrVideoPath: video.filePath || video.fileName,
         model: settings.whisperModel,
         preferredDevice: settings.whisperDevice,
-        durationHintSeconds: video.durationSeconds,
+        durationHintSeconds: video.durationSeconds ?? undefined,
         terms: glossary,
         termsJargon: combinedTermsJargon,
         videoType,
@@ -399,7 +399,8 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         cleanedSegments,
         result.deviceUsed,
         result.adapter,
-        videoOnlyTerms
+        videoOnlyTerms,
+        result.isMock
       );
 
       res.json({
@@ -478,10 +479,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         campaignId,
         fileName: download.fileName,
         filePath: download.filePath,
-        durationSeconds: probe.durationSeconds ?? 0,
-        width: probe.width ?? 0,
-        height: probe.height ?? 0,
-        fps: probe.fps ?? 0,
+        durationSeconds: probe.durationSeconds ?? null,
+        width: probe.width ?? null,
+        height: probe.height ?? null,
+        fps: probe.fps ?? null,
         adapterMode: download.adapter,
       });
 
@@ -622,7 +623,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         title,
         sourceFileName: typeof body.sourceFileName === 'string' ? body.sourceFileName : '',
         sourceFilePath: typeof body.sourceFilePath === 'string' ? body.sourceFilePath : '',
-        sourceDuration: Number(body.sourceDuration) || 0,
+        sourceDuration:
+          Number(body.sourceDuration) > 0 && Number.isFinite(Number(body.sourceDuration))
+            ? Number(body.sourceDuration)
+            : null,
         startSeconds: Number(body.startSeconds) || 0,
         endSeconds: Number(body.endSeconds) || 30,
         transcriptText: typeof body.transcriptText === 'string' ? body.transcriptText : '',
@@ -747,7 +751,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       const snapped = await refineClipBoundaries({
         startSeconds: Number(body.startSeconds) || 0,
         endSeconds: Number(body.endSeconds) || 30,
-        sourceDuration: Number(body.sourceDuration) || video?.durationSeconds || Number(body.endSeconds) || 60,
+        sourceDuration: Number(body.sourceDuration) || video?.durationSeconds || Number(body.endSeconds) || 30,
         segments: video?.segments,
         ffmpegPath: hasLocal ? settings.ffmpegPath : undefined,
         inputPath: hasLocal ? resolvedInput : undefined,
@@ -793,7 +797,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         cropFocus: reqCrop,
         cropFocusX: reqCropX,
         isHdr: Boolean(mediaInfo?.isHdr),
-        durationSeconds: mediaInfo?.durationSeconds || clip.sourceDuration || clip.endSeconds,
+        durationSeconds: mediaInfo?.durationSeconds ?? clip.sourceDuration ?? clip.endSeconds,
         captionStyle: clip.captionStyle,
         captionsEnabled: typeof body.captionsEnabled === 'boolean' ? body.captionsEnabled : clip.captionsEnabled,
         transcriptText: typeof body.transcriptText === 'string' ? body.transcriptText : clip.transcriptText,
@@ -970,7 +974,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
           ? exportRes.manifest.firstSpeechOffsetSeconds
           : rawFirstSpeechOffset;
 
-      const finalCheck =
+      const finalCheck: import('./src/types/clipper.ts').FinalCheckResult =
         exportRes.adapter === 'mock'
           ? {
               checked: false,
@@ -978,7 +982,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
               modelUsed: '',
               layer1Passed: false,
               layer1Checks: [],
-              layer2Status: 'skipped_preview' as const,
+              layer2Status: 'skipped_preview',
               warnings: [],
               notes: 'Preview mode active: deterministic QA and vision checks run after real local FFmpeg export.',
             }
@@ -987,7 +991,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
               hookText: clip.hookText,
               requiredOverlayText: campaign?.requiredOverlayText || '',
               expectedDurationSeconds:
-                exportRes.manifest?.plannedDurationSeconds ?? exportRes.durationSeconds,
+                exportRes.manifest?.plannedDurationSeconds ?? exportRes.durationSeconds ?? undefined,
               loudnessNormalizeEnabled: Boolean(exportRes.manifest?.loudnessNormalization?.applied),
               captionsEnabled: clip.captionsEnabled,
               hasSpeech: clip.transcriptText.trim().length > 0,
@@ -1007,18 +1011,43 @@ export function createApp(options: { localOnly?: boolean } = {}) {
                   : 'Final check skipped. Current clip settings were kept.',
             }));
 
-      if (exportRes.manifest && exportRes.manifestPath && fs.existsSync(exportRes.manifestPath)) {
-        exportRes.manifest.finalCheckWarnings = finalCheck.warnings;
-        const tempManifestUpdate = `${exportRes.manifestPath}.${process.pid}_${Date.now()}.tmp`;
+      const persistManifestWarnings = (
+        manifestPath: string,
+        manifestObj: ExportManifest,
+        warnings: typeof finalCheck.warnings
+      ): { manifestSaved: boolean; manifestSaveError?: string } => {
+        manifestObj.finalCheckWarnings = warnings;
+        const tempManifestUpdate = `${manifestPath}.${process.pid}_${crypto.randomUUID().slice(0, 8)}.tmp`;
         try {
-          fs.writeFileSync(tempManifestUpdate, JSON.stringify(exportRes.manifest, null, 2), 'utf8');
-          fs.renameSync(tempManifestUpdate, exportRes.manifestPath);
-        } catch {
+          fs.writeFileSync(tempManifestUpdate, JSON.stringify(manifestObj, null, 2), 'utf8');
+          fs.renameSync(tempManifestUpdate, manifestPath);
+          return { manifestSaved: true };
+        } catch (saveErr) {
+          console.error('[whop-clipper] Failed to persist final-check warnings to manifest:', saveErr);
+          return {
+            manifestSaved: false,
+            manifestSaveError:
+              saveErr instanceof Error ? saveErr.message : 'Failed to save final-check warnings to manifest.',
+          };
+        } finally {
           try {
             if (fs.existsSync(tempManifestUpdate)) fs.unlinkSync(tempManifestUpdate);
           } catch {
             // ignore cleanup error
           }
+        }
+      };
+
+      if (exportRes.manifest && exportRes.manifestPath) {
+        const persisted = persistManifestWarnings(
+          exportRes.manifestPath,
+          exportRes.manifest,
+          finalCheck.warnings
+        );
+        finalCheck.manifestSaved = persisted.manifestSaved;
+        if (!persisted.manifestSaved) {
+          finalCheck.manifestSaveError = persisted.manifestSaveError;
+          finalCheck.notes = `${finalCheck.notes} Failed to save warnings to .export.json (${persisted.manifestSaveError}).`;
         }
       }
 
@@ -1044,9 +1073,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         : null;
 
       let manifest: ExportManifest | null = null;
+      let manifestPath = '';
       if (clip.outputFilePath && clip.adapterMode === 'local') {
-        const manifestPath = path.resolve(clip.outputFilePath).replace(/\.mp4$/i, '.export.json');
-        if (fs.existsSync(manifestPath)) {
+        manifestPath = path.resolve(clip.outputFilePath).replace(/\.mp4$/i, '.export.json');
+        if (fs.existsSync(manifestPath) && fs.statSync(manifestPath).isFile()) {
           try {
             manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as ExportManifest;
           } catch {
@@ -1054,6 +1084,12 @@ export function createApp(options: { localOnly?: boolean } = {}) {
           }
         }
       }
+
+      const expectedDurationForCheck = manifest
+        ? manifest.plannedDurationSeconds
+        : clip.trimSilence || clip.keyMomentSlowMo < 1
+          ? undefined
+          : clip.endSeconds - clip.startSeconds;
 
       const finalCheck =
         clip.adapterMode === 'mock'
@@ -1071,9 +1107,7 @@ export function createApp(options: { localOnly?: boolean } = {}) {
               exportedFilePath: clip.outputFilePath,
               hookText: clip.hookText,
               requiredOverlayText: campaign?.requiredOverlayText || '',
-              expectedDurationSeconds:
-                manifest?.plannedDurationSeconds ??
-                (manifest ? manifest.sourceEndSeconds - manifest.sourceStartSeconds : clip.endSeconds - clip.startSeconds),
+              expectedDurationSeconds: expectedDurationForCheck,
               loudnessNormalizeEnabled: manifest ? Boolean(manifest.loudnessNormalization?.applied) : undefined,
               captionsEnabled: clip.captionsEnabled,
               hasSpeech: clip.transcriptText.trim().length > 0,
@@ -1082,7 +1116,34 @@ export function createApp(options: { localOnly?: boolean } = {}) {
                   ? manifest.firstSpeechOffsetSeconds
                   : rawFirstSpeechOffset,
               requireAudioStream: manifest ? Boolean(manifest.encoder?.audioCodec) : undefined,
+              forceLocalFiles: clip.adapterMode === 'local',
             });
+
+      if (clip.adapterMode === 'local' && manifest && manifestPath) {
+        manifest.finalCheckWarnings = finalCheck.warnings;
+        const tempManifestUpdate = `${manifestPath}.${process.pid}_${crypto.randomUUID().slice(0, 8)}.tmp`;
+        try {
+          fs.writeFileSync(tempManifestUpdate, JSON.stringify(manifest, null, 2), 'utf8');
+          fs.renameSync(tempManifestUpdate, manifestPath);
+          finalCheck.manifestSaved = true;
+        } catch (saveErr) {
+          console.error('[whop-clipper] Failed to persist final-check warnings to manifest:', saveErr);
+          finalCheck.manifestSaved = false;
+          finalCheck.manifestSaveError =
+            saveErr instanceof Error ? saveErr.message : 'Failed to update manifest file.';
+          finalCheck.notes = `${finalCheck.notes} Failed to save warnings to .export.json (${finalCheck.manifestSaveError}).`;
+        } finally {
+          try {
+            if (fs.existsSync(tempManifestUpdate)) fs.unlinkSync(tempManifestUpdate);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      } else if (clip.adapterMode === 'local' && manifestPath && !manifest) {
+        finalCheck.manifestSaved = false;
+        finalCheck.manifestSaveError = 'Export manifest file could not be read or written.';
+      }
+
       res.json({ finalCheck });
     } catch (err) {
       res.status(500).json({

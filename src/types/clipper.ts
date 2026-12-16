@@ -159,6 +159,7 @@ export interface TranscriptSegmentSuggestion {
   transcript: string;
   confidence: number | null;
   words?: TranscriptWordTiming[];
+  isMock?: boolean;
 }
 
 export interface TranscriptionPreviewResult {
@@ -167,6 +168,7 @@ export interface TranscriptionPreviewResult {
   model: WhisperModelSize;
   language: string;
   segments: TranscriptSegmentSuggestion[];
+  isMock?: boolean;
   notes: string;
 }
 
@@ -184,12 +186,13 @@ export interface SourceVideo {
   campaignId: string | null;
   fileName: string;
   filePath: string;
-  durationSeconds: number;
-  width: number;
-  height: number;
-  fps: number;
+  durationSeconds: number | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
   segments: TranscriptSegmentSuggestion[];
   transcribedDevice: string;
+  transcriptIsMock?: boolean;
   termsJargon?: string;
   adapterMode: 'mock' | 'local';
   createdAt: string;
@@ -221,7 +224,7 @@ export interface Clip {
   status: ClipStatus;
   sourceFileName: string;
   sourceFilePath: string;
-  sourceDuration: number;
+  sourceDuration: number | null;
   startSeconds: number;
   endSeconds: number;
   transcriptText: string;
@@ -256,7 +259,7 @@ export interface ClipCreateInput {
   title: string;
   sourceFileName: string;
   sourceFilePath: string;
-  sourceDuration: number;
+  sourceDuration?: number | null;
   startSeconds: number;
   endSeconds: number;
   transcriptText: string;
@@ -343,6 +346,7 @@ export interface AutoFindJobStatus {
   usedAi: boolean;
   usedVision: boolean;
   modelUsed: string;
+  isPreviewOnly?: boolean;
   notes: string;
   error: string | null;
 }
@@ -398,6 +402,8 @@ export interface FinalCheckResult {
   layer2Status?: 'ran' | 'skipped_offline' | 'skipped_no_vision' | 'skipped_preview' | 'error';
   warnings: FinalCheckWarning[];
   notes: string;
+  manifestSaved?: boolean;
+  manifestSaveError?: string;
 }
 
 export interface BoundarySnapResult {
@@ -508,7 +514,7 @@ export interface ExportManifest {
   sourceStartSeconds: number;
   sourceEndSeconds: number;
   plannedDurationSeconds?: number;
-  exportedDurationSeconds: number;
+  exportedDurationSeconds: number | null;
   cropFocus: CropFocus;
   cropFocusX?: number;
   layoutMode: VideoLayoutMode;
@@ -544,7 +550,7 @@ export interface ExportManifest {
     channels: number | null;
   };
   resolution: string;
-  fps: number;
+  fps: number | null;
   captionFont?: string;
   usedFallbackFont?: boolean;
   firstSpeechOffsetSeconds?: number | null;

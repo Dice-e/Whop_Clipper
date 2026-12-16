@@ -31,6 +31,9 @@ import {
   checkOllamaVisionSupport,
 } from './ollamaAi.ts';
 
+import { parseCampaignLengthBounds } from '../../src/shared/clipRules.ts';
+export { parseCampaignLengthBounds };
+
 const COMMON_STOPWORDS = new Set([
   'about', 'after', 'again', 'always', 'before', 'brand', 'caption', 'check', 'clip', 'clips',
   'content', 'create', 'credit', 'campaign', 'every', 'first', 'follow', 'footage', 'from',
@@ -43,52 +46,6 @@ const COMMON_STOPWORDS = new Set([
   'instagram', 'youtube', 'reels', 'under', 'use', 'using', 'video', 'videos', 'views',
   'what', 'when', 'where', 'which', 'while', 'with', 'without', 'your', 'christmas',
 ]);
-
-export function parseCampaignLengthBounds(rules: string[]): {
-  minSeconds: number;
-  maxSeconds: number;
-} {
-  let minSeconds = 25;
-  let maxSeconds = 45;
-  const text = rules.join('\n');
-
-  const rangeMatch =
-    /\b(\d{1,3})\s*(?:-|–|—|to)\s*(\d{1,3})\s*(?:s|sec|secs|second|seconds)\b/i.exec(text) ||
-    /\bbetween\s+(\d{1,3})\s+and\s+(\d{1,3})\s*(?:s|sec|secs|second|seconds)\b/i.exec(text);
-  if (rangeMatch) {
-    const a = Number(rangeMatch[1]);
-    const b = Number(rangeMatch[2]);
-    if (Number.isFinite(a) && Number.isFinite(b) && a >= 3 && b > a && b <= 180) {
-      return { minSeconds: a, maxSeconds: b };
-    }
-  }
-
-  const minMatch =
-    /\b(?:at\s+least|min(?:imum)?(?:\s+of)?)\s+(\d{1,3})\s*(?:s|sec|secs|second|seconds)\b/i.exec(text) ||
-    /\b(\d{1,3})\s*\+\s*(?:s|sec|secs|second|seconds)\b/i.exec(text);
-  if (minMatch) {
-    const v = Number(minMatch[1]);
-    if (Number.isFinite(v) && v >= 3 && v <= 90) {
-      minSeconds = v;
-    }
-  }
-
-  const maxMatch =
-    /\b(?:under|max(?:imum)?(?:\s+of)?|up\s+to|no\s+more\s+than)\s+(\d{1,3})\s*(?:s|sec|secs|second|seconds)\b/i.exec(
-      text
-    );
-  if (maxMatch) {
-    const v = Number(maxMatch[1]);
-    if (Number.isFinite(v) && v > minSeconds && v <= 180) {
-      maxSeconds = v;
-    }
-  }
-
-  return {
-    minSeconds,
-    maxSeconds: Math.max(minSeconds + 5, maxSeconds),
-  };
-}
 
 export function splitJargonTermsList(raw?: string): string[] {
   if (!raw || !raw.trim()) return [];
@@ -625,6 +582,11 @@ export async function autoEditFromCandidate(input: {
   if (!video) {
     throw new Error('Source video not found.');
   }
+  if (video.transcriptIsMock || video.transcribedDevice.toLowerCase() === 'mock') {
+    throw new Error(
+      'Cannot auto-edit or create real clips from a mock transcript (preview only).'
+    );
+  }
   const campaign = getCampaignById(input.campaignId);
   if (!campaign) {
     throw new Error('Target campaign not found.');
@@ -641,7 +603,13 @@ export async function autoEditFromCandidate(input: {
       }))
     : { isHdr: false, durationSeconds: video.durationSeconds, audioStreamSpecifier: null as string | null };
 
-  const sourceDuration = Math.max(10, mediaInfo.durationSeconds || video.durationSeconds || input.endSeconds);
+  const knownSourceDuration =
+    mediaInfo.durationSeconds && mediaInfo.durationSeconds > 0
+      ? mediaInfo.durationSeconds
+      : video.durationSeconds && video.durationSeconds > 0
+        ? video.durationSeconds
+        : null;
+  const sourceDuration = Math.max(10, knownSourceDuration ?? input.endSeconds);
   const { minSeconds, maxSeconds } = parseCampaignLengthBounds(campaign.rules.map((r) => r.ruleText));
   const glossary = extractCampaignGlossary(campaign);
 
@@ -716,7 +684,7 @@ export async function autoEditFromCandidate(input: {
     title: finalTitle,
     sourceFileName: video.fileName,
     sourceFilePath: video.filePath,
-    sourceDuration,
+    sourceDuration: knownSourceDuration,
     startSeconds: finalStart,
     endSeconds: finalEnd,
     transcriptText: finalTranscript,

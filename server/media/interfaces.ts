@@ -46,6 +46,13 @@ export interface ExportVerticalClipOptions {
   zoomCenterX?: number;
   zoomCenterY?: number;
   loudnessNormalize?: boolean;
+  /** Internal test hooks for verifying failure/atomicity/probe fallback paths. */
+  _testHooks?: {
+    failBeforeFfmpeg?: 'after_hook' | 'after_srt' | 'after_ass';
+    failRenameStage?: 'mp4' | 'srt' | 'manifest';
+    renameErrorCode?: 'EBUSY' | 'EPERM' | 'EACCES' | 'EXDEV';
+    forceOutputProbeFailure?: boolean;
+  };
 }
 
 export interface ExportVerticalClipResult {
@@ -54,7 +61,7 @@ export interface ExportVerticalClipResult {
   srtPath?: string;
   manifestPath?: string;
   manifest?: ExportManifest;
-  durationSeconds: number;
+  durationSeconds: number | null;
   notes: string;
 }
 

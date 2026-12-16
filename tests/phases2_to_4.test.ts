@@ -41,6 +41,8 @@ const {
   getClipById,
   getDb,
   listClips,
+  markClipExported,
+  restoreWorkspaceBackup,
   saveSourceVideoTranscript,
   updateClip,
   updateSourceVideoTerms,
@@ -59,13 +61,14 @@ const {
   renderCroppedFramingPreview,
   resolveCropFocusX,
 } = await import('../server/media/localCliAdapter.ts');
-const { MockMediaProcessorAdapter } = await import('../server/media/mockAdapter.ts');
+const { MockMediaProcessorAdapter, MockTranscriberAdapter } = await import('../server/media/mockAdapter.ts');
 const { parseKeepRanges, timeTranscriptWords } = await import('../server/media/timing.ts');
 const { buildExportBaseName } = await import('../server/media/naming.ts');
 const {
   applyCorrectionsDictionary,
   applyTranscriptCorrections,
   autoEditExistingClip,
+  autoEditFromCandidate,
   dedupeTermsCsv,
   extractCampaignGlossary,
   parseCampaignLengthBounds,
@@ -75,6 +78,7 @@ const {
   evaluateEditorialCandidate,
   getAutoFindJob,
   selectNonOverlapping,
+  snapAndFilterAutoFindCandidates,
   startAutoFindJob,
 } = await import('../server/integrations/autoFindService.ts');
 const { executeAssistantAction } = await import('../server/integrations/appAssistant.ts');
@@ -89,6 +93,7 @@ const {
   getActiveCaptionSlice,
   splitCaptionWordsIntoBalancedLines,
 } = await import('../src/shared/captions.ts');
+const { clampCandidateEditWindow } = await import('../src/shared/clipRules.ts');
 
 async function createSplitColorVideo(
   ffmpegPath: string,
@@ -630,113 +635,363 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
     }
   });
 
-  test('Fix #1 & #2: Idempotent crop_focus_x backfill migration and label-only vs explicit crop updates', () => {
-    // 1. Pre-existing DB migration test in isolated directory
-    const migDir = path.join(TEST_ROOT, 'mig_crop_backfill');
-    fs.mkdirSync(migDir, { recursive: true });
-    const migDbPath = path.join(migDir, 'whop-clipper.db');
-    const seedDb = new DatabaseSync(migDbPath);
-    seedDb.exec(`
-      CREATE TABLE campaigns (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        link TEXT NOT NULL,
-        pay_per_1k_views REAL NOT NULL,
-        budget REAL NOT NULL,
-        allowed_platforms TEXT NOT NULL,
-        deadline TEXT NOT NULL,
-        status TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE clips (
-        id TEXT PRIMARY KEY,
-        campaign_id TEXT NOT NULL,
-        title TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'in_progress',
-        source_file_name TEXT NOT NULL DEFAULT '',
-        source_file_path TEXT NOT NULL DEFAULT '',
-        source_duration REAL NOT NULL DEFAULT 60,
-        start_seconds REAL NOT NULL DEFAULT 0,
-        end_seconds REAL NOT NULL DEFAULT 30,
-        transcript_text TEXT NOT NULL DEFAULT '',
-        caption_style TEXT NOT NULL DEFAULT 'bold-bottom',
-        captions_enabled INTEGER NOT NULL DEFAULT 1,
-        crop_focus TEXT NOT NULL DEFAULT 'center',
-        crop_focus_x REAL NOT NULL DEFAULT 0.5,
-        trim_silence INTEGER NOT NULL DEFAULT 0,
-        output_file_path TEXT NOT NULL DEFAULT '',
-        adapter_mode TEXT NOT NULL DEFAULT 'mock',
-        export_notes TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      INSERT INTO campaigns VALUES ('c_mig', 'Legacy', 'https://whop.com/c', 1, 100, '["TikTok"]', '2027-01-01', 'active', '2026-01-01', '2026-01-01');
-      INSERT INTO clips (id, campaign_id, title, crop_focus, crop_focus_x, created_at, updated_at) VALUES
-        ('clip_left', 'c_mig', 'Left Unmigrated', 'left', 0.5, '2026-01-01', '2026-01-01'),
-        ('clip_center', 'c_mig', 'Center Unmigrated', 'center', 0.5, '2026-01-01', '2026-01-01'),
-        ('clip_right', 'c_mig', 'Right Unmigrated', 'right', 0.5, '2026-01-01', '2026-01-01'),
-        ('clip_custom', 'c_mig', 'Custom Slider', 'left', 0.22, '2026-01-01', '2026-01-01');
-    `);
-    seedDb.close();
-
-    closeDb();
+  test('Items 1, 2, 10, 11 & 25: All 3 historical crop migration shapes, sentinel NULL migration, and old/new backup restore', () => {
     const prevDataDir = process.env.WHOP_CLIPPER_DATA_DIR;
-    process.env.WHOP_CLIPPER_DATA_DIR = migDir;
+
+    const createCampaignSeed = (db: DatabaseSync) => {
+      db.exec(`
+        CREATE TABLE campaigns (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          link TEXT NOT NULL,
+          pay_per_1k_views REAL NOT NULL,
+          budget REAL NOT NULL,
+          allowed_platforms TEXT NOT NULL,
+          deadline TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO campaigns VALUES ('c_mig', 'Legacy', 'https://whop.com/c', 1, 100, '["TikTok"]', '2027-01-01', 'active', '2026-01-01', '2026-01-01');
+      `);
+    };
+
     try {
-      // First open runs backfill once and records migration flag in schema_migrations
-      const db1 = getDb();
-      const migRow1 = db1
-        .prepare("SELECT id, applied_at FROM schema_migrations WHERE id = '20261215_backfill_crop_focus_x'")
-        .get() as { id: string; applied_at: string } | undefined;
-      assert.ok(migRow1?.id === '20261215_backfill_crop_focus_x', 'schema_migrations flag must be recorded');
+      // Shape A: Truly pre-crop_focus_x-column DB (did NOT have crop_focus_x column before upgrade)
+      // Must backfill left->0.0, right->1.0, center->0.5 ONCE and stamp crop_focus_version=1.
+      const shapeADir = path.join(TEST_ROOT, 'mig_shape_a');
+      fs.mkdirSync(shapeADir, { recursive: true });
+      const dbA = new DatabaseSync(path.join(shapeADir, 'whop-clipper.db'));
+      createCampaignSeed(dbA);
+      dbA.exec(`
+        CREATE TABLE clips (
+          id TEXT PRIMARY KEY,
+          campaign_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'in_progress',
+          source_file_name TEXT NOT NULL DEFAULT '',
+          source_file_path TEXT NOT NULL DEFAULT '',
+          source_duration REAL DEFAULT 0,
+          start_seconds REAL NOT NULL DEFAULT 0,
+          end_seconds REAL NOT NULL DEFAULT 30,
+          transcript_text TEXT NOT NULL DEFAULT '',
+          caption_style TEXT NOT NULL DEFAULT 'bold-bottom',
+          captions_enabled INTEGER NOT NULL DEFAULT 1,
+          crop_focus TEXT NOT NULL DEFAULT 'center',
+          trim_silence INTEGER NOT NULL DEFAULT 0,
+          output_file_path TEXT NOT NULL DEFAULT '',
+          adapter_mode TEXT NOT NULL DEFAULT 'mock',
+          export_notes TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE source_videos (
+          id TEXT PRIMARY KEY,
+          campaign_id TEXT NOT NULL,
+          file_name TEXT NOT NULL,
+          file_path TEXT NOT NULL DEFAULT '',
+          duration_seconds REAL NOT NULL DEFAULT 0,
+          width INTEGER NOT NULL DEFAULT 0,
+          height INTEGER NOT NULL DEFAULT 0,
+          fps REAL NOT NULL DEFAULT 30,
+          transcript_json TEXT NOT NULL DEFAULT '[]',
+          transcribed_device TEXT NOT NULL DEFAULT 'none',
+          adapter_mode TEXT NOT NULL DEFAULT 'mock',
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO clips (id, campaign_id, title, source_duration, crop_focus, created_at, updated_at) VALUES
+          ('a_left', 'c_mig', 'Pre-X Left', 0, 'left', '2026-01-01', '2026-01-01'),
+          ('a_center', 'c_mig', 'Pre-X Center', 60, 'center', '2026-01-01', '2026-01-01'),
+          ('a_right', 'c_mig', 'Pre-X Right', 0, 'right', '2026-01-01', '2026-01-01');
+        INSERT INTO source_videos (id, campaign_id, file_name, duration_seconds, width, height, fps, created_at) VALUES
+          ('v_zero', 'c_mig', 'zero_sentinel.mp4', 0, 0, 0, 0, '2026-01-01'),
+          ('v_real', 'c_mig', 'real_meta.mp4', 42, 1920, 1080, 30, '2026-01-01');
+      `);
+      dbA.close();
 
-      const migClips = listClips('c_mig');
-      const byId = new Map(migClips.map((c) => [c.id, c]));
-      assert.equal(byId.get('clip_left')?.cropFocusX, 0, 'Pre-existing left row must backfill to 0.0');
-      assert.equal(byId.get('clip_left')?.cropFocus, 'left');
-      assert.equal(byId.get('clip_center')?.cropFocusX, 0.5, 'Pre-existing center row must remain 0.5');
-      assert.equal(byId.get('clip_center')?.cropFocus, 'center');
-      assert.equal(byId.get('clip_right')?.cropFocusX, 1, 'Pre-existing right row must backfill to 1.0');
-      assert.equal(byId.get('clip_right')?.cropFocus, 'right');
-      assert.equal(byId.get('clip_custom')?.cropFocusX, 0.22, 'Explicit slider value 0.22 must remain untouched');
-
-      // Run migrations a second time: applied_at and values remain unchanged
       closeDb();
-      const db2 = getDb();
-      const migRow2 = db2
-        .prepare("SELECT id, applied_at FROM schema_migrations WHERE id = '20261215_backfill_crop_focus_x'")
-        .get() as { id: string; applied_at: string } | undefined;
-      assert.equal(migRow2?.applied_at, migRow1?.applied_at, 'One-time migration must not re-run');
+      process.env.WHOP_CLIPPER_DATA_DIR = shapeADir;
+      const openA1 = getDb();
+      const clipsA1 = new Map(listClips('c_mig').map((c) => [c.id, c]));
+      assert.equal(clipsA1.get('a_left')?.cropFocusX, 0);
+      assert.equal(clipsA1.get('a_center')?.cropFocusX, 0.5);
+      assert.equal(clipsA1.get('a_right')?.cropFocusX, 1);
+      // Item 11: 0 sentinel converted to NULL, positive values preserved
+      assert.equal(clipsA1.get('a_left')?.sourceDuration, null);
+      assert.equal(clipsA1.get('a_center')?.sourceDuration, 60);
 
-      // Set clip_left to 0.5 with slider -> crop_focus syncs to 'center' and stays 0.5 across restart
-      const centeredWithSlider = updateClip('clip_left', { cropFocusX: 0.5 });
-      assert.equal(centeredWithSlider?.cropFocus, 'center');
-      assert.equal(centeredWithSlider?.cropFocusX, 0.5);
+      const zeroVid = openA1
+        .prepare("SELECT duration_seconds, width, height, fps FROM source_videos WHERE id = 'v_zero'")
+        .get() as { duration_seconds: number | null; width: number | null; height: number | null; fps: number | null };
+      assert.deepEqual({ ...zeroVid }, { duration_seconds: null, width: null, height: null, fps: null });
+      const realVid = openA1
+        .prepare("SELECT duration_seconds, width, height, fps FROM source_videos WHERE id = 'v_real'")
+        .get() as { duration_seconds: number | null; width: number | null; height: number | null; fps: number | null };
+      assert.deepEqual({ ...realVid }, { duration_seconds: 42, width: 1920, height: 1080, fps: 30 });
 
-      // Even if a legacy row still had ('left', 0.5), restart does NOT flip it back to 0 because migration flag is set
-      db2.prepare("UPDATE clips SET crop_focus = 'left', crop_focus_x = 0.5 WHERE id = 'clip_left'").run();
+      // Idempotent on restart + deliberate centering to 0.5 survives restart
+      const migRowA1 = openA1
+        .prepare("SELECT applied_at FROM schema_migrations WHERE id = '20261215_backfill_crop_focus_x'")
+        .get() as { applied_at: string };
+      updateClip('a_left', { cropFocusX: 0.5 });
       closeDb();
-      const db3 = getDb();
-      const rawRowAfterRestart = db3
-        .prepare("SELECT crop_focus, crop_focus_x FROM clips WHERE id = 'clip_left'")
-        .get() as { crop_focus: string; crop_focus_x: number };
-      assert.equal(rawRowAfterRestart.crop_focus_x, 0.5, 'Restart must never re-run backfill over crop_focus_x = 0.5');
+      const openA2 = getDb();
+      const migRowA2 = openA2
+        .prepare("SELECT applied_at FROM schema_migrations WHERE id = '20261215_backfill_crop_focus_x'")
+        .get() as { applied_at: string };
+      assert.equal(migRowA2.applied_at, migRowA1.applied_at);
+      assert.equal(getClipById('a_left')?.cropFocusX, 0.5);
 
-      const resaved = updateClip('clip_left', { cropFocusX: 0.5, title: 'Left Centered (Renamed)' });
-      assert.equal(resaved?.cropFocus, 'center');
-      assert.equal(resaved?.cropFocusX, 0.5);
+      // Shape B: Upgrade from every-startup-backfill codebase (crop_focus_x ALREADY exists, NO schema_migrations)
+      // A deliberately centred clip that still had ('left', 0.5) MUST stay 0.5 (zero flips on upgrade!).
+      const shapeBDir = path.join(TEST_ROOT, 'mig_shape_b');
+      fs.mkdirSync(shapeBDir, { recursive: true });
+      const dbB = new DatabaseSync(path.join(shapeBDir, 'whop-clipper.db'));
+      createCampaignSeed(dbB);
+      dbB.exec(`
+        CREATE TABLE clips (
+          id TEXT PRIMARY KEY,
+          campaign_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'in_progress',
+          source_file_name TEXT NOT NULL DEFAULT '',
+          source_file_path TEXT NOT NULL DEFAULT '',
+          source_duration REAL DEFAULT 60,
+          start_seconds REAL NOT NULL DEFAULT 0,
+          end_seconds REAL NOT NULL DEFAULT 30,
+          transcript_text TEXT NOT NULL DEFAULT '',
+          caption_style TEXT NOT NULL DEFAULT 'bold-bottom',
+          captions_enabled INTEGER NOT NULL DEFAULT 1,
+          crop_focus TEXT NOT NULL DEFAULT 'center',
+          crop_focus_x REAL NOT NULL DEFAULT 0.5,
+          trim_silence INTEGER NOT NULL DEFAULT 0,
+          output_file_path TEXT NOT NULL DEFAULT '',
+          adapter_mode TEXT NOT NULL DEFAULT 'mock',
+          export_notes TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO clips (id, campaign_id, title, crop_focus, crop_focus_x, created_at, updated_at) VALUES
+          ('b_delib_center', 'c_mig', 'Centered With Legacy Label', 'left', 0.5, '2026-01-01', '2026-01-01'),
+          ('b_custom', 'c_mig', 'Custom', 'right', 0.78, '2026-01-01', '2026-01-01');
+      `);
+      dbB.close();
 
-      // 2. Label-only vs explicit cropFocusX update semantics (Fix #2)
-      const labelLeft = updateClip('clip_custom', { cropFocus: 'left' });
-      assert.equal(labelLeft?.cropFocus, 'left');
-      assert.equal(labelLeft?.cropFocusX, 0);
+      closeDb();
+      process.env.WHOP_CLIPPER_DATA_DIR = shapeBDir;
+      getDb();
+      const clipsB = new Map(listClips('c_mig').map((c) => [c.id, c]));
+      assert.equal(clipsB.get('b_delib_center')?.cropFocusX, 0.5, 'Shape B deliberate 0.5 must NOT flip to 0.0 on upgrade');
+      assert.equal(clipsB.get('b_delib_center')?.cropFocus, 'center', 'Label syncs cleanly to x=0.5 without flipping x');
+      assert.equal(clipsB.get('b_custom')?.cropFocusX, 0.78);
 
-      const labelRight = updateClip('clip_custom', { cropFocus: 'right' });
-      assert.equal(labelRight?.cropFocus, 'right');
-      assert.equal(labelRight?.cropFocusX, 1);
+      // Shape C: Upgrade from commit 5a032ee shape (has schema_migrations backfill flag, lacks crop_focus_version)
+      const shapeCDir = path.join(TEST_ROOT, 'mig_shape_c');
+      fs.mkdirSync(shapeCDir, { recursive: true });
+      const dbC = new DatabaseSync(path.join(shapeCDir, 'whop-clipper.db'));
+      createCampaignSeed(dbC);
+      dbC.exec(`
+        CREATE TABLE schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations VALUES ('20261215_backfill_crop_focus_x', '2026-12-15T00:00:00.000Z');
+        CREATE TABLE clips (
+          id TEXT PRIMARY KEY,
+          campaign_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'in_progress',
+          source_file_name TEXT NOT NULL DEFAULT '',
+          source_file_path TEXT NOT NULL DEFAULT '',
+          source_duration REAL DEFAULT 60,
+          start_seconds REAL NOT NULL DEFAULT 0,
+          end_seconds REAL NOT NULL DEFAULT 30,
+          transcript_text TEXT NOT NULL DEFAULT '',
+          caption_style TEXT NOT NULL DEFAULT 'bold-bottom',
+          captions_enabled INTEGER NOT NULL DEFAULT 1,
+          crop_focus TEXT NOT NULL DEFAULT 'center',
+          crop_focus_x REAL NOT NULL DEFAULT 0.5,
+          trim_silence INTEGER NOT NULL DEFAULT 0,
+          output_file_path TEXT NOT NULL DEFAULT '',
+          adapter_mode TEXT NOT NULL DEFAULT 'mock',
+          export_notes TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO clips (id, campaign_id, title, crop_focus, crop_focus_x, created_at, updated_at) VALUES
+          ('c_centered', 'c_mig', 'Centered After 5a032ee', 'right', 0.5, '2026-01-01', '2026-01-01');
+      `);
+      dbC.close();
 
-      const explicitWins = updateClip('clip_custom', { cropFocus: 'left', cropFocusX: 0.72 });
+      closeDb();
+      process.env.WHOP_CLIPPER_DATA_DIR = shapeCDir;
+      const openC = getDb();
+      const rowC = getClipById('c_centered');
+      assert.equal(rowC?.cropFocusX, 0.5, '5a032ee DB row with 0.5 must stay 0.5');
+      assert.equal(rowC?.cropFocus, 'center');
+      const verC = openC
+        .prepare("SELECT crop_focus_version FROM clips WHERE id = 'c_centered'")
+        .get() as { crop_focus_version: number };
+      assert.equal(verC.crop_focus_version, 1);
+
+      // Item 1 & Item 10/11: Old & new backup restore shapes
+      const restoreRes = restoreWorkspaceBackup({
+        version: 1,
+        exportedAt: '2026-12-15T00:00:00.000Z',
+        tables: {
+          campaigns: [
+            {
+              id: 'c_rst',
+              name: 'Restored Camp',
+              link: 'https://whop.com/rst',
+              pay_per_1k_views: 2,
+              budget: 500,
+              allowed_platforms: '["TikTok"]',
+              deadline: '2027-01-01',
+              source_footage_link: '',
+              required_overlay_text: '',
+              terms_jargon: '',
+              corrections_json: '[]',
+              status: 'active',
+              created_at: '2026-01-01',
+              updated_at: '2026-01-01',
+            },
+          ],
+          campaign_rules: [],
+          campaign_materials: [],
+          source_videos: [
+            {
+              id: 'sv_unknown_fps',
+              campaign_id: 'c_rst',
+              file_name: 'unknown.mp4',
+              file_path: '',
+              duration_seconds: null,
+              width: null,
+              height: null,
+              fps: null,
+              transcript_json: '[]',
+              transcribed_device: 'none',
+              adapter_mode: 'mock',
+              created_at: '2026-01-01',
+            },
+          ],
+          clips: [
+            // Old backup omitting crop_focus_x entirely
+            {
+              id: 'r_old_omit',
+              campaign_id: 'c_rst',
+              title: 'Old Omit X',
+              status: 'in_progress',
+              source_file_name: 'v.mp4',
+              source_file_path: '',
+              source_duration: 0,
+              start_seconds: 0,
+              end_seconds: 15,
+              transcript_text: '',
+              caption_style: 'bold-bottom',
+              captions_enabled: 1,
+              crop_focus: 'right',
+              trim_silence: 0,
+              output_file_path: '',
+              adapter_mode: 'mock',
+              export_notes: '',
+              created_at: '2026-01-01',
+              updated_at: '2026-01-01',
+            },
+            // Old backup with crop_focus='left' and legacy default crop_focus_x=0.5
+            {
+              id: 'r_old_half',
+              campaign_id: 'c_rst',
+              title: 'Old Left Half',
+              status: 'in_progress',
+              source_file_name: 'v.mp4',
+              source_file_path: '',
+              source_duration: null,
+              start_seconds: 0,
+              end_seconds: 15,
+              transcript_text: '',
+              caption_style: 'bold-bottom',
+              captions_enabled: 1,
+              crop_focus: 'left',
+              crop_focus_x: 0.5,
+              trim_silence: 0,
+              output_file_path: '',
+              adapter_mode: 'mock',
+              export_notes: '',
+              created_at: '2026-01-01',
+              updated_at: '2026-01-01',
+            },
+            // New backup with explicit slider crop_focus_x=0.22 and centered crop_focus_x=0.5
+            {
+              id: 'r_new_slider',
+              campaign_id: 'c_rst',
+              title: 'New Explicit Slider',
+              status: 'in_progress',
+              source_file_name: 'v.mp4',
+              source_file_path: '',
+              source_duration: 45,
+              start_seconds: 0,
+              end_seconds: 15,
+              transcript_text: '',
+              caption_style: 'bold-bottom',
+              captions_enabled: 1,
+              crop_focus: 'left',
+              crop_focus_x: 0.22,
+              trim_silence: 0,
+              output_file_path: '',
+              adapter_mode: 'mock',
+              export_notes: '',
+              created_at: '2026-01-01',
+              updated_at: '2026-01-01',
+            },
+            {
+              id: 'r_new_center',
+              campaign_id: 'c_rst',
+              title: 'New Centered',
+              status: 'in_progress',
+              source_file_name: 'v.mp4',
+              source_file_path: '',
+              source_duration: 45,
+              start_seconds: 0,
+              end_seconds: 15,
+              transcript_text: '',
+              caption_style: 'bold-bottom',
+              captions_enabled: 1,
+              crop_focus: 'center',
+              crop_focus_x: 0.5,
+              trim_silence: 0,
+              output_file_path: '',
+              adapter_mode: 'mock',
+              export_notes: '',
+              created_at: '2026-01-01',
+              updated_at: '2026-01-01',
+            },
+          ],
+          clip_rule_checks: [],
+          publish_queue_items: [],
+          submissions: [],
+        },
+      });
+      assert.equal(restoreRes.clips, 4);
+      const restoredById = new Map(listClips('c_rst').map((c) => [c.id, c]));
+      assert.equal(restoredById.get('r_old_omit')?.cropFocusX, 1);
+      assert.equal(restoredById.get('r_old_omit')?.cropFocus, 'right');
+      assert.equal(restoredById.get('r_old_omit')?.sourceDuration, null);
+      assert.equal(restoredById.get('r_old_half')?.cropFocusX, 0);
+      assert.equal(restoredById.get('r_old_half')?.cropFocus, 'left');
+      assert.equal(restoredById.get('r_new_slider')?.cropFocusX, 0.22);
+      assert.equal(restoredById.get('r_new_slider')?.cropFocus, 'left');
+      assert.equal(restoredById.get('r_new_center')?.cropFocusX, 0.5);
+      assert.equal(restoredById.get('r_new_center')?.cropFocus, 'center');
+
+      const restoredVid = openC
+        .prepare("SELECT duration_seconds, width, height, fps FROM source_videos WHERE id = 'sv_unknown_fps'")
+        .get() as { duration_seconds: number | null; width: number | null; height: number | null; fps: number | null };
+      assert.deepEqual({ ...restoredVid }, { duration_seconds: null, width: null, height: null, fps: null });
+
+      // Label-only vs explicit cropFocusX update semantics (Fix #2)
+      const labelLeft = updateClip('r_new_slider', { cropFocus: 'right' });
+      assert.equal(labelLeft?.cropFocus, 'right');
+      assert.equal(labelLeft?.cropFocusX, 1);
+
+      const explicitWins = updateClip('r_new_slider', { cropFocus: 'left', cropFocusX: 0.72 });
       assert.equal(explicitWins?.cropFocusX, 0.72);
       assert.equal(explicitWins?.cropFocus, 'right');
     } finally {
@@ -1417,5 +1672,591 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
     assert.equal(exec.log.ok, true);
     assert.equal(exec.mutated, true, 'auto_find_clips must report mutated: true');
     assert.ok(exec.startedJob?.jobId && exec.startedJob.videoId === vid.id, 'auto_find_clips must report startedJob');
+  });
+
+  test('Items 4, 5, 12, 23 & 24: Over-24 valid scanning, zero-AI label, mock transcript safety, candidate edit clamping & snapping min boundaries', async () => {
+    const waitForJob = async (jobId: string) => {
+      for (let i = 0; i < 200; i++) {
+        const j = getAutoFindJob(jobId);
+        if (j && j.status !== 'running') return j;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for auto-find job ${jobId}`);
+    };
+
+    // Item 4: More than 24 top-ranked windows fail min length after snapping, followed by valid lower-ranked ones
+    const poolWithManyBadTop = [
+      ...Array.from({ length: 28 }, (_, i) => ({
+        id: `top_${i}`,
+        startSeconds: i * 35 + 1.0,
+        endSeconds: i * 35 + 26.0,
+        score: 100 - i,
+        scoreIsEstimated: true,
+        transcriptText: `Top noisy segment ${i}`,
+        hook: `Top ${i}`,
+        title: `Top ${i}`,
+        reason: 'Test top',
+        loudnessDb: null,
+        source: 'transcript' as const,
+      })),
+      {
+        id: 'lower_1',
+        startSeconds: 1200,
+        endSeconds: 1230,
+        score: 5,
+        scoreIsEstimated: true,
+        transcriptText: 'Lower-ranked genuine thirty second clip.',
+        hook: 'Lower genuine moment',
+        title: 'Lower genuine moment',
+        reason: 'Valid lower 1',
+        loudnessDb: null,
+        source: 'transcript' as const,
+      },
+      {
+        id: 'lower_2',
+        startSeconds: 1250,
+        endSeconds: 1282,
+        score: 4,
+        scoreIsEstimated: true,
+        transcriptText: 'Second lower-ranked genuine thirty two second clip.',
+        hook: 'Second lower moment',
+        title: 'Second lower moment',
+        reason: 'Valid lower 2',
+        loudnessDb: null,
+        source: 'transcript' as const,
+      },
+    ];
+    const wordsShrinkingTop28: TranscriptWordTiming[] = [
+      ...Array.from({ length: 28 }, (_, i) => [
+        { word: 'Short', start: i * 35 + 1.5, end: i * 35 + 2.0 },
+        { word: 'Span', start: i * 35 + 23.0, end: i * 35 + 24.4 },
+      ]).flat(),
+      { word: 'Valid', start: 1200.2, end: 1200.8 },
+      { word: 'One', start: 1228.5, end: 1229.6 },
+      { word: 'Valid', start: 1250.2, end: 1250.8 },
+      { word: 'Two', start: 1280.5, end: 1281.8 },
+    ];
+    const snappedValidPool = await snapAndFilterAutoFindCandidates({
+      baseCandidates: poolWithManyBadTop,
+      totalDuration: 1400,
+      segments: [
+        {
+          id: 'all_seg',
+          startSeconds: 0,
+          endSeconds: 1400,
+          title: 'All',
+          transcript: 'All speech',
+          confidence: 0.9,
+          words: wordsShrinkingTop28,
+        },
+      ],
+      ffmpegPath: 'nonexistent-ffmpeg',
+      inputPath: '',
+      minDurationSeconds: 25,
+      maxDurationSeconds: 45,
+    });
+    assert.equal(snappedValidPool.length, 2, 'Scanner must look past 28 snapped-invalid top candidates to find lower valid ones');
+    assert.equal(snappedValidPool[0].title, 'Lower genuine moment');
+    assert.equal(snappedValidPool[1].title, 'Second lower moment');
+
+    // Item 24: Direct unit test — candidate shrunk below campaign minimum by boundary snapping is rejected;
+    // candidate stretched to exact campaign minimum at a word boundary passes.
+    const snapShrinkWords: TranscriptWordTiming[] = [
+      { word: 'InnerStart', start: 12.5, end: 13.0 },
+      { word: 'InnerEnd', start: 35.0, end: 36.2 },
+    ];
+    const shrunk = await refineClipBoundaries({
+      startSeconds: 10.0,
+      endSeconds: 36.5,
+      sourceDuration: 120,
+      words: snapShrinkWords,
+      ffmpegPath: 'nonexistent-ffmpeg',
+      inputPath: '',
+      minDurationSeconds: 25,
+      maxDurationSeconds: 45,
+    });
+    assert.ok(shrunk.endSeconds - shrunk.startSeconds < 25, 'Shrunk snapped span must measure < 25s');
+    const rejectedAfterSnap = await snapAndFilterAutoFindCandidates({
+      baseCandidates: [
+        {
+          id: 'shrink_1',
+          startSeconds: 10.0,
+          endSeconds: 36.5,
+          score: 10,
+          scoreIsEstimated: true,
+          transcriptText: 'InnerStart ... InnerEnd',
+          hook: 'Shrinks under min',
+          title: 'Shrinks under min',
+          reason: 'Test shrink',
+          loudnessDb: null,
+          source: 'transcript',
+        },
+      ],
+      totalDuration: 120,
+      segments: [
+        {
+          id: 's_shrink',
+          startSeconds: 10,
+          endSeconds: 40,
+          title: 'S',
+          transcript: 'InnerStart InnerEnd',
+          confidence: 0.9,
+          words: snapShrinkWords,
+        },
+      ],
+      ffmpegPath: 'nonexistent-ffmpeg',
+      inputPath: '',
+      minDurationSeconds: 25,
+      maxDurationSeconds: 45,
+    });
+    assert.equal(rejectedAfterSnap.length, 0, 'Candidate shrunk below campaign minimum by snapping must be rejected');
+
+    const stretchWords: TranscriptWordTiming[] = [
+      { word: 'PrevGuard', start: 9.4, end: 9.95 },
+      { word: 'Begin', start: 10.0, end: 10.6 },
+      { word: 'Middle', start: 20.0, end: 20.5 },
+      { word: 'Finish', start: 34.4, end: 35.0 },
+      { word: 'NextGuard', start: 35.02, end: 35.6 },
+    ];
+    const stretched = await refineClipBoundaries({
+      startSeconds: 10.2,
+      endSeconds: 34.8, // 24.6s raw -> overlaps >=50% of both Begin and Finish, stretches out to [10.0, 35.0] = exact 25.0s
+      sourceDuration: 120,
+      words: stretchWords,
+      ffmpegPath: 'nonexistent-ffmpeg',
+      inputPath: '',
+      minDurationSeconds: 25,
+      maxDurationSeconds: 45,
+    });
+    assert.equal(stretched.startSeconds, 10.0);
+    assert.equal(stretched.endSeconds, 35.0);
+    assert.ok(stretched.endSeconds - stretched.startSeconds >= 25.0, `Expected word-boundary stretch >= 25s, got ${stretched.endSeconds - stretched.startSeconds}`);
+    const keptAfterStretch = await snapAndFilterAutoFindCandidates({
+      baseCandidates: [
+        {
+          id: 'stretch_1',
+          startSeconds: 10.2,
+          endSeconds: 34.8,
+          score: 10,
+          scoreIsEstimated: true,
+          transcriptText: 'Begin Middle Finish',
+          hook: 'Stretches to exact min',
+          title: 'Stretches to exact min',
+          reason: 'Test stretch',
+          loudnessDb: null,
+          source: 'transcript',
+        },
+      ],
+      totalDuration: 120,
+      segments: [
+        {
+          id: 's_stretch',
+          startSeconds: 9,
+          endSeconds: 36,
+          title: 'St',
+          transcript: 'Begin Middle Finish',
+          confidence: 0.9,
+          words: stretchWords,
+        },
+      ],
+      ffmpegPath: 'nonexistent-ffmpeg',
+      inputPath: '',
+      minDurationSeconds: 25,
+      maxDurationSeconds: 45,
+    });
+    assert.equal(keptAfterStretch.length, 1, 'Candidate stretched to >= minimum on word boundary must be kept');
+
+    // Item 5: MockTranscriberAdapter unknown duration returns isMock: true & segments: []
+    const mockTx = new MockTranscriberAdapter();
+    const mockUnknownRes = await mockTx.transcribeAndSuggestSegments({
+      audioOrVideoPath: 'mystery.mp4',
+      model: 'small',
+      preferredDevice: 'auto',
+      durationHintSeconds: undefined,
+    });
+    assert.equal(mockUnknownRes.isMock, true);
+    assert.deepEqual(mockUnknownRes.segments, []);
+    const mockKnownRes = await mockTx.transcribeAndSuggestSegments({
+      audioOrVideoPath: 'known.mp4',
+      model: 'small',
+      preferredDevice: 'auto',
+      durationHintSeconds: 90,
+    });
+    assert.equal(mockKnownRes.isMock, true);
+    assert.ok(mockKnownRes.segments.length > 0 && mockKnownRes.segments.every((s) => s.isMock === true));
+
+    const mockCamp = createCampaign({
+      name: 'Mock Refusal & AI Zero Camp',
+      link: 'https://whop.com/mock-refusal',
+      payPer1kViews: 2,
+      budget: 500,
+      allowedPlatforms: ['TikTok'],
+      deadline: '2027-01-01',
+      sourceFootageLink: '',
+      status: 'active',
+      rules: [{ ruleText: 'Clips 25-45s', isRequired: true }],
+    });
+    const mockVid = createSourceVideo({
+      campaignId: mockCamp.id,
+      fileName: 'mock_vid.mp4',
+      filePath: '',
+      durationSeconds: 90,
+      width: 1280,
+      height: 720,
+      fps: null,
+      adapterMode: 'mock',
+    });
+    const savedMockVid = saveSourceVideoTranscript(
+      mockVid.id,
+      mockKnownRes.segments,
+      'mock',
+      'mock',
+      undefined,
+      true
+    );
+    assert.equal(savedMockVid?.transcriptIsMock, true);
+
+    const mockJob = await waitForJob(
+      startAutoFindJob({ videoId: mockVid.id, campaignId: mockCamp.id, videoType: 'talking' }).jobId
+    );
+    assert.equal(mockJob.status, 'completed');
+    assert.equal(mockJob.isPreviewOnly, true);
+    assert.deepEqual(mockJob.candidates, [], 'Mock transcript must never produce real auto-find candidates');
+    assert.ok(mockJob.notes.toLowerCase().includes('mock'));
+
+    await assert.rejects(
+      () =>
+        autoEditFromCandidate({
+          videoId: mockVid.id,
+          campaignId: mockCamp.id,
+          startSeconds: 5,
+          endSeconds: 35,
+          transcriptText: 'Mock invented text',
+          title: 'Mock attempt',
+        }),
+      /mock transcript \(preview only\)/i
+    );
+
+    // Item 23: Zero-result AI scoring keeps usedAi=true and explanatory note
+    const realVidShortMoments = createSourceVideo({
+      campaignId: mockCamp.id,
+      fileName: 'ai_zero_vid.mp4',
+      filePath: '',
+      durationSeconds: 70,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      adapterMode: 'local',
+    });
+    saveSourceVideoTranscript(
+      realVidShortMoments.id,
+      [
+        {
+          id: 'ai_snap_intro',
+          startSeconds: 0,
+          endSeconds: 20.82,
+          title: 'Intro',
+          transcript: 'First intro line.',
+          confidence: 0.9,
+          words: [
+            { word: 'First', start: 0.0, end: 0.4 },
+            { word: 'intro', start: 10.0, end: 10.4 },
+            { word: 'line.', start: 20.0, end: 20.82 },
+          ],
+        },
+        {
+          id: 'ai_snap_shrink_1',
+          startSeconds: 20.85,
+          endSeconds: 45.25, // padded window is 20.45..45.60 (25.15s >= 25s) so AI scores it, then prevWord guard snaps start to >=20.85 (24.7s < 25s)
+          title: 'Raw 24.4s + pad 25.15s',
+          transcript: 'Wait right now.',
+          confidence: 0.9,
+          words: [
+            { word: 'Wait', start: 20.85, end: 21.25 },
+            { word: 'right', start: 33.0, end: 33.4 },
+            { word: 'now.', start: 44.85, end: 45.25 },
+          ],
+        },
+        {
+          id: 'ai_snap_outro',
+          startSeconds: 45.7,
+          endSeconds: 66.5,
+          title: 'Outro',
+          transcript: 'Next ending line.',
+          confidence: 0.9,
+          words: [
+            { word: 'Next', start: 45.7, end: 46.1 },
+            { word: 'ending', start: 55.0, end: 55.4 },
+            { word: 'line.', start: 66.0, end: 66.5 },
+          ],
+        },
+      ],
+      'cpu',
+      'local',
+      undefined,
+      false
+    );
+    const mockAiServer = http.createServer((req, res) => {
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }));
+        return;
+      }
+      if (req.url === '/api/show') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ capabilities: ['completion'] }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: {
+              content: JSON.stringify({
+                videoType: 'talking',
+                picks: [{ id: 0, score: 9.1, reason: 'Compelling hook.', hook: 'AI Hook' }],
+              }),
+            },
+          })
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => mockAiServer.listen(0, '127.0.0.1', () => resolve()));
+    const aiAddr = mockAiServer.address();
+    assert.ok(aiAddr && typeof aiAddr === 'object');
+    updateLocalSettings({ ollamaUrl: `http://127.0.0.1:${aiAddr.port}`, ollamaModel: 'llama3.2:latest' });
+    try {
+      const zeroAiJob = await waitForJob(
+        startAutoFindJob({ videoId: realVidShortMoments.id, campaignId: mockCamp.id, videoType: 'talking' }).jobId
+      );
+      assert.equal(zeroAiJob.candidates.length, 0);
+      assert.equal(zeroAiJob.usedAi, true, 'usedAi must remain true when AI scoring ran and nothing met bounds');
+      assert.ok(zeroAiJob.notes.includes('AI scoring ran'), `Expected AI-ran zero note, got: ${zeroAiJob.notes}`);
+    } finally {
+      updateLocalSettings({ ollamaUrl: 'http://127.0.0.1:19999', ollamaModel: '' });
+      await new Promise<void>((resolve, reject) => mockAiServer.close((err) => (err ? reject(err) : resolve())));
+    }
+
+    // Item 12: Candidate edit window cap with unknown vs known duration
+    const clampedUnknown = clampCandidateEditWindow({
+      currentStart: 10,
+      currentEnd: 40,
+      patchEnd: 500,
+      sourceDuration: null,
+      campaignMaxSeconds: 45,
+    });
+    assert.equal(clampedUnknown.endSeconds, 55, 'Unknown duration must cap at start + campaignMaxSeconds (55s), never 600s');
+    const clampedKnown = clampCandidateEditWindow({
+      currentStart: 10,
+      currentEnd: 30,
+      patchEnd: 80,
+      sourceDuration: 42,
+      campaignMaxSeconds: 45,
+    });
+    assert.equal(clampedKnown.endSeconds, 42, 'Known source duration caps candidate end at min(sourceDuration, start + max)');
+  });
+
+  test('Items 6, 7, 14, 15, 20 & 22: Missing duration warning, legacy manifest handling, subtitle early/late bounds, manifestSaveError surfacing, and clean public/', async (t) => {
+    // Item 20: Zero markdown docs anywhere under public/
+    const publicDir = path.resolve('public');
+    if (fs.existsSync(publicDir)) {
+      const walkMd = (dir: string): string[] => {
+        const out: string[] = [];
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) out.push(...walkMd(full));
+          else if (entry.name.toLowerCase().endsWith('.md')) out.push(full);
+        }
+        return out;
+      };
+      assert.deepEqual(walkMd(publicDir), [], 'public/ must contain zero internal markdown documents');
+    }
+
+    if (!(await hasFfmpeg())) {
+      t.skip('ffmpeg not found on PATH — skipping Layer 1 legacy/subtitle/manifest route tests');
+      return;
+    }
+
+    const baseSrc = path.join(TEST_ROOT, 'item6_7_22_src.mp4');
+    await createSplitColorVideo('ffmpeg', baseSrc, { durationSec: 5.0, withAudio: true });
+    const adapter = new LocalCliMediaProcessorAdapter();
+    const exp = await adapter.exportVerticalClip({
+      inputPath: baseSrc,
+      outputFileName: 'item6_7_22_clip.mp4',
+      startSeconds: 0,
+      endSeconds: 4.0,
+      captionsEnabled: true,
+      captionStyle: 'bold-bottom',
+      transcriptText: 'Watch every frame right here.',
+      words: [
+        { word: 'Watch', start: 1.5, end: 1.9 },
+        { word: 'every', start: 2.0, end: 2.4 },
+        { word: 'frame', start: 2.5, end: 3.0 },
+        { word: 'here.', start: 3.1, end: 3.8 },
+      ],
+      cropFocus: 'center',
+      cropFocusX: 0.5,
+      trimSilence: false,
+      loudnessNormalize: true,
+    });
+
+    // Item 6: Missing expectedDurationSeconds (no manifest file) emits explicit warn, NEVER silent pass
+    const noManifestPath = path.join(TEST_OUT_DIR, 'item6_no_manifest.mp4');
+    fs.copyFileSync(exp.outputPath, noManifestPath);
+    const missingExpectationQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: noManifestPath,
+      captionsEnabled: false,
+      loudnessNormalizeEnabled: true,
+      requireAudioStream: true,
+    });
+    const durCheck6 = missingExpectationQa.checks.find((c) => c.id === 'duration_match');
+    assert.equal(durCheck6?.status, 'warn');
+    assert.ok(durCheck6?.detail.includes('Expected clip duration is missing'));
+
+    // Item 7: Legacy manifest missing plannedDurationSeconds when trimSilence=true emits explicit legacy warn
+    const legacyManifestPath = path.join(TEST_OUT_DIR, 'item6_no_manifest.export.json');
+    fs.writeFileSync(
+      legacyManifestPath,
+      JSON.stringify({
+        sourceFileName: 'item6_7_22_src.mp4',
+        sourceStartSeconds: 0,
+        sourceEndSeconds: 6.5,
+        captionsEnabled: false,
+        captionStyle: 'bold-bottom',
+        cropFocus: 'center',
+        cropFocusX: 0.5,
+        layoutMode: 'single',
+        advancedEdits: {
+          trimSilence: true,
+          zoomMode: 'none',
+          keyMomentZoom: false,
+          keyMomentSlowMo: 0.75,
+          keyMomentStart: 1,
+          keyMomentEnd: 3,
+          hookText: '',
+          splitScreen: false,
+          logoOverlay: false,
+          requiredOverlayText: '',
+        },
+        loudnessNormalization: { enabled: true, applied: true, targetLufs: -14, targetTruePeakDbTp: -1.5, lra: 11 },
+        encoder: {
+          videoCodec: 'libx264',
+          crf: 20,
+          preset: 'fast',
+          pixFmt: 'yuv420p',
+          audioCodec: 'aac',
+          audioBitrate: '160k',
+          sampleRate: 48000,
+          channels: 2,
+        },
+        resolution: '1080x1920',
+        fps: 30,
+        exportedDurationSeconds: 4.0,
+        exportedAt: new Date().toISOString(),
+        appVersion: '1.0.0',
+      }),
+      'utf8'
+    );
+    const legacyQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: noManifestPath,
+      captionsEnabled: false,
+      loudnessNormalizeEnabled: true,
+      requireAudioStream: true,
+    });
+    const legacyDurCheck = legacyQa.checks.find((c) => c.id === 'duration_match');
+    assert.equal(legacyDurCheck?.status, 'warn');
+    assert.ok(legacyDurCheck?.detail.includes('Legacy manifest missing plannedDurationSeconds'));
+
+    // Item 22: Early subtitle check (>1.0s before firstSpeechOffsetSeconds) & late subtitle check (>2.0s)
+    const srtPath = exp.srtPath!;
+    fs.writeFileSync(srtPath, '1\n00:00:00,100 --> 00:00:01,200\nToo early\n', 'utf8');
+    const earlyQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: exp.outputPath,
+      expectedDurationSeconds: 4.0,
+      firstSpeechOffsetSeconds: 1.5, // 0.1s is 1.4s early (> 1.0s tolerance)
+      captionsEnabled: true,
+      hasSpeech: true,
+      requireAudioStream: true,
+    });
+    const earlySub = earlyQa.checks.find((c) => c.id === 'subtitles_sync');
+    assert.equal(earlySub?.status, 'warn');
+    assert.ok(earlySub?.detail.includes('before first spoken word'));
+
+    fs.writeFileSync(srtPath, '1\n00:00:03,700 --> 00:00:04,000\nToo late\n', 'utf8');
+    const lateQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: exp.outputPath,
+      expectedDurationSeconds: 4.0,
+      firstSpeechOffsetSeconds: 1.0, // 3.7s is 2.7s late (> 2.0s tolerance)
+      captionsEnabled: true,
+      hasSpeech: true,
+      requireAudioStream: true,
+    });
+    const lateSub = lateQa.checks.find((c) => c.id === 'subtitles_sync');
+    assert.equal(lateSub?.status, 'warn');
+    assert.ok(lateSub?.detail.includes('lags >2s behind first spoken word'));
+
+    // Item 14 & 15: Manifest write failure on /api/clips/:id/final-check is surfaced cleanly (manifestSaved=false + error)
+    const routeCamp = createCampaign({
+      name: 'Manifest Error Surface Camp',
+      link: 'https://whop.com/merr',
+      payPer1kViews: 1,
+      budget: 500,
+      allowedPlatforms: ['TikTok'],
+      deadline: '2027-01-01',
+      sourceFootageLink: '',
+      status: 'active',
+      rules: [],
+    });
+    const routeClip = createClip({
+      campaignId: routeCamp.id,
+      title: 'Manifest Collision Clip',
+      sourceFileName: 'base.mp4',
+      sourceFilePath: baseSrc,
+      sourceDuration: 5.0,
+      startSeconds: 0,
+      endSeconds: 4.0,
+      transcriptText: 'Watch every frame right here.',
+      cropFocus: 'center',
+      cropFocusX: 0.5,
+      loudnessNormalize: true,
+    });
+    markClipExported(routeClip.id, exp.outputPath, 'local', 'Exported for manifest failure test');
+
+    // Replace .export.json with a non-empty directory so renameSync fails with EISDIR/ENOTEMPTY even under root
+    const targetManifestPath = exp.manifestPath!;
+    const savedManifestJson = fs.readFileSync(targetManifestPath, 'utf8');
+    fs.unlinkSync(targetManifestPath);
+    fs.mkdirSync(targetManifestPath, { recursive: true });
+    fs.writeFileSync(path.join(targetManifestPath, 'lock_blocker.txt'), 'block rename');
+
+    const httpServer = http.createServer(createApp({ localOnly: true }));
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const srvAddr = httpServer.address();
+    assert.ok(srvAddr && typeof srvAddr === 'object');
+    try {
+      const res = await fetch(`http://127.0.0.1:${srvAddr.port}/api/clips/${routeClip.id}/final-check`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { finalCheck: { manifestSaved?: boolean; manifestSaveError?: string } };
+      assert.equal(body.finalCheck.manifestSaved, false, 'Failed manifest update must surface manifestSaved=false');
+      assert.ok(body.finalCheck.manifestSaveError && body.finalCheck.manifestSaveError.length > 0);
+      const leftoverTmps = fs
+        .readdirSync(TEST_OUT_DIR)
+        .filter((f) => f.includes('item6_7_22_clip.export.json') && f.endsWith('.tmp'));
+      assert.deepEqual(leftoverTmps, [], `Manifest save failure leaked temp files: ${JSON.stringify(leftoverTmps)}`);
+    } finally {
+      await new Promise<void>((resolve, reject) => httpServer.close((err) => (err ? reject(err) : resolve())));
+      fs.rmSync(targetManifestPath, { recursive: true, force: true });
+      fs.writeFileSync(targetManifestPath, savedManifestJson, 'utf8');
+    }
   });
 });

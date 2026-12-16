@@ -818,8 +818,11 @@ export function PublishQueueView({
                           </h3>
                           {artifacts?.manifest ? (
                             <p className="text-xs text-slate-400 mt-0.5 font-mono-tabular">
-                              {artifacts.manifest.resolution} · {artifacts.manifest.fps} fps ·{' '}
-                              {artifacts.manifest.captionStyle} ·{' '}
+                              {artifacts.manifest.resolution} ·{' '}
+                              {artifacts.manifest.fps !== null && artifacts.manifest.fps !== undefined
+                                ? `${artifacts.manifest.fps} fps`
+                                : 'unknown fps'}{' '}
+                              · {artifacts.manifest.captionStyle} ·{' '}
                               {artifacts.manifest.loudnessNormalization.enabled
                                 ? `${artifacts.manifest.loudnessNormalization.targetLufs} LUFS`
                                 : 'Loudness norm off'}

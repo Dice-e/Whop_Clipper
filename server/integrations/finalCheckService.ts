@@ -10,7 +10,11 @@ import type {
   FinalCheckWarningCode,
   Layer1CheckItem,
 } from '../../src/types/clipper.ts';
-import { extractSampleFrames, inspectLocalMediaFile } from '../media/localCliAdapter.ts';
+import {
+  extractSampleFrames,
+  inspectLocalMediaFile,
+  measureAudioLoudness,
+} from '../media/localCliAdapter.ts';
 import { getPublicLocalSettings } from '../settings.ts';
 import {
   callOllamaChatJson,
@@ -158,13 +162,48 @@ export async function runLayer1DeterministicChecks(params: {
     });
   }
 
-  // 2. Duration accuracy (compare probed output MP4 against planned clip duration, never probed exportedDurationSeconds)
-  const expectedDur =
-    params.expectedDurationSeconds ??
-    manifest?.plannedDurationSeconds ??
-    (manifest ? Math.round((manifest.sourceEndSeconds - manifest.sourceStartSeconds) * 100) / 100 : undefined);
+  // 2. Duration accuracy (Items 6 & 7: never silently skip missing expectations, and never compare legacy trimmed/slow-mo clips against sourceEnd-sourceStart)
+  const isLegacyUnplannedManifest = Boolean(
+    manifest && (manifest.plannedDurationSeconds === undefined || manifest.plannedDurationSeconds === null)
+  );
+  const legacyHasDurationTransform = Boolean(
+    manifest?.advancedEdits?.trimSilence ||
+      (manifest?.advancedEdits?.keyMomentSlowMo !== undefined &&
+        manifest.advancedEdits.keyMomentSlowMo < 1)
+  );
 
-  if (expectedDur !== undefined && expectedDur > 0 && durationSeconds > 0) {
+  let expectedDur: number | null = null;
+  let durationMissingReason = 'Expected clip duration is missing; duration cannot be verified.';
+
+  if (
+    params.expectedDurationSeconds !== undefined &&
+    params.expectedDurationSeconds !== null &&
+    Number.isFinite(params.expectedDurationSeconds) &&
+    params.expectedDurationSeconds > 0
+  ) {
+    expectedDur = params.expectedDurationSeconds;
+  } else if (
+    manifest?.plannedDurationSeconds !== undefined &&
+    manifest.plannedDurationSeconds !== null &&
+    Number.isFinite(manifest.plannedDurationSeconds) &&
+    manifest.plannedDurationSeconds > 0
+  ) {
+    expectedDur = manifest.plannedDurationSeconds;
+  } else if (isLegacyUnplannedManifest) {
+    if (legacyHasDurationTransform) {
+      durationMissingReason =
+        'Legacy manifest missing plannedDurationSeconds; duration not verified against silence trim or slow-mo.';
+    } else {
+      const linearSpan = Math.round((manifest!.sourceEndSeconds - manifest!.sourceStartSeconds) * 100) / 100;
+      if (Number.isFinite(linearSpan) && linearSpan > 0) {
+        expectedDur = linearSpan;
+      } else {
+        durationMissingReason = 'Legacy manifest missing plannedDurationSeconds; duration not verified.';
+      }
+    }
+  }
+
+  if (expectedDur !== null && durationSeconds > 0) {
     const diff = Math.abs(durationSeconds - expectedDur);
     checks.push({
       id: 'duration_match',
@@ -174,6 +213,13 @@ export async function runLayer1DeterministicChecks(params: {
         diff <= 0.5
           ? `Exported ${durationSeconds.toFixed(2)}s matches planned ${expectedDur.toFixed(2)}s.`
           : `Duration mismatch: exported ${durationSeconds.toFixed(2)}s vs planned ${expectedDur.toFixed(2)}s.`,
+    });
+  } else {
+    checks.push({
+      id: 'duration_match',
+      label: 'Duration match',
+      status: 'warn',
+      detail: durationMissingReason,
     });
   }
 
@@ -199,52 +245,19 @@ export async function runLayer1DeterministicChecks(params: {
     });
   }
 
-  // 4. Loudness (-15.5 to -12.5 LUFS, peak <= -1.0 dBTP) when normalized audio is present
+  // 4. Loudness (-15.5 to -12.5 LUFS, peak <= -1.0 dBTP) when normalized audio is present (Item 9: shared helper)
   const normExpected =
     params.loudnessNormalizeEnabled ?? manifest?.loudnessNormalization?.applied ?? false;
   if (hasAudio && normExpected) {
-    try {
-      const { stderr } = await execFileAsync(
-        params.ffmpegPath,
-        [
-          '-hide_banner',
-          '-nostats',
-          '-i',
-          resolved,
-          '-vn',
-          '-af',
-          'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json',
-          '-f',
-          'null',
-          '-',
-        ],
-        { maxBuffer: 8 * 1024 * 1024 }
-      );
-      const jsonMatch = /\{[\s\S]*"input_i"[\s\S]*?\}/.exec(stderr);
-      if (jsonMatch) {
-        const stats = JSON.parse(jsonMatch[0]) as { input_i?: string; input_tp?: string };
-        const lufs = Number(stats.input_i);
-        const tp = Number(stats.input_tp);
-        const lufsOk = Number.isFinite(lufs) && lufs >= -15.5 && lufs <= -12.5;
-        const tpOk = Number.isFinite(tp) && tp <= -1.0;
-        checks.push({
-          id: 'loudness_range',
-          label: 'Audio loudness',
-          status: lufsOk && tpOk ? 'pass' : 'warn',
-          detail:
-            Number.isFinite(lufs) && Number.isFinite(tp)
-              ? `Measured ${lufs.toFixed(1)} LUFS, ${tp.toFixed(1)} dBTP (target -14 LUFS <= -1.0 dBTP).`
-              : 'Measured audio stats outside nominal range.',
-        });
-      } else {
-        checks.push({
-          id: 'loudness_range',
-          label: 'Audio loudness',
-          status: 'warn',
-          detail: 'Could not measure audio loudness from FFmpeg output.',
-        });
-      }
-    } catch {
+    const measured = await measureAudioLoudness(params.ffmpegPath, resolved);
+    if (measured.ok && measured.lufs !== null && measured.truePeak !== null) {
+      checks.push({
+        id: 'loudness_range',
+        label: 'Audio loudness',
+        status: measured.inRange ? 'pass' : 'warn',
+        detail: `Measured ${measured.lufs.toFixed(1)} LUFS, ${measured.truePeak.toFixed(1)} dBTP (target -14 LUFS <= -1.0 dBTP).`,
+      });
+    } else {
       checks.push({
         id: 'loudness_range',
         label: 'Audio loudness',
@@ -339,8 +352,13 @@ export async function runLayer1DeterministicChecks(params: {
         effectiveFirstSpeechOffset !== null &&
         firstCue &&
         firstCue.start - effectiveFirstSpeechOffset > 2.0;
+      const earlyStart =
+        effectiveFirstSpeechOffset !== undefined &&
+        effectiveFirstSpeechOffset !== null &&
+        firstCue &&
+        effectiveFirstSpeechOffset - firstCue.start > 1.0;
       const pastEnd = Boolean(lastCue && durationSeconds > 0 && lastCue.end > durationSeconds + 0.55);
-      const ok = cues.length > 0 && !lateStart && !pastEnd;
+      const ok = cues.length > 0 && !lateStart && !earlyStart && !pastEnd;
       checks.push({
         id: 'subtitles_sync',
         label: 'Subtitle sidecar & sync',
@@ -350,9 +368,11 @@ export async function runLayer1DeterministicChecks(params: {
             ? 'Subtitle .srt file has 0 cues.'
             : lateStart
               ? `First caption at ${firstCue.start.toFixed(1)}s lags >2s behind first spoken word.`
-              : pastEnd
-                ? `Last caption ends at ${lastCue.end.toFixed(1)}s past clip end (${durationSeconds.toFixed(1)}s).`
-                : `${cues.length} subtitle cues aligned within clip runtime.`,
+              : earlyStart
+                ? `First caption at ${firstCue.start.toFixed(1)}s starts >1s before first spoken word (${effectiveFirstSpeechOffset!.toFixed(1)}s).`
+                : pastEnd
+                  ? `Last caption ends at ${lastCue.end.toFixed(1)}s past clip end (${durationSeconds.toFixed(1)}s).`
+                  : `${cues.length} subtitle cues aligned within clip runtime.`,
       });
     }
   }

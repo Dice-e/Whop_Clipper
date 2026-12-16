@@ -312,7 +312,7 @@ export async function exportClipApi(clipId: string): Promise<{
     srtPath?: string;
     manifestPath?: string;
     manifest?: ExportManifest;
-    durationSeconds: number;
+    durationSeconds: number | null;
     notes: string;
   };
   finalCheck?: FinalCheckResult;
@@ -342,7 +342,7 @@ export async function snapBoundaryApi(input: {
   videoId?: string;
   startSeconds: number;
   endSeconds: number;
-  sourceDuration?: number;
+  sourceDuration?: number | null;
 }): Promise<BoundarySnapResult> {
   const data = await requestJson<{ snapped: BoundarySnapResult }>('/api/clips/snap-boundary', {
     method: 'POST',
