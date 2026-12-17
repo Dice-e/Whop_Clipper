@@ -64,20 +64,27 @@ export function clampCandidateEditWindow(params: {
     params.sourceDuration > 0;
   const knownDuration = hasKnownDuration ? Number(params.sourceDuration) : null;
 
+  const refEnd =
+    params.patchEnd !== undefined && Number.isFinite(params.patchEnd)
+      ? Number(params.patchEnd)
+      : params.currentEnd;
+
   const upperStartBound =
     knownDuration !== null
-      ? Math.max(0, Math.round((knownDuration - 1) * 10) / 10)
-      : Math.max(0, Math.round((params.currentEnd - 1) * 10) / 10);
+      ? Math.max(0, Math.round((knownDuration - 1) * 100) / 100)
+      : params.patchEnd !== undefined
+        ? Math.max(0, Math.round((refEnd - 1) * 100) / 100)
+        : Math.max(0, Math.round((params.currentEnd - 1) * 100) / 100);
 
   const nextStart =
     params.patchStart !== undefined
-      ? Math.max(0, Math.min(upperStartBound, Math.round(params.patchStart * 10) / 10))
-      : Math.max(0, Math.round(params.currentStart * 10) / 10);
+      ? Math.max(0, Math.min(upperStartBound, Math.round(params.patchStart * 100) / 100))
+      : Math.max(0, Math.round(params.currentStart * 100) / 100);
 
   const rawEnd =
     params.patchEnd !== undefined
-      ? Math.round(params.patchEnd * 10) / 10
-      : Math.round(params.currentEnd * 10) / 10;
+      ? Math.round(params.patchEnd * 100) / 100
+      : Math.round(params.currentEnd * 100) / 100;
 
   const maxAllowedEnd =
     knownDuration !== null
@@ -85,8 +92,8 @@ export function clampCandidateEditWindow(params: {
       : nextStart + maxSpan;
 
   const nextEnd = Math.round(
-    Math.min(maxAllowedEnd, Math.max(nextStart + 1, rawEnd)) * 10
-  ) / 10;
+    Math.min(maxAllowedEnd, Math.max(nextStart + 1, rawEnd)) * 100
+  ) / 100;
 
   return {
     startSeconds: nextStart,

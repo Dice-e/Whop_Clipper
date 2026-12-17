@@ -31,7 +31,7 @@ import {
   checkOllamaVisionSupport,
 } from './ollamaAi.ts';
 
-import { parseCampaignLengthBounds } from '../../src/shared/clipRules.ts';
+import { clampCandidateEditWindow, parseCampaignLengthBounds } from '../../src/shared/clipRules.ts';
 export { parseCampaignLengthBounds };
 
 const COMMON_STOPWORDS = new Set([
@@ -609,12 +609,20 @@ export async function autoEditFromCandidate(input: {
       : video.durationSeconds && video.durationSeconds > 0
         ? video.durationSeconds
         : null;
-  const sourceDuration = Math.max(10, knownSourceDuration ?? input.endSeconds);
   const { minSeconds, maxSeconds } = parseCampaignLengthBounds(campaign.rules.map((r) => r.ruleText));
+  const preClamped = clampCandidateEditWindow({
+    currentStart: Number(input.startSeconds) || 0,
+    currentEnd: Number(input.endSeconds) || (Number(input.startSeconds) || 0) + 15,
+    patchStart: Number(input.startSeconds) || 0,
+    patchEnd: Number(input.endSeconds) || (Number(input.startSeconds) || 0) + 15,
+    sourceDuration: knownSourceDuration,
+    campaignMaxSeconds: maxSeconds,
+  });
+  const sourceDuration = Math.max(10, knownSourceDuration ?? preClamped.endSeconds);
   const glossary = extractCampaignGlossary(campaign);
 
-  const baseStart = Math.max(0, Number(input.startSeconds) || 0);
-  let baseEnd = Math.min(sourceDuration, Math.max(baseStart + 4, Number(input.endSeconds) || baseStart + 15));
+  const baseStart = preClamped.startSeconds;
+  let baseEnd = preClamped.endSeconds;
   if (baseEnd - baseStart < minSeconds) {
     baseEnd = Math.min(sourceDuration, baseStart + minSeconds);
   }
@@ -720,8 +728,18 @@ export async function autoEditExistingClip(
   if (!existing) {
     throw new Error('Clip not found.');
   }
+  if (existing.transcriptIsMock) {
+    throw new Error(
+      'Cannot auto-edit a clip from a mock transcript (preview only).'
+    );
+  }
   const campaign = getCampaignById(existing.campaignId);
   const video = existing.sourceVideoId ? getSourceVideoById(existing.sourceVideoId) : null;
+  if (video && (video.transcriptIsMock || video.transcribedDevice.toLowerCase() === 'mock')) {
+    throw new Error(
+      'Cannot auto-edit a clip from a mock transcript (preview only).'
+    );
+  }
 
   const settings = getPublicLocalSettings();
   const resolvedInput = existing.sourceFilePath ? path.resolve(existing.sourceFilePath) : '';
@@ -851,6 +869,11 @@ export function buildPostingPackForClips(
   clips: Clip[],
   campaign: Campaign | null
 ): PostingPackResult {
+  if (clips.some((c) => Boolean(c.transcriptIsMock))) {
+    throw new Error(
+      'Mock transcripts are preview-only and cannot be included in a Posting Pack. Switch to Local faster-whisper and transcribe real audio first.'
+    );
+  }
   const requiredTags: string[] = [];
   for (const rule of campaign?.rules ?? []) {
     for (const m of rule.ruleText.matchAll(/#[A-Za-z0-9_]+|@[A-Za-z0-9_]+/g)) {

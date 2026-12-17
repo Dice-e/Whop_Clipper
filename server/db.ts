@@ -35,7 +35,11 @@ import type {
   WorkspaceBackupData,
 } from '../src/types/clipper.ts';
 import { ALL_PLATFORMS } from '../src/types/clipper.ts';
+import { clampCandidateEditWindow, parseCampaignLengthBounds } from '../src/shared/clipRules.ts';
 import { getDbPath } from './paths.ts';
+
+export const MOCK_TRANSCRIPT_BLOCK_ERROR =
+  'Mock transcripts are preview-only and cannot be approved, exported, or queued for publishing. Switch to Local faster-whisper and transcribe real audio first.';
 
 let dbInstance: DatabaseSync | null = null;
 
@@ -167,6 +171,7 @@ export function getDb(): DatabaseSync {
       zoom_center_x REAL NOT NULL DEFAULT 0.5,
       zoom_center_y REAL NOT NULL DEFAULT 0.5,
       loudness_normalize INTEGER NOT NULL DEFAULT 1,
+      transcript_is_mock INTEGER NOT NULL DEFAULT 0,
       output_file_path TEXT NOT NULL DEFAULT '',
       adapter_mode TEXT NOT NULL DEFAULT 'mock',
       export_notes TEXT NOT NULL DEFAULT '',
@@ -267,6 +272,7 @@ export function getDb(): DatabaseSync {
   ensureColumn(db, 'campaigns', 'corrections_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'source_videos', 'terms_jargon', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'source_videos', 'transcript_is_mock', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'clips', 'transcript_is_mock', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'clips', 'crop_focus_x', 'REAL NOT NULL DEFAULT 0.5');
   ensureColumn(db, 'clips', 'crop_focus_version', 'INTEGER NOT NULL DEFAULT 0');
 
@@ -440,6 +446,7 @@ export function getDb(): DatabaseSync {
           'zoom_center_x',
           'zoom_center_y',
           'loudness_normalize',
+          'transcript_is_mock',
           'output_file_path',
           'adapter_mode',
           'export_notes',
@@ -480,6 +487,7 @@ export function getDb(): DatabaseSync {
             zoom_center_x REAL NOT NULL DEFAULT 0.5,
             zoom_center_y REAL NOT NULL DEFAULT 0.5,
             loudness_normalize INTEGER NOT NULL DEFAULT 1,
+            transcript_is_mock INTEGER NOT NULL DEFAULT 0,
             output_file_path TEXT NOT NULL DEFAULT '',
             adapter_mode TEXT NOT NULL DEFAULT 'mock',
             export_notes TEXT NOT NULL DEFAULT '',
@@ -1394,6 +1402,9 @@ interface RawClipRow {
   zoom_center_x: number;
   zoom_center_y: number;
   loudness_normalize?: number;
+  transcript_is_mock?: number;
+  sv_transcript_is_mock?: number | null;
+  sv_transcribed_device?: string | null;
   output_file_path: string;
   adapter_mode: 'mock' | 'local';
   export_notes: string;
@@ -1405,6 +1416,44 @@ interface RawClipCheckRow {
   clip_id: string;
   rule_id: string;
   checked: number;
+}
+
+function getCampaignMaxLengthSeconds(db: DatabaseSync, campaignId: string): number {
+  const ruleRows = db
+    .prepare('SELECT rule_text FROM campaign_rules WHERE campaign_id = ?')
+    .all(campaignId) as unknown as Array<{ rule_text: string }>;
+  return parseCampaignLengthBounds(ruleRows.map((r) => r.rule_text)).maxSeconds;
+}
+
+function resolveClipMockStatus(row: {
+  transcript_is_mock?: number | null;
+  sv_transcript_is_mock?: number | null;
+  sv_transcribed_device?: string | null;
+}): boolean {
+  return Boolean(
+    row.transcript_is_mock === 1 ||
+      row.sv_transcript_is_mock === 1 ||
+      (row.sv_transcribed_device || '').toLowerCase() === 'mock'
+  );
+}
+
+export function isClipMockTranscript(clipId: string): boolean {
+  const db = getDb();
+  const row = db
+    .prepare(`
+      SELECT c.transcript_is_mock, sv.transcript_is_mock AS sv_transcript_is_mock, sv.transcribed_device AS sv_transcribed_device
+      FROM clips c
+      LEFT JOIN source_videos sv ON sv.id = c.source_video_id
+      WHERE c.id = ?
+    `)
+    .get(clipId) as
+    | {
+        transcript_is_mock?: number | null;
+        sv_transcript_is_mock?: number | null;
+        sv_transcribed_device?: string | null;
+      }
+    | undefined;
+  return row ? resolveClipMockStatus(row) : false;
 }
 
 function getChecklistForClip(
@@ -1436,9 +1485,12 @@ function getChecklistForClip(
 export function listClips(campaignId?: string): Clip[] {
   const db = getDb();
   const baseQuery = `
-    SELECT c.*, camp.name AS campaign_name
+    SELECT c.*, camp.name AS campaign_name,
+      sv.transcript_is_mock AS sv_transcript_is_mock,
+      sv.transcribed_device AS sv_transcribed_device
     FROM clips c
     JOIN campaigns camp ON camp.id = c.campaign_id
+    LEFT JOIN source_videos sv ON sv.id = c.source_video_id
     ${campaignId ? 'WHERE c.campaign_id = ?' : ''}
     ORDER BY c.created_at DESC
   `;
@@ -1483,6 +1535,7 @@ export function listClips(campaignId?: string): Clip[] {
       zoomCenterX: Number.isFinite(Number(row.zoom_center_x)) ? Number(row.zoom_center_x) : 0.5,
       zoomCenterY: Number.isFinite(Number(row.zoom_center_y)) ? Number(row.zoom_center_y) : 0.5,
       loudnessNormalize: row.loudness_normalize === undefined || row.loudness_normalize === null ? true : row.loudness_normalize === 1,
+      transcriptIsMock: resolveClipMockStatus(row),
       outputFilePath: row.output_file_path,
       adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
       exportNotes: row.export_notes,
@@ -1497,9 +1550,12 @@ export function getClipById(id: string): Clip | null {
   const db = getDb();
   const row = db
     .prepare(`
-      SELECT c.*, camp.name AS campaign_name
+      SELECT c.*, camp.name AS campaign_name,
+        sv.transcript_is_mock AS sv_transcript_is_mock,
+        sv.transcribed_device AS sv_transcribed_device
       FROM clips c
       JOIN campaigns camp ON camp.id = c.campaign_id
+      LEFT JOIN source_videos sv ON sv.id = c.source_video_id
       WHERE c.id = ?
     `)
     .get(id) as unknown as RawClipRow | undefined;
@@ -1541,6 +1597,7 @@ export function getClipById(id: string): Clip | null {
     zoomCenterX: Number.isFinite(Number(row.zoom_center_x)) ? Number(row.zoom_center_x) : 0.5,
     zoomCenterY: Number.isFinite(Number(row.zoom_center_y)) ? Number(row.zoom_center_y) : 0.5,
     loudnessNormalize: row.loudness_normalize === undefined || row.loudness_normalize === null ? true : row.loudness_normalize === 1,
+    transcriptIsMock: resolveClipMockStatus(row),
     outputFilePath: row.output_file_path,
     adapterMode: row.adapter_mode === 'local' ? 'local' : 'mock',
     exportNotes: row.export_notes,
@@ -1557,10 +1614,32 @@ export function createClip(input: ClipCreateInput): Clip {
     throw new Error('Selected campaign does not exist.');
   }
 
+  const sourceVideo = input.sourceVideoId ? getSourceVideoById(input.sourceVideoId) : null;
+  const resolvedSourceDuration = toPositiveOrNull(input.sourceDuration) ?? sourceVideo?.durationSeconds ?? null;
+  const campaignMaxSeconds = getCampaignMaxLengthSeconds(db, input.campaignId);
+  const rawStart = Number.isFinite(Number(input.startSeconds)) ? Math.max(0, Number(input.startSeconds)) : 0;
+  const rawEnd = Number.isFinite(Number(input.endSeconds))
+    ? Math.max(rawStart + 1, Number(input.endSeconds))
+    : rawStart + Math.min(30, campaignMaxSeconds);
+  const clampedWindow = clampCandidateEditWindow({
+    currentStart: rawStart,
+    currentEnd: rawEnd,
+    patchStart: rawStart,
+    patchEnd: rawEnd,
+    sourceDuration: resolvedSourceDuration,
+    campaignMaxSeconds,
+  });
+
+  const isMockTranscript = Boolean(
+    input.transcriptIsMock ||
+      sourceVideo?.transcriptIsMock ||
+      (sourceVideo?.transcribedDevice || '').toLowerCase() === 'mock'
+  );
+
   const id = `clip_${crypto.randomUUID().slice(0, 10)}`;
   const now = new Date().toISOString();
-  const start = Math.max(0, Number(input.startSeconds) || 0);
-  const end = Math.max(start + 1, Number(input.endSeconds) || start + 30);
+  const start = clampedWindow.startSeconds;
+  const end = clampedWindow.endSeconds;
   const zoomMode: VideoZoomMode =
     input.zoomMode === 'slow-push' || input.zoomMode === 'punch-in' ? input.zoomMode : 'none';
   const layoutMode: VideoLayoutMode =
@@ -1595,8 +1674,8 @@ export function createClip(input: ClipCreateInput): Clip {
       caption_style, captions_enabled, crop_focus, crop_focus_x, crop_focus_version, trim_silence,
       hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path,
       key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y,
-      loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
+      loudness_normalize, transcript_is_mock, output_file_path, adapter_mode, export_notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'mock', '', ?, ?)
   `).run(
     id,
     input.campaignId,
@@ -1604,7 +1683,7 @@ export function createClip(input: ClipCreateInput): Clip {
     input.title.trim().slice(0, 140),
     input.sourceFileName.trim(),
     input.sourceFilePath.trim(),
-    toPositiveOrNull(input.sourceDuration),
+    resolvedSourceDuration,
     Math.round(start * 100) / 100,
     Math.round(end * 100) / 100,
     input.transcriptText.trim(),
@@ -1625,6 +1704,7 @@ export function createClip(input: ClipCreateInput): Clip {
     Math.round(zoomCenterX * 1000) / 1000,
     Math.round(zoomCenterY * 1000) / 1000,
     input.loudnessNormalize === false ? 0 : 1,
+    isMockTranscript ? 1 : 0,
     now,
     now
   );
@@ -1638,13 +1718,35 @@ export function updateClip(id: string, patch: ClipUpdateInput): Clip | null {
   const existing = getClipById(id);
   if (!existing) return null;
 
+  if ((patch.status === 'ready' || patch.status === 'posted') && existing.transcriptIsMock) {
+    throw new Error(MOCK_TRANSCRIPT_BLOCK_ERROR);
+  }
+
   const db = getDb();
   const nextTitle = typeof patch.title === 'string' && patch.title.trim() ? patch.title.trim().slice(0, 140) : existing.title;
-  const nextStart = patch.startSeconds !== undefined ? Math.max(0, Number(patch.startSeconds) || 0) : existing.startSeconds;
-  const nextEnd =
-    patch.endSeconds !== undefined
-      ? Math.max(nextStart + 0.5, Number(patch.endSeconds) || nextStart + 1)
-      : Math.max(nextStart + 0.5, existing.endSeconds);
+  const sourceVideo = existing.sourceVideoId ? getSourceVideoById(existing.sourceVideoId) : null;
+  const resolvedSourceDuration = existing.sourceDuration ?? sourceVideo?.durationSeconds ?? null;
+  let nextStart = existing.startSeconds;
+  let nextEnd = existing.endSeconds;
+  if (patch.startSeconds !== undefined || patch.endSeconds !== undefined) {
+    const campaignMaxSeconds = getCampaignMaxLengthSeconds(db, existing.campaignId);
+    const clamped = clampCandidateEditWindow({
+      currentStart: existing.startSeconds,
+      currentEnd: existing.endSeconds,
+      patchStart:
+        patch.startSeconds !== undefined && Number.isFinite(Number(patch.startSeconds))
+          ? Number(patch.startSeconds)
+          : undefined,
+      patchEnd:
+        patch.endSeconds !== undefined && Number.isFinite(Number(patch.endSeconds))
+          ? Number(patch.endSeconds)
+          : undefined,
+      sourceDuration: resolvedSourceDuration,
+      campaignMaxSeconds,
+    });
+    nextStart = clamped.startSeconds;
+    nextEnd = clamped.endSeconds;
+  }
   const nextTranscript = patch.transcriptText !== undefined ? patch.transcriptText : existing.transcriptText;
   const nextStyle = patch.captionStyle ?? existing.captionStyle;
   const nextCaptionsEnabled = patch.captionsEnabled !== undefined ? patch.captionsEnabled : existing.captionsEnabled;
@@ -1766,6 +1868,9 @@ export function markClipExported(
   adapterMode: 'mock' | 'local',
   exportNotes: string
 ): Clip | null {
+  if (isClipMockTranscript(id)) {
+    throw new Error(MOCK_TRANSCRIPT_BLOCK_ERROR);
+  }
   const db = getDb();
   const now = new Date().toISOString();
   const res = db
@@ -1815,6 +1920,9 @@ interface RawPublishQueueRow {
   allowed_platforms: string;
   clip_title: string;
   clip_status: ClipStatus;
+  clip_transcript_is_mock?: number | null;
+  sv_transcript_is_mock?: number | null;
+  sv_transcribed_device?: string | null;
   output_file_path: string;
   source_file_name: string;
   title: string;
@@ -1838,6 +1946,11 @@ function mapPublishQueueRow(row: RawPublishQueueRow): PublishQueueItem {
     campaignName: row.campaign_name,
     clipTitle: row.clip_title,
     clipStatus: row.clip_status,
+    clipTranscriptIsMock: resolveClipMockStatus({
+      transcript_is_mock: row.clip_transcript_is_mock,
+      sv_transcript_is_mock: row.sv_transcript_is_mock,
+      sv_transcribed_device: row.sv_transcribed_device,
+    }),
     outputFilePath: row.output_file_path,
     sourceFileName: row.source_file_name,
     allowedPlatforms: parsePlatforms(row.allowed_platforms),
@@ -1865,11 +1978,15 @@ export function listPublishQueueItems(): PublishQueueItem[] {
         camp.allowed_platforms AS allowed_platforms,
         c.title AS clip_title,
         c.status AS clip_status,
+        c.transcript_is_mock AS clip_transcript_is_mock,
+        sv.transcript_is_mock AS sv_transcript_is_mock,
+        sv.transcribed_device AS sv_transcribed_device,
         c.output_file_path AS output_file_path,
         c.source_file_name AS source_file_name
       FROM publish_queue_items q
       JOIN campaigns camp ON camp.id = q.campaign_id
       JOIN clips c ON c.id = q.clip_id
+      LEFT JOIN source_videos sv ON sv.id = c.source_video_id
       ORDER BY
         CASE q.review_status
           WHEN 'approved' THEN 0
@@ -1894,11 +2011,15 @@ export function getPublishQueueItemById(id: string): PublishQueueItem | null {
         camp.allowed_platforms AS allowed_platforms,
         c.title AS clip_title,
         c.status AS clip_status,
+        c.transcript_is_mock AS clip_transcript_is_mock,
+        sv.transcript_is_mock AS sv_transcript_is_mock,
+        sv.transcribed_device AS sv_transcribed_device,
         c.output_file_path AS output_file_path,
         c.source_file_name AS source_file_name
       FROM publish_queue_items q
       JOIN campaigns camp ON camp.id = q.campaign_id
       JOIN clips c ON c.id = q.clip_id
+      LEFT JOIN source_videos sv ON sv.id = c.source_video_id
       WHERE q.id = ?
     `)
     .get(id) as unknown as RawPublishQueueRow | undefined;
@@ -1911,6 +2032,9 @@ export function createPublishQueueItem(input: PublishQueueCreateInput): PublishQ
   const clip = getClipById(input.clipId);
   if (!clip) {
     throw new Error('Selected clip does not exist.');
+  }
+  if (clip.transcriptIsMock) {
+    throw new Error(MOCK_TRANSCRIPT_BLOCK_ERROR);
   }
 
   if (!ALL_PLATFORMS.includes(input.platform)) {
@@ -1993,6 +2117,9 @@ export function setPublishQueueApproval(id: string, approved: boolean): PublishQ
   if (existing.reviewStatus === 'posted') {
     throw new Error('Posted items cannot change approval status.');
   }
+  if (approved && (existing.clipTranscriptIsMock || isClipMockTranscript(existing.clipId))) {
+    throw new Error(MOCK_TRANSCRIPT_BLOCK_ERROR);
+  }
 
   const db = getDb();
   const now = new Date().toISOString();
@@ -2010,6 +2137,9 @@ export function setPublishQueueApproval(id: string, approved: boolean): PublishQ
 export function markPublishQueueItemPosted(id: string, postUrl: string): PublishQueueItem | null {
   const existing = getPublishQueueItemById(id);
   if (!existing) return null;
+  if (existing.clipTranscriptIsMock || isClipMockTranscript(existing.clipId)) {
+    throw new Error(MOCK_TRANSCRIPT_BLOCK_ERROR);
+  }
 
   if (existing.reviewStatus !== 'approved') {
     throw new Error('Review and approve this clip before marking it as posted.');
@@ -2594,8 +2724,8 @@ export function restoreWorkspaceBackup(raw: unknown): {
     }
 
     const insClip = db.prepare(`
-      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, crop_focus_x, crop_focus_version, trim_silence, hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path, key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y, loudness_normalize, output_file_path, adapter_mode, export_notes, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO clips (id, campaign_id, source_video_id, title, status, source_file_name, source_file_path, source_duration, start_seconds, end_seconds, transcript_text, caption_style, captions_enabled, crop_focus, crop_focus_x, crop_focus_version, trim_silence, hook_text, post_caption, zoom_mode, layout_mode, overlay_asset_path, key_moment_start, key_moment_end, key_moment_slow_mo, key_moment_zoom, zoom_center_x, zoom_center_y, loudness_normalize, transcript_is_mock, output_file_path, adapter_mode, export_notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const r of tables.clips) {
       const rawCropFocus = (r.crop_focus === 'left' || r.crop_focus === 'right' ? r.crop_focus : 'center') as CropFocus;
@@ -2605,12 +2735,20 @@ export function restoreWorkspaceBackup(raw: unknown): {
         r.crop_focus_x !== '' &&
         Number.isFinite(Number(r.crop_focus_x));
       const parsedCropX = hasNumericCropX ? Number(r.crop_focus_x) : undefined;
-      // Restore rule:
-      // - Legacy backups omit crop_focus_x OR hold default 0.5 paired with a 'left'/'right' label.
-      //   Map label -> x (left=0, center=0.5, right=1).
-      // - New backups with explicit slider coordinates (including 'center' at 0.5, or left/right at 0.22/0.78)
-      //   preserve that exact numeric crop_focus_x value.
+      const rawVersion = r.crop_focus_version;
+      const backupCropVersion =
+        rawVersion !== undefined && rawVersion !== null && rawVersion !== '' && Number.isFinite(Number(rawVersion))
+          ? Math.max(0, Math.floor(Number(rawVersion)))
+          : 0;
+      // Restore rule based on crop_focus_version:
+      // - Version 0 (legacy backups omitting crop_focus_version):
+      //   If crop_focus_x is missing OR equals sentinel 0.5 with ('left'|'right'), map label -> 0.0/1.0.
+      //   Otherwise preserve explicit numeric crop_focus_x. Upgrade row to crop_focus_version = 1.
+      // - Version >= 1 (slider-aware backups):
+      //   Preserve explicit numeric crop_focus_x directly—even if ('left'|'right') intentionally has x = 0.5.
+      //   Only fall back to label when crop_focus_x is missing/non-finite.
       const isLegacyLeftRightAtHalf =
+        backupCropVersion === 0 &&
         parsedCropX !== undefined &&
         Math.abs(parsedCropX - 0.5) < 0.0001 &&
         (rawCropFocus === 'left' || rawCropFocus === 'right');
@@ -2618,6 +2756,12 @@ export function restoreWorkspaceBackup(raw: unknown): {
         rawCropFocus,
         isLegacyLeftRightAtHalf ? undefined : parsedCropX
       );
+      const restoredVersion = backupCropVersion >= 1 ? backupCropVersion : 1;
+      const restoredStart = Number.isFinite(Number(r.start_seconds)) ? Math.max(0, Number(r.start_seconds)) : 0;
+      const restoredEnd =
+        r.end_seconds !== undefined && r.end_seconds !== null && Number.isFinite(Number(r.end_seconds))
+          ? Math.max(restoredStart + 0.5, Number(r.end_seconds))
+          : restoredStart + 30;
       insClip.run(
         String(r.id),
         String(r.campaign_id),
@@ -2627,13 +2771,14 @@ export function restoreWorkspaceBackup(raw: unknown): {
         String(r.source_file_name ?? ''),
         String(r.source_file_path ?? ''),
         toPositiveOrNull(r.source_duration),
-        Number(r.start_seconds ?? 0),
-        Number(r.end_seconds ?? 30),
+        restoredStart,
+        restoredEnd,
         String(r.transcript_text ?? ''),
         String(r.caption_style ?? 'bold-bottom'),
         Number(r.captions_enabled ?? 1),
         restoredCrop.cropFocus,
         restoredCrop.cropFocusX,
+        restoredVersion,
         Number(r.trim_silence ?? 0),
         String(r.hook_text ?? ''),
         String(r.post_caption ?? ''),
@@ -2647,6 +2792,9 @@ export function restoreWorkspaceBackup(raw: unknown): {
         Number(r.zoom_center_x ?? 0.5),
         Number(r.zoom_center_y ?? 0.5),
         r.loudness_normalize === undefined || r.loudness_normalize === null ? 1 : Number(r.loudness_normalize),
+        r.transcript_is_mock !== undefined && r.transcript_is_mock !== null
+          ? Number(r.transcript_is_mock) ? 1 : 0
+          : 0,
         String(r.output_file_path ?? ''),
         String(r.adapter_mode ?? 'mock'),
         String(r.export_notes ?? ''),

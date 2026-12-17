@@ -245,17 +245,36 @@ export async function runLayer1DeterministicChecks(params: {
     });
   }
 
-  // 4. Loudness (-15.5 to -12.5 LUFS, peak <= -1.0 dBTP) when normalized audio is present (Item 9: shared helper)
-  const normExpected =
-    params.loudnessNormalizeEnabled ?? manifest?.loudnessNormalization?.applied ?? false;
-  if (hasAudio && normExpected) {
+  // 4. Loudness (-15.5 to -12.5 LUFS, peak <= -1.0 dBTP) — never fail open when omitted or unverified.
+  const explicitLoudnessSetting =
+    params.loudnessNormalizeEnabled !== undefined
+      ? params.loudnessNormalizeEnabled
+      : manifest?.loudnessNormalization?.enabled;
+  if (!hasAudio) {
+    checks.push({
+      id: 'loudness_range',
+      label: 'Audio loudness',
+      status: 'info',
+      detail: 'No audio stream (video-only clip).',
+    });
+  } else if (explicitLoudnessSetting === false) {
+    checks.push({
+      id: 'loudness_range',
+      label: 'Audio loudness',
+      status: 'info',
+      detail: 'Loudness normalization disabled by clip settings.',
+    });
+  } else {
     const measured = await measureAudioLoudness(params.ffmpegPath, resolved);
     if (measured.ok && measured.lufs !== null && measured.truePeak !== null) {
       checks.push({
         id: 'loudness_range',
         label: 'Audio loudness',
         status: measured.inRange ? 'pass' : 'warn',
-        detail: `Measured ${measured.lufs.toFixed(1)} LUFS, ${measured.truePeak.toFixed(1)} dBTP (target -14 LUFS <= -1.0 dBTP).`,
+        detail:
+          explicitLoudnessSetting === undefined
+            ? `Loudness setting omitted; measured ${measured.lufs.toFixed(1)} LUFS, ${measured.truePeak.toFixed(1)} dBTP (target -14 LUFS <= -1.0 dBTP).`
+            : `Measured ${measured.lufs.toFixed(1)} LUFS, ${measured.truePeak.toFixed(1)} dBTP (target -14 LUFS <= -1.0 dBTP).`,
       });
     } else {
       checks.push({
@@ -265,13 +284,6 @@ export async function runLayer1DeterministicChecks(params: {
         detail: 'Audio loudness measurement failed (unmeasurable or silent track).',
       });
     }
-  } else if (!hasAudio) {
-    checks.push({
-      id: 'loudness_range',
-      label: 'Audio loudness',
-      status: 'info',
-      detail: 'No audio stream (video-only clip).',
-    });
   }
 
   // 5. Black opening & frozen first frames (>0.5s)
@@ -464,7 +476,11 @@ export async function runPostExportFinalCheck(params: {
   }
 
   const mediaInfo = await inspectLocalMediaFile(settings.ffmpegPath, resolvedExport).catch(() => null);
-  const duration = Math.max(1, mediaInfo?.durationSeconds || layer1.durationSeconds || 10);
+  const probedDur =
+    mediaInfo?.durationSeconds && mediaInfo.durationSeconds > 0
+      ? mediaInfo.durationSeconds
+      : layer1.durationSeconds;
+  const duration = Math.max(1, probedDur || 1);
 
   const rawTimestamps = [
     Math.min(0.4, Math.max(0.1, duration * 0.08)),

@@ -50,6 +50,7 @@ export interface ExportVerticalClipOptions {
   _testHooks?: {
     failBeforeFfmpeg?: 'after_hook' | 'after_srt' | 'after_ass';
     failRenameStage?: 'mp4' | 'srt' | 'manifest';
+    failRollbackRestoreStage?: 'mp4' | 'srt' | 'manifest';
     renameErrorCode?: 'EBUSY' | 'EPERM' | 'EACCES' | 'EXDEV';
     forceOutputProbeFailure?: boolean;
   };

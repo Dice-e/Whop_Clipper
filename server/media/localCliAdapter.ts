@@ -407,6 +407,81 @@ function parseFfprobeFps(rawRate?: string): number | null {
   return null;
 }
 
+export const SILENT_AUDIO_LUFS_THRESHOLD = -60;
+
+export async function probeClipAudioLoudness(
+  ffmpegPath: string,
+  inputPath: string,
+  startSeconds: number,
+  endSeconds: number,
+  audioStreamSpecifier: string
+): Promise<{
+  ok: boolean;
+  lufs: number | null;
+  maxVolume: number | null;
+  meanVolume: number | null;
+  isSilent: boolean;
+}> {
+  try {
+    const { stderr } = await execFileAsync(
+      ffmpegPath,
+      [
+        '-hide_banner',
+        '-nostats',
+        '-ss',
+        String(startSeconds),
+        '-to',
+        String(endSeconds),
+        '-i',
+        path.resolve(inputPath),
+        '-map',
+        audioStreamSpecifier,
+        '-vn',
+        '-af',
+        'volumedetect,loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json',
+        '-f',
+        'null',
+        '-',
+      ],
+      { maxBuffer: 8 * 1024 * 1024 }
+    );
+    const maxMatch = /max_volume:\s*(-?[\d.]+|-inf)\s*dB/i.exec(stderr);
+    const meanMatch = /mean_volume:\s*(-?[\d.]+|-inf)\s*dB/i.exec(stderr);
+    const rawMax = maxMatch ? Number(maxMatch[1]) : NaN;
+    const rawMean = meanMatch ? Number(meanMatch[1]) : NaN;
+    const maxVolume = Number.isFinite(rawMax) ? rawMax : null;
+    const meanVolume = Number.isFinite(rawMean) ? rawMean : null;
+
+    const jsonMatch = /\{[\s\S]*"input_i"[\s\S]*?\}/.exec(stderr);
+    const stats = jsonMatch
+      ? (JSON.parse(jsonMatch[0]) as { input_i?: string; input_tp?: string })
+      : null;
+    const rawLufs = stats ? Number(stats.input_i) : NaN;
+    const lufs = Number.isFinite(rawLufs) ? rawLufs : null;
+
+    const isSilent =
+      lufs === null ||
+      lufs < SILENT_AUDIO_LUFS_THRESHOLD ||
+      (maxVolume !== null && maxVolume <= -90);
+
+    return {
+      ok: true,
+      lufs,
+      maxVolume,
+      meanVolume,
+      isSilent,
+    };
+  } catch {
+    return {
+      ok: false,
+      lufs: null,
+      maxVolume: null,
+      meanVolume: null,
+      isSilent: true,
+    };
+  }
+}
+
 export async function measureAudioLoudness(
   ffmpegPath: string,
   filePath: string
@@ -1205,7 +1280,6 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
     );
 
     const tempFilesToCleanup: string[] = [tempOutputPath, tempManifestPath];
-    const backupFilesToCleanup: string[] = [];
 
     try {
       let duration = Math.max(1, options.endSeconds - options.startSeconds);
@@ -1529,7 +1603,9 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
           graphParts.push(`[vkm_s2]trim=start=${activeKmEnd.toFixed(3)},setpts=PTS-STARTPTS[vkm_p2]`);
         }
 
-        kmOutFps = Math.max(24, Math.min(60, Math.round(mediaInfo.fps ?? 30)));
+        if (mediaInfo.fps && Number.isFinite(mediaInfo.fps) && mediaInfo.fps > 0) {
+          kmOutFps = Math.max(24, Math.min(60, Math.round(mediaInfo.fps)));
+        }
         if (vConcatInputs.length > 1) {
           graphParts.push(
             `${vConcatInputs.join('')}concat=n=${vConcatInputs.length}:v=1:a=0${postChain}[vbase]`
@@ -1589,16 +1665,35 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         graphParts.push(`[1:v]scale=160:-1[logo]`, `[vbase][logo]overlay=x=W-w-44:y=60[vout]`);
       }
 
-      // Normalize audio to -14 LUFS / -1.5 dBTP when enabled and a decodable audio stream exists
+      // Detect silent/near-silent audio (< -60 LUFS or -inf) before applying loudnorm, because loudnorm on
+      // digital silence can emit NaN/+-Inf samples into AAC in newer FFmpeg builds. Also route through signed
+      // 32-bit integer PCM before float/AAC as defense-in-depth so non-finite samples can never reach the encoder.
       const loudnessEnabled = options.loudnessNormalize !== false;
+      let skipLoudnormDueToSilence = false;
+      if (mappedAudioSpec && loudnessEnabled && mediaInfo.audioStreamSpecifier) {
+        const audioProbe = await probeClipAudioLoudness(
+          settings.ffmpegPath,
+          resolvedInput,
+          options.startSeconds,
+          options.endSeconds,
+          mediaInfo.audioStreamSpecifier
+        );
+        if (audioProbe.isSilent) {
+          skipLoudnormDueToSilence = true;
+          adapterWarnings.push('Audio is silent or near-silent; loudness normalization skipped.');
+        }
+      }
+
       if (mappedAudioSpec) {
         const audioPadIn = mappedAudioSpec.startsWith('[') ? mappedAudioSpec : `[${mappedAudioSpec}]`;
-        if (loudnessEnabled) {
+        if (loudnessEnabled && !skipLoudnormDueToSilence) {
           graphParts.push(
-            `${audioPadIn}aresample=48000:async=1,asetnsamples=n=1024:p=0,asetpts=N/SR/TB,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[anorm]`
+            `${audioPadIn}aresample=48000:async=1,asetnsamples=n=1024:p=0,asetpts=N/SR/TB,loudnorm=I=-14:TP=-1.5:LRA=11,aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[anorm]`
           );
         } else {
-          graphParts.push(`${audioPadIn}aresample=48000[anorm]`);
+          graphParts.push(
+            `${audioPadIn}aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[anorm]`
+          );
         }
         mappedAudioSpec = '[anorm]';
       }
@@ -1654,6 +1749,8 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         adapterWarnings.push(
           'Loudness normalization not applied (disabled for this clip; exported audio at source gain).'
         );
+      } else if (skipLoudnormDueToSilence) {
+        loudnessApplied = false;
       } else {
         const measured = await measureAudioLoudness(settings.ffmpegPath, tempOutputPath);
         loudnessApplied = measured.inRange;
@@ -1756,7 +1853,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         }
       }
 
-      const backups: Array<{ origDest: string; backupPath: string }> = [];
+      const backups: Array<{ stage: 'mp4' | 'srt' | 'manifest'; origDest: string; backupPath: string }> = [];
       const newlyCommittedDests: string[] = [];
 
       const formatRenameError = (err: unknown): Error => {
@@ -1773,7 +1870,6 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         for (const op of destTargets) {
           if (fs.existsSync(op.dest)) {
             const backupPath = `${op.dest}.bak_${tempSuffix}`;
-            backupFilesToCleanup.push(backupPath);
             if (options._testHooks?.failRenameStage === op.stage && !op.temp) {
               const fakeErr = Object.assign(new Error(`Simulated ${op.stage} lock`), {
                 code: options._testHooks.renameErrorCode || 'EXDEV',
@@ -1781,7 +1877,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
               throw fakeErr;
             }
             fs.renameSync(op.dest, backupPath);
-            backups.push({ origDest: op.dest, backupPath });
+            backups.push({ stage: op.stage, origDest: op.dest, backupPath });
           }
         }
 
@@ -1801,6 +1897,17 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
         if (tempSrtPath && finalSrtPath && fs.existsSync(finalSrtPath)) {
           savedSrtPath = finalSrtPath;
         }
+
+        // Only delete .bak_* backups AFTER every Phase B file committed cleanly.
+        for (const bak of backups) {
+          try {
+            if (fs.existsSync(bak.backupPath)) {
+              fs.unlinkSync(bak.backupPath);
+            }
+          } catch {
+            // ignore post-commit backup cleanup failure
+          }
+        }
       } catch (commitErr) {
         // Rollback Phase B: remove partial newly renamed destinations
         for (const dest of [...newlyCommittedDests].reverse()) {
@@ -1810,17 +1917,32 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
             // ignore rollback unlink error
           }
         }
-        // Rollback Phase A: restore prior export files from backups
+        // Rollback Phase A: restore prior export files from backups.
+        // CRITICAL: Never delete any .bak_* file unless it has been restored to origDest.
+        const preservedBackups: string[] = [];
         for (const bak of [...backups].reverse()) {
           try {
+            if (options._testHooks?.failRollbackRestoreStage === bak.stage) {
+              throw new Error(`Simulated rollback restore failure at ${bak.stage}`);
+            }
             if (fs.existsSync(bak.backupPath) && !fs.existsSync(bak.origDest)) {
               fs.renameSync(bak.backupPath, bak.origDest);
+            } else if (fs.existsSync(bak.backupPath)) {
+              preservedBackups.push(bak.backupPath);
             }
           } catch {
-            // ignore rollback restore error
+            if (fs.existsSync(bak.backupPath)) {
+              preservedBackups.push(bak.backupPath);
+            }
           }
         }
-        throw formatRenameError(commitErr);
+        const formatted = formatRenameError(commitErr);
+        if (preservedBackups.length > 0) {
+          throw new Error(
+            `${formatted.message} Previous export backup preserved at: ${preservedBackups.join(', ')}`
+          );
+        }
+        throw formatted;
       }
 
       const activeEffects = [
@@ -1846,7 +1968,9 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
           : loudnessApplied
             ? '-14 LUFS audio (48kHz stereo)'
             : loudnessEnabled
-              ? 'loudness norm unapplied'
+              ? skipLoudnormDueToSilence
+                ? 'loudness norm skipped (silent/near-silent audio)'
+                : 'loudness norm unapplied'
               : 'raw audio (48kHz stereo, loudness norm off)',
         validOverlay ? 'logo overlay' : '',
         trim ? 'silence-trimmed' : '',
@@ -1864,7 +1988,7 @@ export class LocalCliMediaProcessorAdapter implements MediaProcessorAdapter {
           (exportWarnings.length > 0 ? ` Warnings: ${exportWarnings.join(' ')}` : ''),
       };
     } finally {
-      for (const tempFile of [...tempFilesToCleanup, ...backupFilesToCleanup]) {
+      for (const tempFile of tempFilesToCleanup) {
         try {
           if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
         } catch {

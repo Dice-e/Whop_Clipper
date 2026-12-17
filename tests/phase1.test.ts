@@ -925,7 +925,7 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
       `Expected probe failure warning, got ${JSON.stringify(probeFailExport.manifest?.exportWarnings)}`
     );
 
-    // Item 9: Silent audio track fails loudnorm verification -> applied=false + warning
+    // Item 9 & Silent-Audio Guard: Digital silence skips loudnorm cleanly (preventing NaN/Inf AAC crash on FFmpeg 7/8) -> applied=false + warning
     const silentAudioSrc = path.join(TEST_ROOT, 'silent_audio_src.mp4');
     await execFileAsync('ffmpeg', [
       '-y',
@@ -949,9 +949,78 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
       loudnessNormalize: true,
     });
     assert.equal(silentLoudExport.manifest?.loudnessNormalization?.applied, false);
+    const silentStreams = await probeStreams('ffprobe', silentLoudExport.outputPath);
+    assert.equal(silentStreams.audioCodec, 'aac', 'Silent export must still contain a valid AAC audio stream');
     assert.ok(
-      silentLoudExport.manifest?.exportWarnings?.some((w) => w.includes('Loudness normalization could not be applied')),
-      `Expected loudness failure warning on silent track, got ${JSON.stringify(silentLoudExport.manifest?.exportWarnings)}`
+      silentLoudExport.manifest?.exportWarnings?.some((w) =>
+        w.includes('Audio is silent or near-silent; loudness normalization skipped.')
+      ),
+      `Expected silent skip warning on digital silence track, got ${JSON.stringify(silentLoudExport.manifest?.exportWarnings)}`
+    );
+
+    // Near-silent boundary test below -60 LUFS (-68 dBFS tone) -> skips loudnorm + emits warning
+    const belowThresholdSrc = path.join(TEST_ROOT, 'below_threshold_68dbfs.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=#224466:s=1920x1080:d=3.0:r=30',
+      '-f', 'lavfi', '-i', 'aevalsrc=0.000398*sin(2*PI*440*t):s=48000:c=stereo:d=3.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '128k',
+      belowThresholdSrc,
+    ]);
+    const belowThresholdExport = await adapter.exportVerticalClip({
+      inputPath: belowThresholdSrc,
+      outputFileName: 'below_threshold_loudnorm.mp4',
+      startSeconds: 0,
+      endSeconds: 2.5,
+      captionsEnabled: false,
+      captionStyle: 'bold-bottom',
+      transcriptText: '',
+      cropFocus: 'center',
+      cropFocusX: 0.5,
+      trimSilence: false,
+      loudnessNormalize: true,
+    });
+    assert.equal(belowThresholdExport.manifest?.loudnessNormalization?.applied, false);
+    assert.ok(
+      belowThresholdExport.manifest?.exportWarnings?.some((w) =>
+        w.includes('Audio is silent or near-silent; loudness normalization skipped.')
+      ),
+      `Expected silent skip warning for -68 dBFS source, got ${JSON.stringify(belowThresholdExport.manifest?.exportWarnings)}`
+    );
+
+    // Near-silent boundary test above -60 LUFS (-52 dBFS tone) -> applies loudnorm to ~-14 LUFS
+    const aboveThresholdSrc = path.join(TEST_ROOT, 'above_threshold_52dbfs.mp4');
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=#224466:s=1920x1080:d=3.0:r=30',
+      '-f', 'lavfi', '-i', 'aevalsrc=0.00251*sin(2*PI*440*t):s=48000:c=stereo:d=3.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-b:a', '128k',
+      aboveThresholdSrc,
+    ]);
+    const aboveThresholdExport = await adapter.exportVerticalClip({
+      inputPath: aboveThresholdSrc,
+      outputFileName: 'above_threshold_loudnorm.mp4',
+      startSeconds: 0,
+      endSeconds: 2.5,
+      captionsEnabled: false,
+      captionStyle: 'bold-bottom',
+      transcriptText: '',
+      cropFocus: 'center',
+      cropFocusX: 0.5,
+      trimSilence: false,
+      loudnessNormalize: true,
+    });
+    assert.equal(
+      aboveThresholdExport.manifest?.loudnessNormalization?.applied,
+      true,
+      `Expected quiet audible source (-52 dBFS > -60 LUFS) to normalize cleanly; warnings=${JSON.stringify(aboveThresholdExport.manifest?.exportWarnings)}`
+    );
+    const aboveLoudness = await analyzeLoudness('ffmpeg', aboveThresholdExport.outputPath);
+    assert.ok(
+      aboveLoudness.inputI >= -15.5 && aboveLoudness.inputI <= -12.5,
+      `Expected normalized -52 dBFS tone near -14 LUFS, got ${aboveLoudness.inputI}`
     );
 
     // Item 13: Pre-FFmpeg write failures clean up ALL temp text/SRT/ASS files
@@ -1015,7 +1084,7 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
       `Fresh atomic commit failure left files behind: ${JSON.stringify(freshFailLeftovers)}`
     );
 
-    // Overwriting an existing valid set: if SRT rename fails, previous MP4+SRT+manifest set stays completely untouched
+    // Overwriting an existing valid set: if rename fails at ANY stage (mp4, srt, manifest), previous MP4+SRT+manifest set stays completely untouched
     const seedSet = await adapter.exportVerticalClip({
       inputPath: normalSrc,
       outputFileName: 'atomic_existing_set.mp4',
@@ -1033,6 +1102,54 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
     const origSrtText = fs.readFileSync(seedSet.srtPath!, 'utf8');
     const origManifestText = fs.readFileSync(seedSet.manifestPath!, 'utf8');
 
+    for (const failStage of ['mp4', 'srt', 'manifest'] as const) {
+      await assert.rejects(
+        () =>
+          adapter.exportVerticalClip({
+            inputPath: normalSrc,
+            outputFileName: 'atomic_existing_set.mp4',
+            startSeconds: 1.0,
+            endSeconds: 4.5,
+            captionsEnabled: true,
+            captionStyle: 'bold-bottom',
+            transcriptText: `Updated transcript rollback test at ${failStage}`,
+            cropFocus: 'right',
+            trimSilence: false,
+            loudnessNormalize: true,
+            _testHooks: { failRenameStage: failStage },
+          }),
+        new RegExp(`Simulated ${failStage} rename failure`)
+      );
+      assert.deepEqual(
+        fs.readFileSync(seedSet.outputPath),
+        origMp4Buf,
+        `Rollback after ${failStage} failure must restore exact prior MP4 bytes`
+      );
+      assert.equal(
+        fs.readFileSync(seedSet.srtPath!, 'utf8'),
+        origSrtText,
+        `Rollback after ${failStage} failure must restore exact prior SRT`
+      );
+      assert.equal(
+        fs.readFileSync(seedSet.manifestPath!, 'utf8'),
+        origManifestText,
+        `Rollback after ${failStage} failure must restore exact prior manifest`
+      );
+      const setLeftovers = fs
+        .readdirSync(TEST_OUT_DIR)
+        .filter(
+          (f) =>
+            f.startsWith('atomic_existing_set') &&
+            !['atomic_existing_set.mp4', 'atomic_existing_set.srt', 'atomic_existing_set.export.json'].includes(f)
+        );
+      assert.deepEqual(
+        setLeftovers,
+        [],
+        `Rollback (${failStage}) left extra backup/temp files behind: ${JSON.stringify(setLeftovers)}`
+      );
+    }
+
+    // Double failure: commit fails at srt AND rollback restore fails at mp4 -> .bak_ file MUST remain on disk with recovery path in error
     await assert.rejects(
       () =>
         adapter.exportVerticalClip({
@@ -1042,25 +1159,36 @@ describe('Phase 1: Clean Edit preset, loudness normalization, ASS captions, side
           endSeconds: 4.5,
           captionsEnabled: true,
           captionStyle: 'bold-bottom',
-          transcriptText: 'Updated transcript should roll back',
+          transcriptText: 'Updated transcript double failure test',
           cropFocus: 'right',
           trimSilence: false,
           loudnessNormalize: true,
-          _testHooks: { failRenameStage: 'srt' },
+          _testHooks: { failRenameStage: 'srt', failRollbackRestoreStage: 'mp4' },
         }),
-      /Simulated srt rename failure/
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return (
+          msg.includes('Simulated srt rename failure') &&
+          msg.includes('Previous export backup preserved at:') &&
+          msg.includes('.bak_')
+        );
+      }
     );
-    assert.deepEqual(fs.readFileSync(seedSet.outputPath), origMp4Buf, 'Rollback must restore exact prior MP4 bytes');
-    assert.equal(fs.readFileSync(seedSet.srtPath!, 'utf8'), origSrtText, 'Rollback must restore exact prior SRT');
-    assert.equal(fs.readFileSync(seedSet.manifestPath!, 'utf8'), origManifestText, 'Rollback must restore exact prior manifest');
-    const setLeftovers = fs
+    const preservedBackups = fs
       .readdirSync(TEST_OUT_DIR)
-      .filter(
-        (f) =>
-          f.startsWith('atomic_existing_set') &&
-          !['atomic_existing_set.mp4', 'atomic_existing_set.srt', 'atomic_existing_set.export.json'].includes(f)
-      );
-    assert.deepEqual(setLeftovers, [], `Rollback left extra backup/temp files behind: ${JSON.stringify(setLeftovers)}`);
+      .filter((f) => f.startsWith('atomic_existing_set.mp4.bak_'));
+    assert.equal(
+      preservedBackups.length,
+      1,
+      `Double-failure rollback must preserve .mp4.bak_* on disk instead of deleting it; found=${JSON.stringify(preservedBackups)}`
+    );
+    assert.deepEqual(
+      fs.readFileSync(path.join(TEST_OUT_DIR, preservedBackups[0])),
+      origMp4Buf,
+      'Preserved .mp4.bak_* must retain the intact prior export bytes'
+    );
+    // Restore preserved backup back for the subsequent EBUSY test
+    fs.renameSync(path.join(TEST_OUT_DIR, preservedBackups[0]), seedSet.outputPath);
 
     // Item 16: EBUSY on open target file produces clear actionable message & leaves set intact
     await assert.rejects(

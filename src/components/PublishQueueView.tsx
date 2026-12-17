@@ -178,7 +178,10 @@ export function PublishQueueView({
   }, [items]);
 
   function openNewQueueModal() {
-    const preferredClip = clips.find((c) => c.status === 'ready') ?? clips[0];
+    const preferredClip =
+      clips.find((c) => c.status === 'ready' && !c.transcriptIsMock) ??
+      clips.find((c) => !c.transcriptIsMock) ??
+      clips[0];
     setNewClipId(preferredClip?.id ?? '');
     setNewTitle(preferredClip?.title ?? '');
     setNewCaption(preferredClip?.postCaption || preferredClip?.transcriptText || '');
@@ -641,6 +644,11 @@ export function PublishQueueView({
                 </div>
 
                 <div className="p-5 space-y-6">
+                  {activeItem.clipTranscriptIsMock && (
+                    <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+                      Mock transcript (preview only): approval and posting are disabled until this clip is re-transcribed and exported locally with faster-whisper.
+                    </div>
+                  )}
                   {/* Post Metadata Editor */}
                   <div className="space-y-4">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -788,12 +796,18 @@ export function PublishQueueView({
                       {activeItem.reviewStatus === 'pending_review' ? (
                         <button
                           type="button"
-                          disabled={approving}
+                          disabled={approving || Boolean(activeItem.clipTranscriptIsMock)}
                           onClick={() => handleApprovalToggle(true)}
                           className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors whitespace-nowrap"
                         >
                           <ShieldCheck className="h-3.5 w-3.5" />
-                          <span>{approving ? 'Approving...' : 'Approve for Posting'}</span>
+                          <span>
+                            {activeItem.clipTranscriptIsMock
+                              ? 'Preview Only (Mock)'
+                              : approving
+                                ? 'Approving...'
+                                : 'Approve for Posting'}
+                          </span>
                         </button>
                       ) : activeItem.reviewStatus === 'approved' ? (
                         <button
@@ -1005,11 +1019,17 @@ export function PublishQueueView({
                             </div>
                             <button
                               type="submit"
-                              disabled={posting}
+                              disabled={posting || Boolean(activeItem.clipTranscriptIsMock)}
                               className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                             >
                               <Send className="h-3.5 w-3.5" />
-                              <span>{posting ? 'Recording...' : 'Mark as Posted'}</span>
+                              <span>
+                                {activeItem.clipTranscriptIsMock
+                                  ? 'Preview Only (Mock)'
+                                  : posting
+                                    ? 'Recording...'
+                                    : 'Mark as Posted'}
+                              </span>
                             </button>
                           </div>
                         </form>
@@ -1086,11 +1106,22 @@ export function PublishQueueView({
                   className="w-full rounded-md border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs text-slate-100 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                 >
                   {clips.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.title} ({c.status === 'ready' ? 'Ready 9:16' : c.status})
+                    <option key={c.id} value={c.id} disabled={Boolean(c.transcriptIsMock)}>
+                      {c.title} (
+                      {c.transcriptIsMock
+                        ? 'Mock transcript — preview only'
+                        : c.status === 'ready'
+                          ? 'Ready 9:16'
+                          : c.status}
+                      )
                     </option>
                   ))}
                 </select>
+                {clips.find((c) => c.id === newClipId)?.transcriptIsMock && (
+                  <p className="mt-1.5 text-[11px] text-amber-300">
+                    Mock transcript (preview only): switch to Local mode with faster-whisper before queuing for publish.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -1178,7 +1209,11 @@ export function PublishQueueView({
                 </button>
                 <button
                   type="submit"
-                  disabled={creatingQueueItem || !newClipId}
+                  disabled={
+                    creatingQueueItem ||
+                    !newClipId ||
+                    Boolean(clips.find((c) => c.id === newClipId)?.transcriptIsMock)
+                  }
                   className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
                 >
                   {creatingQueueItem ? 'Adding...' : 'Add to Queue'}

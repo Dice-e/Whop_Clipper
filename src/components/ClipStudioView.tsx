@@ -913,9 +913,16 @@ export function ClipStudioView({
   }
 
   async function handleBatchExportSelectedClips() {
-    const targetIds = clips.filter((c) => selectedClipIds[c.id]).map((c) => c.id);
+    const selected = clips.filter((c) => selectedClipIds[c.id]);
+    const targetIds = selected.map((c) => c.id);
     if (targetIds.length === 0) {
       setError('Select one or more clips in the Clips list first.');
+      return;
+    }
+    if (selected.some((c) => c.transcriptIsMock)) {
+      setError(
+        'Mock transcript (preview only): unselect preview-only clips before batch exporting or building a Posting Pack.'
+      );
       return;
     }
 
@@ -954,14 +961,25 @@ export function ClipStudioView({
   }
 
   async function handleBuildPostingPack() {
-    const checkedIds = clips.filter((c) => selectedClipIds[c.id]).map((c) => c.id);
+    const checked = clips.filter((c) => selectedClipIds[c.id]);
+    if (checked.some((c) => c.transcriptIsMock)) {
+      setError(
+        'Mock transcript (preview only): unselect preview-only clips before building a Posting Pack.'
+      );
+      return;
+    }
     const targetIds =
-      checkedIds.length > 0
-        ? checkedIds
-        : clips.filter((c) => c.status === 'ready').map((c) => c.id);
-    const fallbackIds = targetIds.length > 0 ? targetIds : activeClip ? [activeClip.id] : [];
+      checked.length > 0
+        ? checked.map((c) => c.id)
+        : clips.filter((c) => c.status === 'ready' && !c.transcriptIsMock).map((c) => c.id);
+    const fallbackIds =
+      targetIds.length > 0
+        ? targetIds
+        : activeClip && !activeClip.transcriptIsMock
+          ? [activeClip.id]
+          : [];
     if (fallbackIds.length === 0) {
-      setError('Create or select at least one clip to generate a Posting Pack.');
+      setError('Create or select at least one real-transcript clip to generate a Posting Pack.');
       return;
     }
 
@@ -995,19 +1013,38 @@ export function ClipStudioView({
   ) {
     setError(null);
     setNotice(null);
+    const isMockVideo = Boolean(
+      video.transcriptIsMock ||
+        video.transcribedDevice.toLowerCase() === 'mock' ||
+        video.segments.some((s) => s.isMock) ||
+        segment?.isMock
+    );
+    if (isMockVideo) {
+      setError(
+        'Mock transcript (preview only): switch to Local mode with faster-whisper before creating exportable clips.'
+      );
+      return;
+    }
+
     const targetCampaignId = selectedCampaignId || video.campaignId || campaigns[0]?.id;
     if (!targetCampaignId) {
       setError('Create a campaign first so the clip can load its campaign rules checklist.');
       return;
     }
 
+    const targetCampaign = campaigns.find((c) => c.id === targetCampaignId);
+    const { maxSeconds: campaignMaxSeconds } = parseCampaignLengthBounds(
+      (targetCampaign?.rules ?? []).map((r) => r.ruleText)
+    );
+    const manualDefaultSpan = Math.min(campaignMaxSeconds ?? 30, 30);
     const startSeconds = segment ? segment.startSeconds : 0;
     const endSeconds = segment
       ? segment.endSeconds
-      : Math.min(30, Math.max(5, video.durationSeconds || 30));
+      : video.durationSeconds !== null && video.durationSeconds > 0
+        ? Math.min(manualDefaultSpan, Math.max(1, video.durationSeconds))
+        : manualDefaultSpan;
 
     try {
-      const targetCampaign = campaigns.find((c) => c.id === targetCampaignId);
       const created = await createClipApi({
         campaignId: targetCampaignId,
         sourceVideoId: video.id,
@@ -1812,11 +1849,29 @@ export function ClipStudioView({
                         </button>
                         <button
                           type="button"
+                          disabled={Boolean(
+                            vid.transcriptIsMock ||
+                              vid.transcribedDevice.toLowerCase() === 'mock' ||
+                              vid.segments.some((s) => s.isMock)
+                          )}
                           onClick={() => handleCreateClipFromSegment(vid)}
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#0B0F17] px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 transition-colors"
+                          title={
+                            vid.transcriptIsMock ||
+                            vid.transcribedDevice.toLowerCase() === 'mock' ||
+                            vid.segments.some((s) => s.isMock)
+                              ? 'Mock transcript is preview-only; switch to Local mode with faster-whisper.'
+                              : undefined
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#0B0F17] px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                         >
                           <Scissors className="h-3.5 w-3.5" />
-                          <span>Manual Clip</span>
+                          <span>
+                            {vid.transcriptIsMock ||
+                            vid.transcribedDevice.toLowerCase() === 'mock' ||
+                            vid.segments.some((s) => s.isMock)
+                              ? 'Preview Only (Mock)'
+                              : 'Manual Clip'}
+                          </span>
                         </button>
                       </div>
                       {/* Per-Video Names & Jargon Hints */}
@@ -2306,14 +2361,21 @@ export function ClipStudioView({
 
                         <span
                           className={`inline-flex items-center gap-1 text-xs font-medium shrink-0 ${
-                            clip.status === 'ready'
-                              ? 'text-emerald-400'
-                              : clip.status === 'posted'
-                                ? 'text-blue-400'
-                                : 'text-amber-400'
+                            clip.transcriptIsMock
+                              ? 'text-amber-300'
+                              : clip.status === 'ready'
+                                ? 'text-emerald-400'
+                                : clip.status === 'posted'
+                                  ? 'text-blue-400'
+                                  : 'text-amber-400'
                           }`}
                         >
-                          {clip.status === 'ready' ? (
+                          {clip.transcriptIsMock ? (
+                            <>
+                              <AlertTriangle className="h-3.5 w-3.5" />
+                              <span>Preview Only (Mock)</span>
+                            </>
+                          ) : clip.status === 'ready' ? (
                             <>
                               <CheckCircle2 className="h-3.5 w-3.5" />
                               <span>Ready 9:16</span>
@@ -2445,6 +2507,14 @@ export function ClipStudioView({
               </div>
 
               <div className="p-5 space-y-6">
+                {activeClip.transcriptIsMock && (
+                  <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 flex items-center gap-2 text-xs text-amber-200">
+                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+                    <span>
+                      Mock transcript (preview only): export, Auto-Edit, Posting Pack, and Publish Queue are disabled until this source video is transcribed locally with faster-whisper.
+                    </span>
+                  </div>
+                )}
                 {/* 9:16 Monitor + Time Trimmer */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
                   {/* 9:16 Vertical Preview */}
@@ -2798,12 +2868,18 @@ export function ClipStudioView({
                         <div className="flex items-center gap-2 flex-wrap">
                           <button
                             type="button"
-                            disabled={autoEditingActiveClip}
+                            disabled={autoEditingActiveClip || Boolean(activeClip.transcriptIsMock)}
                             onClick={handleAutoEditActiveClip}
                             className="inline-flex items-center gap-1.5 rounded-md border border-blue-500/40 bg-blue-600/15 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-600/25 disabled:opacity-50 transition-colors"
                           >
                             <Sparkles className="h-3 w-3" />
-                            <span>{autoEditingActiveClip ? 'Auto-Editing...' : 'Auto-Edit'}</span>
+                            <span>
+                              {activeClip.transcriptIsMock
+                                ? 'Auto-Edit Disabled (Mock)'
+                                : autoEditingActiveClip
+                                  ? 'Auto-Editing...'
+                                  : 'Auto-Edit'}
+                            </span>
                           </button>
                           <button
                             type="button"
@@ -3866,22 +3942,31 @@ export function ClipStudioView({
                   {activeClip.status === 'ready' && onSendToPublishQueue && (
                     <button
                       type="button"
+                      disabled={Boolean(activeClip.transcriptIsMock)}
                       onClick={() => onSendToPublishQueue(activeClip)}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/12 px-3.5 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 transition-colors whitespace-nowrap"
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/12 px-3.5 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-45 transition-colors whitespace-nowrap"
                     >
                       <ListChecks className="h-3.5 w-3.5" />
-                      <span>Queue for Publishing</span>
+                      <span>
+                        {activeClip.transcriptIsMock ? 'Queue Disabled (Mock)' : 'Queue for Publishing'}
+                      </span>
                     </button>
                   )}
 
                   <button
                     type="button"
-                    disabled={exportingClip || autoEditingActiveClip}
+                    disabled={exportingClip || autoEditingActiveClip || Boolean(activeClip.transcriptIsMock)}
                     onClick={handleExportClip}
                     className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors whitespace-nowrap"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>{exportingClip ? 'Exporting 9:16...' : 'Export 9:16 Clip'}</span>
+                    <span>
+                      {activeClip.transcriptIsMock
+                        ? 'Preview Only (Mock)'
+                        : exportingClip
+                          ? 'Exporting 9:16...'
+                          : 'Export 9:16 Clip'}
+                    </span>
                   </button>
                 </div>
               </div>

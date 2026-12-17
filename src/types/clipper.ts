@@ -248,6 +248,7 @@ export interface Clip {
   outputFilePath: string;
   adapterMode: 'mock' | 'local';
   exportNotes: string;
+  transcriptIsMock?: boolean;
   ruleChecklist: ClipRuleChecklistItem[];
   createdAt: string;
   updatedAt: string;
@@ -280,6 +281,7 @@ export interface ClipCreateInput {
   zoomCenterX?: number;
   zoomCenterY?: number;
   loudnessNormalize?: boolean;
+  transcriptIsMock?: boolean;
 }
 
 export interface ClipUpdateInput {
@@ -476,6 +478,7 @@ export interface PublishQueueItem {
   campaignName: string;
   clipTitle: string;
   clipStatus: ClipStatus;
+  clipTranscriptIsMock?: boolean;
   outputFilePath: string;
   sourceFileName: string;
   allowedPlatforms: Platform[];

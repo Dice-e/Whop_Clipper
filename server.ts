@@ -25,12 +25,14 @@ import {
   getEarningsLedger,
   getPublishQueueItemById,
   getSourceVideoById,
+  isClipMockTranscript,
   listCampaigns,
   listClips,
   listPublishQueueItems,
   listSourceVideos,
   markClipExported,
   markPublishQueueItemPosted,
+  MOCK_TRANSCRIPT_BLOCK_ERROR,
   restoreWorkspaceBackup,
   saveSourceVideoTranscript,
   setClipRuleChecked,
@@ -43,6 +45,7 @@ import {
   validateCampaignInput,
   validateCampaignUpdateInput,
 } from './server/db.ts';
+import { clampCandidateEditWindow, parseCampaignLengthBounds } from './src/shared/clipRules.ts';
 import { runScopedAppAssistant } from './server/integrations/appAssistant.ts';
 import {
   applyTranscriptCorrections,
@@ -654,7 +657,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
 
       res.status(201).json({ clip });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create clip.' });
+      const msg = err instanceof Error ? err.message : 'Failed to create clip.';
+      const status =
+        msg.includes('campaign does not exist') || msg === MOCK_TRANSCRIPT_BLOCK_ERROR ? 400 : 500;
+      res.status(status).json({ error: msg });
     }
   });
 
@@ -732,7 +738,8 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       }
       res.json({ clip: updated });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update clip.' });
+      const msg = err instanceof Error ? err.message : 'Failed to update clip.';
+      res.status(msg === MOCK_TRANSCRIPT_BLOCK_ERROR ? 400 : 500).json({ error: msg });
     }
   });
 
@@ -740,19 +747,46 @@ export function createApp(options: { localOnly?: boolean } = {}) {
     try {
       const body = (req.body ?? {}) as {
         videoId?: unknown;
+        campaignId?: unknown;
         startSeconds?: unknown;
         endSeconds?: unknown;
         sourceDuration?: unknown;
       };
       const video = typeof body.videoId === 'string' && body.videoId ? getSourceVideoById(body.videoId) : null;
+      const campaignId =
+        (typeof body.campaignId === 'string' && body.campaignId.trim()) || video?.campaignId || '';
+      const campaign = campaignId ? getCampaignById(campaignId) : null;
+      const { maxSeconds: campaignMaxSeconds } = parseCampaignLengthBounds(
+        campaign?.rules.map((r) => r.ruleText) ?? []
+      );
+      const rawBodyDuration = Number(body.sourceDuration);
+      const knownSourceDuration =
+        Number.isFinite(rawBodyDuration) && rawBodyDuration > 0
+          ? rawBodyDuration
+          : video?.durationSeconds && video.durationSeconds > 0
+            ? video.durationSeconds
+            : null;
+      const rawStart = Number.isFinite(Number(body.startSeconds)) ? Math.max(0, Number(body.startSeconds)) : 0;
+      const rawEnd = Number.isFinite(Number(body.endSeconds))
+        ? Math.max(rawStart + 1, Number(body.endSeconds))
+        : rawStart + Math.min(30, campaignMaxSeconds);
+      const clamped = clampCandidateEditWindow({
+        currentStart: rawStart,
+        currentEnd: rawEnd,
+        patchStart: rawStart,
+        patchEnd: rawEnd,
+        sourceDuration: knownSourceDuration,
+        campaignMaxSeconds,
+      });
       const settings = getPublicLocalSettings();
       const resolvedInput = video?.filePath ? path.resolve(video.filePath) : '';
       const hasLocal = Boolean(settings.mediaMode === 'local' && resolvedInput && fs.existsSync(resolvedInput));
       const snapped = await refineClipBoundaries({
-        startSeconds: Number(body.startSeconds) || 0,
-        endSeconds: Number(body.endSeconds) || 30,
-        sourceDuration: Number(body.sourceDuration) || video?.durationSeconds || Number(body.endSeconds) || 30,
+        startSeconds: clamped.startSeconds,
+        endSeconds: clamped.endSeconds,
+        sourceDuration: knownSourceDuration ?? clamped.endSeconds,
         segments: video?.segments,
+        maxDurationSeconds: campaignMaxSeconds,
         ffmpegPath: hasLocal ? settings.ffmpegPath : undefined,
         inputPath: hasLocal ? resolvedInput : undefined,
       });
@@ -918,6 +952,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
         res.status(404).json({ error: 'Clip not found.' });
         return;
       }
+      if (clip.transcriptIsMock || isClipMockTranscript(clip.id)) {
+        res.status(400).json({ error: MOCK_TRANSCRIPT_BLOCK_ERROR });
+        return;
+      }
 
       const settings = getPublicLocalSettings();
       const campaignClips = listClips(clip.campaignId);
@@ -991,8 +1029,11 @@ export function createApp(options: { localOnly?: boolean } = {}) {
               hookText: clip.hookText,
               requiredOverlayText: campaign?.requiredOverlayText || '',
               expectedDurationSeconds:
-                exportRes.manifest?.plannedDurationSeconds ?? exportRes.durationSeconds ?? undefined,
-              loudnessNormalizeEnabled: Boolean(exportRes.manifest?.loudnessNormalization?.applied),
+                exportRes.manifest?.plannedDurationSeconds ?? undefined,
+              loudnessNormalizeEnabled:
+                exportRes.manifest?.loudnessNormalization?.enabled !== undefined
+                  ? exportRes.manifest.loudnessNormalization.enabled
+                  : clip.loudnessNormalize,
               captionsEnabled: clip.captionsEnabled,
               hasSpeech: clip.transcriptText.trim().length > 0,
               firstSpeechOffsetSeconds: firstSpeechOffset,
@@ -1108,7 +1149,10 @@ export function createApp(options: { localOnly?: boolean } = {}) {
               hookText: clip.hookText,
               requiredOverlayText: campaign?.requiredOverlayText || '',
               expectedDurationSeconds: expectedDurationForCheck,
-              loudnessNormalizeEnabled: manifest ? Boolean(manifest.loudnessNormalization?.applied) : undefined,
+              loudnessNormalizeEnabled:
+                manifest?.loudnessNormalization?.enabled !== undefined
+                  ? manifest.loudnessNormalization.enabled
+                  : clip.loudnessNormalize,
               captionsEnabled: clip.captionsEnabled,
               hasSpeech: clip.transcriptText.trim().length > 0,
               firstSpeechOffsetSeconds:
@@ -1171,9 +1215,8 @@ export function createApp(options: { localOnly?: boolean } = {}) {
       const postingPack = buildPostingPackForClips(clips, campaign);
       res.json({ postingPack });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to build posting pack.',
-      });
+      const msg = err instanceof Error ? err.message : 'Failed to build posting pack.';
+      res.status(msg.toLowerCase().includes('mock') ? 400 : 500).json({ error: msg });
     }
   });
 

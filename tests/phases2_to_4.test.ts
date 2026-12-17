@@ -36,14 +36,18 @@ const {
   closeDb,
   createCampaign,
   createClip,
+  createPublishQueueItem,
   createSourceVideo,
   getCampaignById,
   getClipById,
   getDb,
   listClips,
   markClipExported,
+  markPublishQueueItemPosted,
+  MOCK_TRANSCRIPT_BLOCK_ERROR,
   restoreWorkspaceBackup,
   saveSourceVideoTranscript,
+  setPublishQueueApproval,
   updateClip,
   updateSourceVideoTerms,
 } = await import('../server/db.ts');
@@ -69,6 +73,7 @@ const {
   applyTranscriptCorrections,
   autoEditExistingClip,
   autoEditFromCandidate,
+  buildPostingPackForClips,
   dedupeTermsCsv,
   extractCampaignGlossary,
   parseCampaignLengthBounds,
@@ -963,13 +968,37 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
               created_at: '2026-01-01',
               updated_at: '2026-01-01',
             },
+            // New backup (crop_focus_version=1) where ('left', 0.5) MUST stay 0.5 (never remapped as legacy)
+            {
+              id: 'r_new_v1_left_half',
+              campaign_id: 'c_rst',
+              title: 'New V1 Deliberate 0.5 With Stale Left Label',
+              status: 'in_progress',
+              source_file_name: 'v.mp4',
+              source_file_path: '',
+              source_duration: 45,
+              start_seconds: 0,
+              end_seconds: 15,
+              transcript_text: '',
+              caption_style: 'bold-bottom',
+              captions_enabled: 1,
+              crop_focus: 'left',
+              crop_focus_x: 0.5,
+              crop_focus_version: 1,
+              trim_silence: 0,
+              output_file_path: '',
+              adapter_mode: 'mock',
+              export_notes: '',
+              created_at: '2026-01-01',
+              updated_at: '2026-01-01',
+            },
           ],
           clip_rule_checks: [],
           publish_queue_items: [],
           submissions: [],
         },
       });
-      assert.equal(restoreRes.clips, 4);
+      assert.equal(restoreRes.clips, 5);
       const restoredById = new Map(listClips('c_rst').map((c) => [c.id, c]));
       assert.equal(restoredById.get('r_old_omit')?.cropFocusX, 1);
       assert.equal(restoredById.get('r_old_omit')?.cropFocus, 'right');
@@ -980,6 +1009,12 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
       assert.equal(restoredById.get('r_new_slider')?.cropFocus, 'left');
       assert.equal(restoredById.get('r_new_center')?.cropFocusX, 0.5);
       assert.equal(restoredById.get('r_new_center')?.cropFocus, 'center');
+      assert.equal(
+        restoredById.get('r_new_v1_left_half')?.cropFocusX,
+        0.5,
+        'Backup row with crop_focus_version=1 and ("left", 0.5) must stay 0.5'
+      );
+      assert.equal(restoredById.get('r_new_v1_left_half')?.cropFocus, 'center');
 
       const restoredVid = openC
         .prepare("SELECT duration_seconds, width, height, fps FROM source_videos WHERE id = 'sv_unknown_fps'")
@@ -2266,6 +2301,291 @@ describe('Phases 2–4: Transcription accuracy, Clip Plan & Framing, Silence Gua
       await new Promise<void>((resolve, reject) => httpServer.close((err) => (err ? reject(err) : resolve())));
       fs.rmSync(targetManifestPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       fs.writeFileSync(targetManifestPath, savedManifestJson, 'utf8');
+    }
+
+    // Fail-open guard: omitting loudnessNormalizeEnabled when no manifest exists must STILL run loudness_range verification
+    if (fs.existsSync(legacyManifestPath)) {
+      fs.unlinkSync(legacyManifestPath);
+    }
+    const omittedLoudnessQa = await runLayer1DeterministicChecks({
+      ffmpegPath: 'ffmpeg',
+      exportedFilePath: noManifestPath,
+      expectedDurationSeconds: 4.0,
+      captionsEnabled: false,
+      requireAudioStream: true,
+    });
+    const loudCheck = omittedLoudnessQa.checks.find((c) => c.id === 'loudness_range');
+    assert.ok(loudCheck, 'loudness_range check must always execute when loudnessNormalizeEnabled is omitted');
+    assert.equal(loudCheck?.status, 'pass');
+    assert.ok(loudCheck?.detail.includes('Loudness setting omitted'));
+  });
+
+  test('Remaining Fixes Guard: Mock transcript blocks manual publish/export/pack/queue & HTTP clip routes enforce campaign caps', async () => {
+    const capCamp = createCampaign({
+      name: 'HTTP Caps & Mock Guard Camp',
+      link: 'https://whop.com/caps',
+      payPer1kViews: 3,
+      budget: 1000,
+      allowedPlatforms: ['TikTok'],
+      deadline: '2027-06-01',
+      sourceFootageLink: '',
+      status: 'active',
+      rules: [{ ruleText: 'Clips must be 15-45 seconds', isRequired: true }],
+    });
+
+    const mockVid = createSourceVideo({
+      campaignId: capCamp.id,
+      fileName: 'mock_guard.mp4',
+      filePath: '',
+      durationSeconds: null,
+      width: null,
+      height: null,
+      fps: null,
+      adapterMode: 'mock',
+    });
+    saveSourceVideoTranscript(mockVid.id, [], 'mock', 'mock', undefined, true);
+
+    const realVidNullDur = createSourceVideo({
+      campaignId: capCamp.id,
+      fileName: 'real_unknown_dur.mp4',
+      filePath: '',
+      durationSeconds: null,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      adapterMode: 'local',
+    });
+    saveSourceVideoTranscript(
+      realVidNullDur.id,
+      [
+        {
+          id: 'r_seg_1',
+          startSeconds: 5,
+          endSeconds: 40,
+          title: 'Real seg',
+          transcript: 'Real transcript words for testing.',
+          confidence: 0.92,
+        },
+      ],
+      'cpu',
+      'local',
+      undefined,
+      false
+    );
+
+    const realVidKnownDur = createSourceVideo({
+      campaignId: capCamp.id,
+      fileName: 'real_short_dur.mp4',
+      filePath: '',
+      durationSeconds: 32,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      adapterMode: 'local',
+    });
+    saveSourceVideoTranscript(realVidKnownDur.id, [], 'cpu', 'local', undefined, false);
+
+    // 1. Mock transcript manual clip draft created via DB is tagged transcriptIsMock=true and blocked from ready/export/pack/queue
+    const manualMockClip = createClip({
+      campaignId: capCamp.id,
+      sourceVideoId: mockVid.id,
+      title: 'Manual Mock Clip',
+      sourceFileName: mockVid.fileName,
+      sourceFilePath: '',
+      sourceDuration: null,
+      startSeconds: 0,
+      endSeconds: 30,
+      transcriptText: 'Mock preview text',
+      cropFocus: 'center',
+      loudnessNormalize: true,
+    });
+    assert.equal(manualMockClip.transcriptIsMock, true);
+    assert.throws(
+      () => updateClip(manualMockClip.id, { status: 'ready' }),
+      new RegExp(MOCK_TRANSCRIPT_BLOCK_ERROR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    );
+    assert.throws(
+      () => markClipExported(manualMockClip.id, path.join(TEST_OUT_DIR, 'never.mp4'), 'local', 'blocked'),
+      /Mock transcript/i
+    );
+    assert.throws(
+      () =>
+        createPublishQueueItem({
+          clipId: manualMockClip.id,
+          title: manualMockClip.title,
+          caption: 'cap',
+          hashtags: '#whop',
+          platform: 'TikTok',
+          plannedDate: '2027-01-01',
+        }),
+      /Mock transcript/i
+    );
+    await assert.rejects(() => autoEditExistingClip(manualMockClip.id), /Mock transcript/i);
+    assert.throws(() => buildPostingPackForClips([manualMockClip], capCamp), /Mock transcript/i);
+
+    // Legacy mock publish queue item still blocked on approval/posting
+    const seededLegacyClip = createClip({
+      campaignId: capCamp.id,
+      sourceVideoId: realVidKnownDur.id,
+      title: 'Legacy Queue Mock Guard',
+      sourceFileName: realVidKnownDur.fileName,
+      sourceFilePath: '',
+      sourceDuration: 32,
+      startSeconds: 0,
+      endSeconds: 20,
+      transcriptText: 'Will be linked to mock queue item',
+      cropFocus: 'center',
+      loudnessNormalize: true,
+    });
+    const queuedItem = createPublishQueueItem({
+      clipId: seededLegacyClip.id,
+      title: 'Queued then flagged mock',
+      caption: 'cap',
+      hashtags: '',
+      platform: 'TikTok',
+      plannedDate: '2027-01-01',
+    });
+    // Simulate a legacy row whose clip was later linked to a mock transcript
+    getDb().prepare('UPDATE clips SET transcript_is_mock = 1 WHERE id = ?').run(seededLegacyClip.id);
+    assert.throws(() => setPublishQueueApproval(queuedItem.id, true), /Mock transcript/i);
+    assert.throws(
+      () => markPublishQueueItemPosted(queuedItem.id, 'https://tiktok.com/@x/video/1'),
+      /Mock transcript/i
+    );
+
+    // autoEditFromCandidate clamps unknown sourceDuration cleanly instead of letting 600s through
+    const cappedAutoEdit = await autoEditFromCandidate({
+      videoId: realVidNullDur.id,
+      campaignId: capCamp.id,
+      startSeconds: 100,
+      endSeconds: 600,
+      transcriptText: 'Real transcript words for testing.',
+      title: 'Capped Unknown AutoEdit',
+    });
+    assert.equal(cappedAutoEdit.clip.endSeconds - cappedAutoEdit.clip.startSeconds, 45);
+    assert.equal(cappedAutoEdit.clip.endSeconds, 145);
+
+    // 2. Live HTTP route tests for mock blocking and server-side edit caps
+    const httpServer = http.createServer(createApp({ localOnly: true }));
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const srvAddr = httpServer.address();
+    assert.ok(srvAddr && typeof srvAddr === 'object');
+    const baseUrl = `http://127.0.0.1:${srvAddr.port}`;
+    try {
+      // HTTP mock-transcript blocks
+      const expRes = await fetch(`${baseUrl}/api/clips/${manualMockClip.id}/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(expRes.status, 400);
+
+      const packRes = await fetch(`${baseUrl}/api/clips/posting-pack`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clipIds: [manualMockClip.id] }),
+      });
+      assert.equal(packRes.status, 400);
+
+      const qRes = await fetch(`${baseUrl}/api/publish-queue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clipId: manualMockClip.id,
+          title: 'Mock queue fail',
+          caption: 'c',
+          hashtags: '',
+          platform: 'TikTok',
+          plannedDate: '2027-01-01',
+        }),
+      });
+      assert.equal(qRes.status, 400);
+
+      const statusRes = await fetch(`${baseUrl}/api/clips/${manualMockClip.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'ready' }),
+      });
+      assert.equal(statusRes.status, 400);
+
+      // HTTP POST /api/clips caps 600s endSeconds to start + 45 (campaignMaxSeconds) when sourceDuration is null
+      const createUnknownRes = await fetch(`${baseUrl}/api/clips`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          campaignId: capCamp.id,
+          sourceVideoId: realVidNullDur.id,
+          title: 'HTTP Unknown Duration Cap',
+          sourceFileName: realVidNullDur.fileName,
+          sourceDuration: null,
+          startSeconds: 100,
+          endSeconds: 600,
+          cropFocus: 'center',
+        }),
+      });
+      assert.equal(createUnknownRes.status, 201);
+      const { clip: createdUnknown } = (await createUnknownRes.json()) as {
+        clip: { id: string; startSeconds: number; endSeconds: number };
+      };
+      assert.equal(createdUnknown.startSeconds, 100);
+      assert.equal(createdUnknown.endSeconds, 145);
+
+      // HTTP PUT /api/clips/:id caps patched endSeconds to start + 45
+      const putUnknownRes = await fetch(`${baseUrl}/api/clips/${createdUnknown.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ startSeconds: 50, endSeconds: 500 }),
+      });
+      assert.equal(putUnknownRes.status, 200);
+      const { clip: updatedUnknown } = (await putUnknownRes.json()) as {
+        clip: { startSeconds: number; endSeconds: number };
+      };
+      assert.equal(updatedUnknown.startSeconds, 50);
+      assert.equal(updatedUnknown.endSeconds, 95);
+
+      // HTTP POST /api/clips with known sourceDuration=32 caps at sourceDuration (min(32, 0 + 45))
+      const createKnownRes = await fetch(`${baseUrl}/api/clips`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          campaignId: capCamp.id,
+          sourceVideoId: realVidKnownDur.id,
+          title: 'HTTP Known Duration Cap',
+          sourceFileName: realVidKnownDur.fileName,
+          sourceDuration: 32,
+          startSeconds: 5,
+          endSeconds: 600,
+          cropFocus: 'center',
+        }),
+      });
+      assert.equal(createKnownRes.status, 201);
+      const { clip: createdKnown } = (await createKnownRes.json()) as {
+        clip: { startSeconds: number; endSeconds: number };
+      };
+      assert.equal(createdKnown.startSeconds, 5);
+      assert.equal(createdKnown.endSeconds, 32);
+
+      // HTTP POST /api/clips/snap-boundary enforces campaign max cap even with unknown duration
+      const snapRes = await fetch(`${baseUrl}/api/clips/snap-boundary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          campaignId: capCamp.id,
+          videoId: realVidNullDur.id,
+          startSeconds: 100,
+          endSeconds: 600,
+          sourceDuration: null,
+        }),
+      });
+      assert.equal(snapRes.status, 200);
+      const { snapped } = (await snapRes.json()) as { snapped: { startSeconds: number; endSeconds: number } };
+      assert.ok(
+        snapped.endSeconds - snapped.startSeconds <= 45,
+        `Snap boundary must enforce 45s campaign max, got ${snapped.startSeconds}..${snapped.endSeconds}`
+      );
+    } finally {
+      httpServer.closeAllConnections?.();
+      await new Promise<void>((resolve, reject) => httpServer.close((err) => (err ? reject(err) : resolve())));
     }
   });
 });

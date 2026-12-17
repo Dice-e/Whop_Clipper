@@ -30,6 +30,7 @@ import {
   updateClip,
   validateCampaignInput,
 } from '../db.ts';
+import { clampCandidateEditWindow, parseCampaignLengthBounds } from '../../src/shared/clipRules.ts';
 import { getRequiredLogoOverlayPath } from '../media/naming.ts';
 import { getPublicLocalSettings } from '../settings.ts';
 import { startAutoFindJob } from './autoFindService.ts';
@@ -337,9 +338,25 @@ export async function executeAssistantAction(
       const matchingVideo =
         allVideos.find((v) => v.campaignId === campaign.id) || allVideos[0] || null;
 
-      const start = parseSecondsValue(args.startSeconds) ?? 0;
+      const rawStart = parseSecondsValue(args.startSeconds) ?? 0;
       const parsedEnd = parseSecondsValue(args.endSeconds);
-      const end = parsedEnd !== null && parsedEnd > start ? parsedEnd : start + 30;
+      const { maxSeconds: campaignMaxSeconds } = parseCampaignLengthBounds(
+        campaign.rules.map((r) => r.ruleText)
+      );
+      const rawEnd =
+        parsedEnd !== null && parsedEnd > rawStart
+          ? parsedEnd
+          : rawStart + Math.min(30, campaignMaxSeconds ?? 30);
+      const clampedWindow = clampCandidateEditWindow({
+        currentStart: rawStart,
+        currentEnd: rawEnd,
+        patchStart: rawStart,
+        patchEnd: rawEnd,
+        sourceDuration: matchingVideo?.durationSeconds ?? null,
+        campaignMaxSeconds,
+      });
+      const start = clampedWindow.startSeconds;
+      const end = clampedWindow.endSeconds;
       const title =
         (typeof args.title === 'string' && args.title.trim()) ||
         `${campaign.name} Clip (${Math.round(start)}s-${Math.round(end)}s)`;
@@ -353,26 +370,37 @@ export async function executeAssistantAction(
       const cropFocus: CropFocus =
         args.cropFocus === 'left' || args.cropFocus === 'right' ? args.cropFocus : 'center';
 
-      const created = createClip({
-        campaignId: campaign.id,
-        sourceVideoId: matchingVideo?.id ?? null,
-        title: title.slice(0, 140),
-        sourceFileName: matchingVideo?.fileName ?? 'pending_source_video.mp4',
-        sourceFilePath: matchingVideo?.filePath ?? '',
-        sourceDuration: matchingVideo?.durationSeconds ?? null,
-        startSeconds: start,
-        endSeconds: end,
-        transcriptText: '',
-        captionStyle,
-        captionsEnabled: args.captionsEnabled !== false,
-        cropFocus,
-        trimSilence: Boolean(args.trimSilence),
-        hookText: '',
-        zoomMode: 'none',
-        layoutMode: 'single',
-        overlayAssetPath: getRequiredLogoOverlayPath(campaign),
-        loudnessNormalize: true,
-      });
+      let created: Clip;
+      try {
+        created = createClip({
+          campaignId: campaign.id,
+          sourceVideoId: matchingVideo?.id ?? null,
+          title: title.slice(0, 140),
+          sourceFileName: matchingVideo?.fileName ?? 'pending_source_video.mp4',
+          sourceFilePath: matchingVideo?.filePath ?? '',
+          sourceDuration: matchingVideo?.durationSeconds ?? null,
+          startSeconds: start,
+          endSeconds: end,
+          transcriptText: '',
+          captionStyle,
+          captionsEnabled: args.captionsEnabled !== false,
+          cropFocus,
+          trimSilence: Boolean(args.trimSilence),
+          hookText: '',
+          zoomMode: 'none',
+          layoutMode: 'single',
+          overlayAssetPath: getRequiredLogoOverlayPath(campaign),
+          loudnessNormalize: true,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to create clip.';
+        return {
+          mutated: false,
+          navigateTo: null,
+          log: { tool: 'create_clip', label: msg, ok: false },
+          detailsText: msg,
+        };
+      }
 
       return {
         mutated: true,
@@ -465,14 +493,25 @@ export async function executeAssistantAction(
           ? args.plannedDate
           : new Date().toISOString().slice(0, 10);
 
-      const item = createPublishQueueItem({
-        clipId: targetClip.id,
-        title: targetClip.title,
-        caption: typeof args.caption === 'string' ? args.caption : targetClip.transcriptText,
-        hashtags: typeof args.hashtags === 'string' ? args.hashtags : '',
-        platform,
-        plannedDate,
-      });
+      let item;
+      try {
+        item = createPublishQueueItem({
+          clipId: targetClip.id,
+          title: targetClip.title,
+          caption: typeof args.caption === 'string' ? args.caption : targetClip.transcriptText,
+          hashtags: typeof args.hashtags === 'string' ? args.hashtags : '',
+          platform,
+          plannedDate,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to queue clip for publishing.';
+        return {
+          mutated: false,
+          navigateTo: null,
+          log: { tool: 'queue_clip_for_publish', label: msg, ok: false },
+          detailsText: msg,
+        };
+      }
 
       return {
         mutated: true,
